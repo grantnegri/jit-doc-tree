@@ -124,6 +124,10 @@ pub fn fence_marker(trimmed: &str) -> Option<(char, usize)> {
         return None;
     }
     let count = trimmed.chars().take_while(|&c| c == first).count();
+    // "```code```" on one line is inline code: the text after a backtick fence holds no backtick.
+    if first == '`' && trimmed[count..].contains('`') {
+        return None;
+    }
     if count >= 3 {
         Some((first, count))
     } else {
@@ -412,6 +416,12 @@ pub fn parse_doc_metrics(content: &str) -> DocMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_triple_backticks_do_not_hide_later_headings() {
+        let m = parse_doc_metrics("# A\n\n```{\"code\":404}```\n\n## B\n");
+        assert_eq!(m.anchors, ["a", "b"]);
+    }
 
     #[test]
     fn test_gfm_slug_duplicates_and_punctuation() {

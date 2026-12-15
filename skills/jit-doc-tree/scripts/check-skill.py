@@ -2,9 +2,11 @@
 """Run the command and directive examples shipped in this skill on a small Git tree."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 
@@ -34,6 +36,7 @@ def check(scratch):
         (fixture / "guide.md").write_text("# Guide\n\n## Restore\nUse the verified backup.\n")
         run("git", "init", "--quiet", cwd=fixture)
         run("git", "add", "--", "AGENTS.md", "ops.md", "guide.md", cwd=fixture)
+        run("git", "-c", "user.name=Check", "-c", "user.email=check@example.invalid", "commit", "--quiet", "-m", "Fixture", cwd=fixture)
         for command in sorted(documented):
             run(launcher, command, "--repo", str(fixture), "--root", "AGENTS.md", cwd=fixture)
         val_json = json.loads(
@@ -60,7 +63,20 @@ def check(scratch):
         hop = nodes["guide.md"]["hops"][-1]
         if nodes["ops.md"]["role"] != "hub" or hop["mode"] != "section#restore" or "env" not in hop["guard"]:
             raise ValueError(f"The documented directives selected an unexpected role, guard or scope: {hop}")
-    print(f"Verified {len(documented)} commands, the hub role and the guarded restore section.")
+        # The explorer draws the current tree, and says so when a saved report is older than the documents.
+        page = fixture / "explorer.html"
+        renderer = skill / "scripts/render-explorer.py"
+        os.utime(report, (1, 1))
+        saved = run(sys.executable, renderer, "--repo", str(fixture), "--after", str(report), "--out", str(page), cwd=fixture)
+        if "warning: 3 documents changed" not in saved or '"stale":3' not in page.read_text():
+            raise ValueError(f"The explorer drew an outdated report without saying so: {saved}")
+        (fixture / "AGENTS.md").write_text((fixture / "AGENTS.md").read_text() + "| New | [New](new.md) |\n")
+        (fixture / "new.md").write_text("# New\n")
+        run("git", "add", "--", "new.md", cwd=fixture)
+        fresh = run(sys.executable, renderer, "--repo", str(fixture), "--out", str(page), cwd=fixture)
+        if "warning" in fresh or "after=4 nodes" not in fresh:
+            raise ValueError(f"The explorer did not report on the current tree: {fresh}")
+    print(f"Verified {len(documented)} commands, the hub role, the guarded restore section and the explorer.")
 
 
 if __name__ == "__main__":

@@ -265,7 +265,11 @@ impl GitTree {
     {
         let mut set = BTreeSet::new();
         for path in self.blobs.keys().chain(self.symlinks.keys()) {
-            if path.ends_with(".md") && is_active_doc(path) {
+            // A symlink whose target is not in the tree is not a document.
+            let readable = self
+                .resolve_repo_path(path)
+                .is_some_and(|target| self.blobs.contains_key(&target));
+            if path.ends_with(".md") && is_active_doc(path) && readable {
                 set.insert(path.clone());
             }
         }
@@ -351,9 +355,8 @@ impl GitTree {
             .blob_cache
             .get(oid)
             .ok_or_else(|| format!("blob `{oid}` for `{rel_path}` was not loaded"))?;
-        std::str::from_utf8(bytes)
-            .map(ToOwned::to_owned)
-            .map_err(|e| format!("`{rel_path}` is not valid UTF-8: {e}"))
+        // One badly encoded document must not stop the analysis of the others.
+        Ok(String::from_utf8_lossy(bytes).into_owned())
     }
 
     pub fn read_optional_string(&self, rel_path: &str) -> Option<String> {

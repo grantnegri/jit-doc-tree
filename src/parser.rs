@@ -148,8 +148,14 @@ pub fn discover_tracked_markdown_with_config(
         {
             let path = std::str::from_utf8(entry)
                 .map_err(|_| "Markdown file path is not UTF-8".to_string())?;
-            if config.is_active_doc_path(path) {
+            if !config.is_active_doc_path(path) {
+                continue;
+            }
+            let on_disk = repo_root.join(path);
+            if on_disk.is_file() {
                 set.insert(path.to_owned());
+            } else if on_disk.is_symlink() {
+                eprintln!("note: skipped {path}: the link points to a file that does not exist");
             }
         }
         return Ok(set);
@@ -232,10 +238,146 @@ impl RepoSource {
     }
 }
 
+/// The text of every active document and Cursor rule, at `rev` or in the working tree. A tracked file deleted from the
+/// working tree is not a document there.
+pub fn read_documents(
+    repo_root: &Path,
+    rev: Option<&str>,
+    config: &RepoConfig,
+) -> Result<BTreeMap<String, String>, String> {
+    let is_rule = |path: &str| path.ends_with(".mdc") && config.is_active_doc_path(path);
+    let Some(rev) = rev else {
+        let mut paths = discover_tracked_markdown_with_config(repo_root, config)?;
+        paths.extend(
+            git_paths(repo_root, &["ls-files", "-z", "--", "*.mdc"])
+                .into_iter()
+                .filter(|p| is_rule(p)),
+        );
+        return paths
+            .into_iter()
+            .filter(|path| repo_root.join(path).is_file())
+            .map(|path| {
+                let text = fs::read(repo_root.join(&path))
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .map_err(|e| format!("failed to read `{path}`: {e}"))?;
+                Ok((path, text))
+            })
+            .collect();
+    };
+    let mut tree = GitTree::load(repo_root, rev, is_base_active_doc_path, &[], &[])?;
+    let rules: BTreeSet<String> =
+        git_paths(repo_root, &["ls-tree", "-r", "-z", "--name-only", rev])
+            .into_iter()
+            .filter(|p| is_rule(p))
+            .collect();
+    tree.ensure_cached_paths(
+        repo_root,
+        &rules.iter().map(String::as_str).collect::<Vec<_>>(),
+    )?;
+    let mut paths = tree.tracked_markdown(|p| config.is_active_doc_path(p));
+    paths.extend(rules);
+    paths
+        .into_iter()
+        .map(|path| Ok((path.clone(), tree.read_to_string(&path)?)))
+        .collect()
+}
+
+/// NUL-separated paths from a Git listing; none outside a Git repository.
+fn git_paths(repo_root: &Path, args: &[&str]) -> Vec<String> {
+    let listed = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(args)
+        .output();
+    let stdout = listed
+        .ok()
+        .filter(|out| out.status.success())
+        .map_or_else(Vec::new, |out| out.stdout);
+    stdout
+        .split(|&byte| byte == 0)
+        .filter_map(|part| std::str::from_utf8(part).ok())
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The configuration named on the command line, or the repository's own.
+pub fn load_config(repo_root: &Path, explicit: Option<&Path>) -> Result<RepoConfig, String> {
+    load_config_for_source(explicit, &RepoSource::Worktree(repo_root.to_path_buf()))
+}
+
+/// Files that coding agents load by themselves: a directory's instructions when work starts there, and skills.
+fn is_client_loaded(path: &str) -> bool {
+    matches!(
+        path.rsplit('/').next(),
+        Some("AGENTS.md" | "CLAUDE.md" | "GEMINI.md" | "SKILL.md")
+    )
+}
+
+/// `@path` lines, which Claude Code and Gemini replace with the named file. Returns (line, path as written).
+fn imports(content: &str) -> impl Iterator<Item = (usize, &str)> {
+    content.lines().enumerate().filter_map(|(index, line)| {
+        let line = line.trim().trim_start_matches("- ");
+        let path = line.strip_prefix('@')?;
+        (path.ends_with(".md") && !path.contains(char::is_whitespace)).then_some((index + 1, path))
+    })
+}
+
+fn push_client_loads(
+    root_doc: &str,
+    docs: &BTreeMap<String, DocNode>,
+    contents: &BTreeMap<String, String>,
+    edges: &mut Vec<DocEdge>,
+    edge_id: &mut usize,
+) {
+    let mut add = |from: &str, to: &str, line: usize, context: String| {
+        if to == root_doc || from == to || edges.iter().any(|e| e.from == from && e.to == to) {
+            return;
+        }
+        *edge_id += 1;
+        edges.push(DocEdge {
+            id: *edge_id,
+            from: from.to_string(),
+            to: to.to_string(),
+            kind: EdgeKind::Startup,
+            guard: GuardExpr::True,
+            read_mode: ReadMode::Full,
+            anchor: None,
+            line,
+            context,
+            source_file: None,
+        });
+    };
+    for path in docs.keys().filter(|path| is_client_loaded(path)) {
+        add(
+            root_doc,
+            path,
+            1,
+            format!("{path} is loaded by the agent client"),
+        );
+        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        for (line, target) in contents
+            .get(path)
+            .into_iter()
+            .flat_map(|text| imports(text))
+        {
+            let target = normalize_rel(&format!("{folder}/{target}"));
+            let target = target.trim_start_matches('/');
+            if docs.contains_key(target) {
+                add(path, target, line, format!("import of {target}"));
+            }
+        }
+    }
+}
+
 pub fn discover_tracked_markdown_at_rev(
     repo_root: &Path,
     rev: &str,
 ) -> Result<BTreeSet<String>, String> {
+    Ok(markdown_tree(repo_root, rev)?.1)
+}
+
+fn markdown_tree(repo_root: &Path, rev: &str) -> Result<(GitTree, BTreeSet<String>), String> {
     let tree = GitTree::load(
         repo_root,
         rev,
@@ -247,7 +389,8 @@ pub fn discover_tracked_markdown_at_rev(
         Some(raw) => parse_repo_config(&raw)?,
         None => RepoConfig::default(),
     };
-    Ok(tree.tracked_markdown(|p| cfg.is_active_doc_path(p)))
+    let docs = tree.tracked_markdown(|p| cfg.is_active_doc_path(p));
+    Ok((tree, docs))
 }
 
 pub fn parse_repo(repo_root: &Path, root_doc: &str) -> Result<ParsedRepo, String> {
@@ -373,7 +516,8 @@ fn parse_repo_with_source(
         let (content, canon) = match &repo_source {
             RepoSource::Worktree(_) => {
                 let abs = repo_root.join(path);
-                let text = fs::read_to_string(&abs)
+                let text = fs::read(&abs)
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                     .map_err(|e| format!("failed to read {}: {e}", abs.display()))?;
                 let canon = canonical_or_normalized(&abs);
                 (text, canon)
@@ -675,7 +819,11 @@ fn parse_repo_with_source(
                     // Validate non-markdown files (e.g. Cargo.toml, scripts, .json, .py, .ts).
                     let target_exists = match (&repo_source, &res.disk_path) {
                         (_, Some(disk_path)) => disk_path.exists(),
-                        (backend, None) => backend.repo_target_exists(&res.rel_path),
+                        // Documentation sites link to `guide.mdx` as `guide`.
+                        (backend, None) => {
+                            backend.repo_target_exists(&res.rel_path)
+                                || backend.repo_target_exists(&format!("{}.mdx", res.rel_path))
+                        }
                     };
                     if !target_exists {
                         dead_links.push(DeadTarget {
@@ -705,6 +853,9 @@ fn parse_repo_with_source(
             &mut dead_anchors,
         );
     }
+
+    // 4. Files the agent client loads without a link.
+    push_client_loads(root_doc, &docs, &contents, &mut edges, &mut edge_id);
 
     skills.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
     edges.sort_by(|a, b| {
@@ -1934,6 +2085,21 @@ fn resolve_edge_target(
             tree,
             skill_roots,
         ),
+    };
+    // A link to a folder leads to its README, as on GitHub.
+    let readme_abs = normalized_abs.join("README.md");
+    // Documentation sites link to `guide.md` as `guide`.
+    let page_abs = normalized_abs
+        .file_name()
+        .map(|name| normalized_abs.with_file_name(format!("{}.md", name.to_string_lossy())));
+    let normalized_abs = if abs_to_node.contains_key(&normalized_abs) {
+        normalized_abs
+    } else if abs_to_node.contains_key(&readme_abs) {
+        readme_abs
+    } else {
+        page_abs
+            .filter(|page| abs_to_node.contains_key(page))
+            .unwrap_or(normalized_abs)
     };
     if let Some(node_rel) = abs_to_node.get(&normalized_abs) {
         let disk_path = match repo_source {

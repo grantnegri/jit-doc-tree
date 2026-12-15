@@ -1,14 +1,19 @@
-//! Automatic repair: wire orphans and bypass fat hubs by adding rows to route tables.
+//! Automatic repair: wire orphans and bypass fat hubs by adding rows to route tables. Orphans that share a folder get
+//! an index page there, so the router gains one row for the folder instead of one for every document.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 use crate::graph::AGENTS_MD_MAX_BYTES;
 use crate::guard::ReadMode;
 use crate::parser::{EdgeKind, is_table_separator, route_task_column, table_cells};
-use crate::tokens::strip_md_links_and_code;
+use crate::tokens::{estimate_tokens, strip_md_links_and_code};
 use crate::{AnalysisBundle, analyze_repo_with_options};
+
+/// Not `index.md` or `README.md`: documentation sites and package registries publish those names.
+const INDEX_NAME: &str = "DOC-INDEX.md";
 
 const DESTINATION_HEADERS: [&str; 6] = [
     "read",
@@ -31,7 +36,7 @@ pub struct RouteInsertion {
 
 impl RouteInsertion {
     fn link_target(&self) -> String {
-        let rel = relative_path(&self.router, &self.target);
+        let rel = encode_path(&relative_path(&self.router, &self.target));
         match &self.anchor {
             Some(anchor) => format!("{rel}#{anchor}"),
             None => rel,
@@ -95,28 +100,64 @@ pub fn plan_fixes(repo_root: &Path, bundle: &AnalysisBundle) -> Vec<RouteInserti
             .any(|e| e.from == router && e.to == target)
     };
 
+    let mut orphans: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for orphan in &bundle.reduced.orphan_plan {
-        let key = (
-            orphan.recommended_router.clone(),
-            orphan.orphan.clone(),
-            None::<String>,
-        );
-        if orphan.recommended_router == orphan.orphan
-            || has_edge(&orphan.recommended_router, &orphan.orphan)
-            || !seen.insert(key)
-        {
+        if orphan.recommended_router != orphan.orphan {
+            orphans
+                .entry(&orphan.recommended_router)
+                .or_default()
+                .push(&orphan.orphan);
+        }
+    }
+    // A document behind an oversized file is routed like an orphan when the startup file would carry its row.
+    for bypass in &bundle.reduced.fat_hub_bypasses {
+        if bypass.recommended_router != repo.root_doc {
             continue;
         }
-        let title = title_of(repo_root, &orphan.orphan);
-        plan.push(RouteInsertion {
-            router: orphan.recommended_router.clone(),
-            target: orphan.orphan.clone(),
-            anchor: None,
-            question: title.clone(),
-            label: title,
-            reason: "orphan".to_string(),
-        });
+        for child in &bypass.sample_children {
+            let whole = bundle
+                .compiled
+                .paths
+                .get(child)
+                .and_then(|path| path.hops.last())
+                .is_some_and(|hop| !matches!(hop.read_mode, ReadMode::Section(_)));
+            if whole && *child != repo.root_doc {
+                orphans.entry(&repo.root_doc).or_default().push(child);
+            }
+        }
     }
+    for (router, mut docs) in orphans {
+        docs.sort_unstable();
+        docs.dedup();
+        docs.retain(|doc| !has_edge(router, doc));
+        let mut rows = Vec::new();
+        route_folder(repo_root, "", &docs, router, &mut rows);
+        // Every session loads the startup file, so it gets one row for all of them when that is cheaper.
+        if router == repo.root_doc {
+            let to_index = RouteInsertion {
+                router: router.to_string(),
+                target: INDEX_NAME.to_string(),
+                anchor: None,
+                question: "Anything not listed here".to_string(),
+                label: "All other guides".to_string(),
+                reason: "root index".to_string(),
+            };
+            let in_startup: Vec<&RouteInsertion> =
+                rows.iter().filter(|row| row.router == router).collect();
+            if row_tokens(&in_startup)
+                > row_tokens(&[&to_index]) + estimate_tokens(&new_index(INDEX_NAME))
+            {
+                rows.clear();
+                rows.push(to_index);
+                route_folder(repo_root, "", &docs, INDEX_NAME, &mut rows);
+            }
+        }
+        plan.append(&mut rows);
+    }
+    plan.retain(|row| {
+        !has_edge(&row.router, &row.target)
+            && seen.insert((row.router.clone(), row.target.clone(), None::<String>))
+    });
 
     for bypass in &bundle.reduced.fat_hub_bypasses {
         for child in &bypass.sample_children {
@@ -130,6 +171,10 @@ pub fn plan_fixes(repo_root: &Path, bundle: &AnalysisBundle) -> Vec<RouteInserti
                 ReadMode::Section(a) => Some(a.clone()),
                 _ => None,
             };
+            // Already routed above, through the index or directly.
+            if plan.iter().any(|row| row.target == *child) {
+                continue;
+            }
             let key = (
                 bypass.recommended_router.clone(),
                 child.clone(),
@@ -188,6 +233,110 @@ fn relative_path(from_file: &str, to_file: &str) -> String {
     }
     parts.extend(to[common..].iter().map(|s| s.to_string()));
     parts.join("/")
+}
+
+/// Characters that would end or split a Markdown link target.
+fn encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if matches!(
+            c,
+            ' ' | '(' | ')' | '<' | '>' | '#' | '?' | '%' | '|' | '"' | '\\'
+        ) {
+            out.push_str(&format!("%{:02X}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn new_index(path: &str) -> String {
+    let folder = path.rsplit_once('/').map_or(".", |(folder, _)| folder);
+    format!(
+        "# Guides in `{folder}`\n\n<!-- jit-role: hub -->\n\nOpen the one guide that matches your task.\n\n| Question | Read first |\n| --- | --- |\n"
+    )
+}
+
+/// The deepest folder that holds every one of `docs`.
+fn common_folder(docs: &[&str]) -> String {
+    let folder = |doc: &str| -> Vec<String> {
+        let mut parts: Vec<String> = doc.split('/').map(str::to_owned).collect();
+        parts.pop();
+        parts
+    };
+    let mut shared = folder(docs[0]);
+    for doc in &docs[1..] {
+        let same = shared
+            .iter()
+            .zip(folder(doc))
+            .take_while(|(a, b)| **a == *b)
+            .count();
+        shared.truncate(same);
+    }
+    shared.join("/")
+}
+
+/// Route `docs`, all below `base`, from `router`. A folder gets its own index when that index costs the router fewer
+/// tokens than the rows it replaces, counting the index's own heading.
+fn route_folder(
+    repo_root: &Path,
+    base: &str,
+    docs: &[&str],
+    router: &str,
+    plan: &mut Vec<RouteInsertion>,
+) {
+    let direct = |doc: &str| {
+        let title = title_of(repo_root, doc);
+        RouteInsertion {
+            router: router.to_string(),
+            target: doc.to_string(),
+            anchor: None,
+            question: title.clone(),
+            label: title,
+            reason: "orphan".to_string(),
+        }
+    };
+    let mut folders: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for doc in docs {
+        let below = if base.is_empty() {
+            doc
+        } else {
+            &doc[base.len() + 1..]
+        };
+        match below.split_once('/') {
+            Some((folder, _)) => folders.entry(folder).or_default().push(doc),
+            None => plan.push(direct(doc)),
+        }
+    }
+    for inside in folders.values() {
+        let rows: Vec<RouteInsertion> = inside.iter().map(|doc| direct(doc)).collect();
+        let folder = common_folder(inside);
+        let index = format!("{folder}/{INDEX_NAME}");
+        let to_index = RouteInsertion {
+            router: router.to_string(),
+            target: index.clone(),
+            anchor: None,
+            question: format!("{folder}: {} guides", inside.len()),
+            label: folder.clone(),
+            reason: "folder index".to_string(),
+        };
+        let listed = row_tokens(&rows.iter().collect::<Vec<_>>());
+        if index == router
+            || listed <= row_tokens(&[&to_index]) + estimate_tokens(&new_index(&index))
+        {
+            plan.extend(rows);
+        } else {
+            plan.push(to_index);
+            route_folder(repo_root, &folder, inside, &index, plan);
+        }
+    }
+}
+
+fn row_tokens(rows: &[&RouteInsertion]) -> usize {
+    rows.iter()
+        .map(|row| estimate_tokens(&build_row("| Question | Read first |", row)))
+        .sum()
 }
 
 fn escape_cell(text: &str) -> String {
@@ -282,27 +431,71 @@ fn insert_rows(original: &str, rows_for: &[&RouteInsertion]) -> String {
 pub fn apply_fixes(
     repo_root: &Path,
     plan: &[RouteInsertion],
-) -> Result<Vec<(PathBuf, String)>, String> {
+) -> Result<Vec<(PathBuf, Option<String>)>, String> {
     let routers: BTreeSet<&str> = plan.iter().map(|p| p.router.as_str()).collect();
-    let mut originals = Vec::new();
+    let mut originals: Vec<(PathBuf, Option<String>)> = Vec::new();
     for router in routers {
         let path = repo_root.join(router);
-        let original = fs::read_to_string(&path)
-            .map_err(|e| format!("failed to read router `{}`: {e}", path.display()))?;
+        let original = match fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(_) if !path.exists() && router.ends_with(INDEX_NAME) => None,
+            Err(e) => {
+                restore(repo_root, &originals);
+                return Err(format!("failed to read router `{}`: {e}", path.display()));
+            }
+        };
         let rows: Vec<&RouteInsertion> = plan.iter().filter(|p| p.router == router).collect();
-        let updated = insert_rows(&original, &rows);
+        let updated = insert_rows(
+            &original.clone().unwrap_or_else(|| new_index(router)),
+            &rows,
+        );
+        let created = original.is_none();
+        originals.push((path.clone(), original));
         if let Err(e) = fs::write(&path, &updated) {
-            restore(&originals);
+            restore(repo_root, &originals);
             return Err(format!("failed to write `{}`: {e}", path.display()));
         }
-        originals.push((path, original));
+        // The inventory lists tracked files. --force: a repository may ignore new files in its documentation folder.
+        if created
+            && !git(
+                repo_root,
+                &["add", "--intent-to-add", "--force", "--", router],
+            )
+            && repo_root.join(".git").exists()
+        {
+            restore(repo_root, &originals);
+            return Err(format!("git could not add `{router}`"));
+        }
     }
     Ok(originals)
 }
 
-pub fn restore(originals: &[(PathBuf, String)]) {
+fn git(repo_root: &Path, args: &[&str]) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(args)
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// Put edited files back, and remove the index pages this run created.
+pub fn restore(repo_root: &Path, originals: &[(PathBuf, Option<String>)]) {
     for (path, text) in originals {
-        let _ = fs::write(path, text);
+        match text {
+            Some(text) => {
+                let _ = fs::write(path, text);
+            }
+            None => {
+                if let Some(path) = path.to_str() {
+                    git(
+                        repo_root,
+                        &["rm", "--cached", "--quiet", "--force", "--", path],
+                    );
+                }
+                let _ = fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -397,7 +590,7 @@ pub fn run_fix(
         Err(e) => Some(format!("re-analysis failed: {e}")),
     };
     if let Some(reason) = verdict {
-        restore(&originals);
+        restore(repo_root, &originals);
         return Ok(FixOutcome {
             plan,
             applied: false,
@@ -446,6 +639,52 @@ mod tests {
     }
 
     const ROOT: &str = "# Root\n\n| Task | Read |\n|---|---|\n| Docs | [Index](docs/index.md) |\n";
+
+    #[test]
+    fn many_orphans_become_a_tree_and_not_a_list_in_the_startup_file() {
+        let mut files = vec![("AGENTS.md".to_string(), "# Root\n".to_string())];
+        for folder in ["packages/alpha one", "packages/beta", "tools"] {
+            for n in 0..12 {
+                files.push((
+                    format!("{folder}/guide ({n}).md"),
+                    format!("# How does part {n} of {folder} work?\n"),
+                ));
+            }
+        }
+        for n in 0..9 {
+            files.push((
+                format!("notes{n}/single.md"),
+                format!("# Note number {n}\n"),
+            ));
+        }
+        let borrowed: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let dir = fixture(&borrowed);
+        let outcome = run_fix(&dir, "AGENTS.md", None, &[], None, true).unwrap();
+        assert!(outcome.applied, "{:?}", outcome.rollback_reason);
+        let read = |path: &str| fs::read_to_string(dir.join(path)).unwrap();
+        assert_eq!(
+            read("AGENTS.md").matches("](").count(),
+            1,
+            "{}",
+            read("AGENTS.md")
+        );
+        let root = read(INDEX_NAME);
+        assert!(
+            root.contains("](packages/DOC-INDEX.md)") && root.contains("](notes3/single.md)"),
+            "{root}"
+        );
+        let index = read("packages/alpha one/DOC-INDEX.md");
+        assert!(index.contains("](guide%20%283%29.md)"), "{index}");
+        let after = analyze_repo_with_options(&dir, "AGENTS.md", None, &[], None).unwrap();
+        let metrics = &after.reduced.metrics;
+        assert_eq!((metrics.orphan_docs, metrics.active_dead_links), (0, 0));
+        let again = run_fix(&dir, "AGENTS.md", None, &[], None, true).unwrap();
+        assert!(again.plan.is_empty(), "{:?}", again.plan);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn bypasses_a_fat_hub_idempotently() {

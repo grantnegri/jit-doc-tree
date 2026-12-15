@@ -63,6 +63,7 @@
       <p id="appSubtitle" class="text-xs text-sec">
         Document-level navigation projection with scoped read traces for each destination.
       </p>
+      <p id="reportSource" class="text-xs text-sec"></p>
     </div>
     <div id="modeButtons" class="flex flex-wrap items-center gap-2">
       <button id="modeAfter" class="px-3 py-1.5 rounded-lg border text-xs font-medium transition">After</button>
@@ -137,11 +138,16 @@
     const APP_TITLE = /*__APP_TITLE__*/"JIT-IR Documentation Tree Explorer";
     const BEFORE_DATA = /*__BEFORE_DATA__*/null;
     const AFTER_DATA = /*__AFTER_DATA__*/null;
+    const REPORT_SOURCE = /*__REPORT_SOURCE__*/null;
 
     document.title = APP_TITLE;
     document.getElementById('appHeading').textContent = APP_TITLE;
     document.getElementById('appSubtitle').textContent =
       `Navigation projection of ${AFTER_DATA.summary.total_docs} documents. Select a destination to inspect its scoped reads and guards.`;
+
+    document.getElementById('reportSource').textContent =
+      `Report from ${new Date(REPORT_SOURCE.made).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}.` +
+      (REPORT_SOURCE.stale ? ` Out of date: ${REPORT_SOURCE.stale} of its documents had changed when this page was made.` : '');
 
     const HAS_BASELINE = JSON.stringify(BEFORE_DATA) !== JSON.stringify(AFTER_DATA);
 

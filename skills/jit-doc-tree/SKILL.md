@@ -1,15 +1,19 @@
 ---
 name: jit-doc-tree
-description: "Organize repository documentation so an agent can find the owning guide from a request. Validate Markdown routes, read scopes, instruction sizes and the source excerpt returned by live lookup."
+description: "Organize repository documentation so an agent can find the owning guide from a request. Turn a monolithic, scattered or contradictory set of docs into a clean tree without losing content. Validate Markdown routes, read scopes, instruction sizes and the source excerpt returned by live lookup."
 ---
 
 # JIT documentation tree
 
 Start at the instructions a fresh agent receives. The startup file holds standing rules and points to domain indexes. Each index maps a recognizable question to the guide, section or evidence that answers it. Keep instructions at their owning source. A short opening should explain when to read a longer guide.
 
+## Reorganize scattered or monolithic documentation
+
+When the repository has no startup file, one oversized file, or notes that repeat and contradict each other, follow [the reorganization steps](references/restructure.md). They record every existing statement, settle conflicts from the code or with question cards to the owner, and prove that nothing was lost. The sections below cover a tree that is already in order.
+
 ## Build and inspect the routes
 
-Run the [skill launcher](scripts/jit-doc-tree) (or an installed `jit-doc-tree` binary) with `--help` for flags. Its commands are `validate`, `compile`, `reduce`, `graph`, `report` and `fix`. The JSON report contains the per-document routes, alternatives and `orphan_plan`. Pass `--include-skills` (or repeatable `--skills-dir DIR`) to include workspace `.agents/skills/` and global `~/.codex/skills/` in validation, reporting script-backed vs. prose-only coverage and turn-0 frontmatter token cost. Place an optional `.jit-doc-tree.toml` at the repository root (or pass `--config PATH`) to declare domain `hub_files`, `evidence_prefixes`, `sealed_prefixes`, `reference_prefixes`, `[[subsystem]]` groupings and structured JSON `[[manifest]]` route sources.
+Run the [skill launcher](scripts/jit-doc-tree) (or an installed `jit-doc-tree` binary) with `--help` for flags. Its commands are `validate`, `compile`, `reduce`, `graph`, `report`, `fix`, `inventory` and `preserve`. The JSON report contains the per-document routes, alternatives and `orphan_plan`. Pass `--include-skills` (or repeatable `--skills-dir DIR`) to include workspace `.agents/skills/` and global `~/.codex/skills/` in validation, reporting script-backed vs. prose-only coverage and turn-0 frontmatter token cost. Place an optional `.jit-doc-tree.toml` at the repository root (or pass `--config PATH`) to declare domain `hub_files`, `evidence_prefixes`, `sealed_prefixes`, `reference_prefixes`, `[[subsystem]]` groupings and structured JSON `[[manifest]]` route sources.
 
 Capture a report before changing a tree. Run the same commands against the same checkout and root afterward, with `audit` set to a scratch directory for the task:
 
@@ -39,6 +43,6 @@ Walk the domain routes from startup. At each fork, read the question as a new ag
 
 If the workspace provides a bounded search or section reader, run the request against it and read the returned file and anchor excerpt directly. Otherwise inspect the exact section or nine-line opening named by the route's read scope. Verify that the excerpt contains the answer. Report the rank of the first suitable result, misleading alternatives and any answer clipped out of the excerpt. Distinguish useful alternate authorities from wrong matches. A path opening successfully proves file access; a correct answer in the excerpt proves more.
 
-For an interactive comparison, save the updated report as `after.json` and run the [explorer renderer](scripts/render-explorer.py) with `--before`, `--after` and `--out` paths in task scratch. Its [template](references/explorer-template.html) displays the graph projection and the read scope, guard and source location of a hop. The explorer opens as an overview: siblings collapse into subsystem clusters, so a tree of several hundred documents starts at about a dozen boxes. Click a cluster to open it, search or filter to cut the tree down, use Focus to show only the selected document's path from the root and its children, or click a row in the Reduction tab to jump to that fat hub or orphan. Compare structural coverage, unresolved findings and estimated read costs separately from request results.
+For an interactive view, run the [explorer renderer](scripts/render-explorer.py) with `--repo`, `--root` and an `--out` path in task scratch. It reports on the tree as it is now. Add `--before` with the report captured earlier to compare. Pass `--after` only to draw a saved report instead; the page shows when its report was made and whether documents have changed since. Its [template](references/explorer-template.html) displays the graph projection and the read scope, guard and source location of a hop. The explorer opens as an overview: siblings collapse into subsystem clusters, so a tree of several hundred documents starts at about a dozen boxes. Click a cluster to open it, search or filter to cut the tree down, use Focus to show only the selected document's path from the root and its children, or click a row in the Reduction tab to jump to that fat hub or orphan. Compare structural coverage, unresolved findings and estimated read costs separately from request results.
 
 When maintaining the skill, run [the command and directive smoke check](scripts/check-skill.py) with `--scratch DIR`. The `jit-doc-tree` Rust test suite covers scope reopening, competing guards, hidden links, manifest routes and nested instruction limits. Exercise any workspace lookup helper and the rendered explorer separately.

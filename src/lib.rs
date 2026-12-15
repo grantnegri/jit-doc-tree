@@ -1,6 +1,7 @@
 //! Deterministic validator, constraint compiler, graph reducer, and token minimizer for JIT doc trees.
 
 pub mod config;
+pub mod content;
 pub mod dominator;
 pub mod fix;
 pub mod git_tree;
@@ -111,6 +112,42 @@ mod tests {
     use std::fs;
     use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn files_the_client_loads_are_reachable_and_imports_are_followed() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "jit_doc_tree_client_{}_{stamp}",
+            std::process::id()
+        ));
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write("AGENTS.md", "# Rules\n\nSee [evals](evals/).\n");
+        write("evals/README.md", "# Evals\n");
+        write("CLAUDE.md", "@AGENTS.md\n@docs/claude.md\n");
+        write("docs/claude.md", "# Claude only\n");
+        write("src/AGENTS.md", "# Source rules\n");
+        write("skills/x/SKILL.md", "# X\n");
+        write("docs/lost.md", "# Nobody links here\n");
+        std::os::unix::fs::symlink("gone.md\n", dir.join("README.md")).unwrap();
+        track_fixture(&dir);
+        let bundle = analyze_repo(&dir, "AGENTS.md", None).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        let orphans: Vec<_> = bundle
+            .reduced
+            .orphan_plan
+            .iter()
+            .map(|p| p.orphan.as_str())
+            .collect();
+        assert_eq!(orphans, ["docs/lost.md"]);
+        assert!(bundle.reduced.strict_sccs.is_empty());
+    }
 
     fn track_fixture(dir: &Path) {
         for args in [

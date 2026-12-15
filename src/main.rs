@@ -4,8 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use jit_doc_tree::content::{check_preserved, render_inventory};
 use jit_doc_tree::git_tree::validate_rev_arg;
 use jit_doc_tree::graph::{AGENTS_MD_MAX_BYTES, CODEX_CHAIN_MAX_BYTES};
+use jit_doc_tree::parser::{load_config, read_documents};
 use jit_doc_tree::{
     AnalysisBundle, analyze_repo_at_rev_with_options, analyze_repo_with_options, render,
 };
@@ -35,6 +37,8 @@ SUBCOMMANDS:
     reduce     Compute a document-level graph projection and identify fat-hub bypasses
     graph      Render Mermaid, DOT, or JSON graph
     report     Emit full summary + JSON/Mermaid/Markdown files
+    inventory  List every statement in the documents, and what several documents repeat or name
+    preserve   Check that every statement at --before is still present, or accounted for in --ledger
 
 OPTIONS:
     --repo <DIR>                        Repository root [default: auto-detected repository root or cwd]
@@ -45,6 +49,8 @@ OPTIONS:
     --max-startup-bytes <N>             Per-file byte ceiling for root, AGENTS.md, and .agents/rules/*.md [default: 24000]
     --max-instruction-chain-bytes <N>   Maximum root-to-leaf AGENTS.md chain byte ceiling [default: 32768]
     --json                              (validate) Emit structured JSON validation summary
+    --before <REV>                      (preserve) Revision that holds the original documents [default: HEAD]
+    --ledger <PATH>                     (preserve) Lines of `<id> moved <path>` or `<id> dropped <reason>`
     --apply                             (fix) Write the drafted routes; rolls back if checks get worse
     --format <FMT>                      Output format: json | mermaid | dot | markdown [default varies by subcommand]
     --collapse-leaves                   Group terminal leaves by subsystem under each router in Mermaid output
@@ -68,6 +74,8 @@ struct CliOpts {
     max_instruction_chain_bytes: usize,
     json: bool,
     apply: bool,
+    before: Option<String>,
+    ledger: Option<PathBuf>,
     format: Option<String>,
     collapse_leaves: bool,
     include_skills: bool,
@@ -104,6 +112,8 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<Cli
         max_instruction_chain_bytes: CODEX_CHAIN_MAX_BYTES,
         json: false,
         apply: false,
+        before: None,
+        ledger: None,
         format: None,
         collapse_leaves: false,
         include_skills: false,
@@ -179,6 +189,16 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<Cli
             }
             "--json" => opts.json = true,
             "--apply" => opts.apply = true,
+            "--before" => {
+                i += 1;
+                let rev = rest.get(i).ok_or("missing --before value")?;
+                validate_rev_arg(rev)?;
+                opts.before = Some(rev.clone());
+            }
+            "--ledger" => {
+                i += 1;
+                opts.ledger = Some(PathBuf::from(rest.get(i).ok_or("missing --ledger value")?));
+            }
             "--format" => {
                 i += 1;
                 opts.format = Some(rest.get(i).ok_or("missing --format value")?.clone());
@@ -252,7 +272,15 @@ fn write_or_print(path: Option<&Path>, text: &str) -> Result<(), String> {
         }
         fs::write(p, text).map_err(|e| format!("write {}: {e}", p.display()))?;
     } else {
-        print!("{text}");
+        let mut out = std::io::stdout().lock();
+        let newline = if text.ends_with('\n') { "" } else { "\n" };
+        match std::io::Write::write_all(&mut out, format!("{text}{newline}").as_bytes()) {
+            // The reader, such as `head`, has what it wanted.
+            Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+                return Err(format!("write stdout: {error}"));
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -476,6 +504,46 @@ fn run() -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     };
     let repo_root = find_repo_root(opts.repo, opts.rev.is_some())?;
+    if opts.sub == "inventory" {
+        let config = load_config(&repo_root, opts.config.as_deref())?;
+        let docs = read_documents(&repo_root, opts.rev.as_deref(), &config)?;
+        write_or_print(opts.out.as_deref(), &render_inventory(&docs))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if opts.sub == "preserve" {
+        // One configuration for both sides, so a document excluded now is not reported as lost.
+        let config = load_config(&repo_root, opts.config.as_deref())?;
+        let before = read_documents(
+            &repo_root,
+            Some(opts.before.as_deref().unwrap_or("HEAD")),
+            &config,
+        )?;
+        let after = read_documents(&repo_root, opts.rev.as_deref(), &config)?;
+        let ledger = match &opts.ledger {
+            Some(path) if !path.exists() => {
+                eprintln!(
+                    "note: {} does not exist yet; checking without a ledger",
+                    path.display()
+                );
+                String::new()
+            }
+            Some(path) => fs::read_to_string(path)
+                .map_err(|e| format!("failed to read ledger `{}`: {e}", path.display()))?,
+            None => String::new(),
+        };
+        let (report, ok) = check_preserved(&before, &after, &ledger, |path| {
+            after
+                .get(path)
+                .cloned()
+                .or_else(|| fs::read_to_string(repo_root.join(path)).ok())
+        })?;
+        write_or_print(opts.out.as_deref(), &report)?;
+        return Ok(if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        });
+    }
     let mut skill_dirs = opts.skills_dirs;
     if opts.include_skills {
         let workspace_skills = repo_root.join(".agents/skills");

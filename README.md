@@ -12,11 +12,57 @@ Everything an agent reads takes up context, so one big manual costs every task t
 [![Agent Skill](https://img.shields.io/badge/agent%20skill-Codex%20%C2%B7%20Claude%20%C2%B7%20Cursor%20%C2%B7%20Gemini-6366f1)](#install-the-agent-skill)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-64748b)](#license)
 
-[Why Scope Matters](#why-scope-aware-routing-matters) · [Results](#results-on-a-real-repository) · [Comparison](#how-it-compares) · [Quick Start](#quick-start) · [CLI Reference](#cli-reference) · [Directives](#authoring-routes-and-directives) · [HTML Explorer](#interactive-html-diff-explorer) · [Configuration](#optional-jit-doc-treetoml-configuration) · [CI & Hooks](#ci-and-pre-push-integration)
-
 </div>
 
 ![An agent sent to one section of ops.md finds the link inside it and never sees the link outside it. A link checker passes both; jit-doc-tree reports the missed one.](assets/hero.svg)
+
+## What happens when you add it
+
+You install two things: a command-line checker, and a skill that teaches your coding agent how to use it.
+
+**Will it refactor my messy docs?** Yes, your agent will, when you ask. The skill walks it through five jobs:
+
+1. List every statement in your current docs, and spot repeats.
+2. Check facts against your code, and drop what is out of date.
+3. Ask you about conflicts it can't settle, as question cards.
+4. Move everything into a small startup file and short linked guides.
+5. Account for every original statement: kept as it was, moved and reworded, or dropped for a reason you can read.
+
+**What changes by itself?** Nothing. Installing it edits no files, and you review the result like any other diff.
+
+**Do I need a special format?** No. It reads ordinary Markdown links, headings and tables.
+
+**Is it worth it?** It depends on how much stale or rarely needed text your agent loads every session. In test rebuilds on local copies, that text shrank by 90% for Cline (66 KB to 6 KB) and by 25% for Next.js (31 KB to 23 KB). [See all results](#results).
+
+### Try it
+
+Install both (needs [Rust](https://rustup.rs) 1.85+ and Node):
+
+```bash
+cargo install --git https://github.com/grantnegri/jit-doc-tree
+```
+
+```bash
+npx skills add grantnegri/jit-doc-tree
+```
+
+Then, in your repository, ask your agent:
+
+> Use the jit-doc-tree skill to reorganize this repository's documentation. Show me the plan and any conflicts before you edit.
+
+To see what your docs say today, and what they repeat, without changing anything:
+
+```bash
+jit-doc-tree inventory
+```
+
+---
+
+# Reference
+
+The rest of this page is detail for coding agents, CI and anyone who wants the exact behavior.
+
+[Why Scope Matters](#why-scope-aware-routing-matters) · [Results](#results) · [Comparison](#how-it-compares) · [Quick Start](#quick-start) · [CLI Reference](#cli-reference) · [Directives](#authoring-routes-and-directives) · [HTML Explorer](#interactive-html-diff-explorer) · [Configuration](#optional-jit-doc-treetoml-configuration) · [CI & Hooks](#ci-and-pre-push-integration)
 
 `jit-doc-tree` treats repository documentation as an executable routing graph starting from the instructions a fresh coding agent loads on turn zero (`AGENTS.md`, `CLAUDE.md`, or `README.md`). It ships as a **zero-dependency Rust CLI** paired with a **portable agent skill** (`skills/jit-doc-tree`) and a standalone **Before/After HTML read-trace explorer**.
 
@@ -32,7 +78,38 @@ Coding agents impose hard byte caps on startup instruction files (commonly 24 KB
 
 `jit-doc-tree` models the exact line range visible at each hop, compiles predicates across every path, computes the DAG transitive reduction and immediate dominators, and validates committed Git trees directly from object storage (`--rev HEAD`) in milliseconds.
 
-## Results on a Real Repository
+## Results
+
+All token counts are the tool's estimates. The public repositories were tested on local copies in December 2026; their maintainers were not involved.
+
+### Full rebuilds by an agent
+
+A fresh agent followed the skill on each repository's agent-facing documentation.
+
+| | Next.js | Cline |
+| --- | ---: | ---: |
+| Loaded every session | 31,016 → 23,373 bytes (**-25%**) | 65,587 → 6,345 bytes (**-90%**) |
+| Documents reachable from startup | 43 of 138 → 142 of 142 | 5 of 24 → 26 of 26 |
+| Original statements kept word for word | 5,313 of 5,348 | 2,994 of 3,652 |
+| Reworded and moved | 2 | 56 |
+| Dropped with a recorded reason | 33 | 602 |
+
+Cline's old guides described code that no longer exists, which is why so much was dropped. A maintainer would still need to approve that.
+
+### Automatic repair on the 100 most-starred GitHub repositories
+
+`fix --apply` ran on 99 of them, with 62,980 documents. It only adds links and index pages, so it does not shorten files, repair broken links or settle contradictions. Linux has no Markdown file at its root and was not measured.
+
+| | Before | After | Change |
+| --- | ---: | ---: | --- |
+| Documents reachable from startup | 12,104 (19%) | 62,965 (almost 100%) | 2,635 index pages added |
+| Startup tokens, all repositories | 1,026,265 | 1,037,753 | +1.1% |
+| Startup tokens, the 50 with an agent startup file | 143,407 | 151,980 | +6.0% |
+| Mean tokens to a document that was already reachable | 22,237 | 19,095 | **-14.1%** |
+
+The repair does not help everywhere. Reaching the same documents became at least 1% cheaper in 26 repositories and at least 1% dearer in 32. Most of those grew by about 50 tokens, the cost of the added startup row, but two grew by more than a third: DeepSeek Harness (+38%) and rea (+37%). The cause is not known yet.
+
+### One reorganized monorepo
 
 Measured on a 266-document private monorepo maintained by several coding agents, before and after one reorganization pass guided by `jit-doc-tree` (same tokenizer estimate both times):
 
@@ -146,6 +223,8 @@ jit-doc-tree fix --repo . --root AGENTS.md --apply   # write them; rolls back if
 | `reduce` | Compute DAG transitive reduction, immediate dominators, fat-hub candidates, and `orphan_plan` | `json` (`markdown` supported) |
 | `graph` | Render the documentation routing graph for visualization | `mermaid` (`dot`, `json` supported) |
 | `report` | Print Markdown summary and optionally write full JSON (`--out-json`) and Mermaid (`--out-mermaid`) artifacts | `markdown` |
+| `inventory` | List every sentence, table row and code line of the Markdown files and Cursor rules (`.mdc`) with a stable ID, then what several documents repeat word for word or name in code spans | Plain text |
+| `preserve` | Compare the documents with `--before REV` (default `HEAD`): exits `1` until each earlier statement is present word for word or listed in `--ledger` as `<id> moved <path>` or `<id> dropped <reason>`. A moved statement must keep its code spans and numbers. It does not compare meaning | Plain text |
 | `fix` | Draft (and with `--apply`, write) route rows that wire orphans and bypass fat hubs; `--apply` rolls back if orphans, dead links, cycles or byte limits get worse | Plain text |
 
 ### Options
@@ -168,6 +247,8 @@ jit-doc-tree fix --repo . --root AGENTS.md --apply   # write them; rolls back if
 | `--out-json <PATH>` | None | (`report`) Write complete compiled + reduced JSON snapshot for `render-explorer.py` |
 | `--out-mermaid <PATH>` | None | (`report`) Write collapsed Mermaid flowchart |
 | `--out-md <PATH>` | None | (`report`) Write Markdown audit report |
+| `--before <REV>` | `HEAD` | (`preserve`) Revision that holds the original documents |
+| `--ledger <PATH>` | None | (`preserve`) Where reworded statements went and why others were dropped |
 | `--apply` | Off | (`fix`) Write the drafted routes instead of only printing them |
 
 ---
@@ -201,21 +282,21 @@ Supported `jit-role` values: `root`, `hub`, `guide`, `reference`, `evidence`.
 
 ![JIT-IR Documentation Tree HTML Explorer Preview](assets/explorer-preview.svg)
 
-When refactoring documentation routes or trimming startup tokens, capture `before.json` and `after.json` snapshots and generate a self-contained HTML explorer (zero external CDN requests or server needed):
+When refactoring documentation routes or trimming startup tokens, capture a `before.json` snapshot, make your edits, and generate a self-contained HTML explorer (zero external CDN requests or server needed):
 
 ```bash
 # 1. Capture baseline snapshot before editing
 jit-doc-tree report --repo . --root AGENTS.md --out-json /tmp/before.json
 
-# 2. Edit Markdown routes, split fat hubs, or add directives, then capture after.json
-jit-doc-tree report --repo . --root AGENTS.md --out-json /tmp/after.json
-
-# 3. Render standalone interactive Before/After HTML explorer
+# 2. Edit Markdown routes, split fat hubs, or add directives, then render the explorer.
+#    It reports on the tree as it is now; leave out --before to see only the current state.
 python3 skills/jit-doc-tree/scripts/render-explorer.py \
+  --repo . --root AGENTS.md \
   --before /tmp/before.json \
-  --after /tmp/after.json \
   --out /tmp/doc-tree-explorer.html
 ```
+
+Pass `--after FILE` to draw a saved report instead. The page shows when its report was made and warns when documents have changed since.
 
 Open `/tmp/doc-tree-explorer.html` in any browser to inspect reachability deltas, search by guard predicate or path, step hop-by-hop through representative and alternate read traces, and spot reopened files or fat hubs.
 
@@ -341,6 +422,7 @@ jit-doc-tree/
     │   ├── render-explorer.py                  # Standalone Before/After HTML diff generator
     │   └── check-skill.py                      # Documented CLI & directive smoke test
     └── references/
+        ├── restructure.md                      # Steps for reorganizing scattered or monolithic docs
         ├── explorer-template.html              # Interactive single-file explorer UI
         └── explorer.css                        # Explorer styles
 ```
