@@ -2057,11 +2057,11 @@ fn normalize_rel(s: &str) -> String {
     s.replace('\\', "/").trim_start_matches("./").to_string()
 }
 
-fn table_cells(line: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn table_cells(line: &str) -> impl Iterator<Item = &str> {
     line.trim().trim_matches('|').split('|').map(str::trim)
 }
 
-fn is_table_separator(line: &str) -> bool {
+pub(crate) fn is_table_separator(line: &str) -> bool {
     line.contains('|')
         && table_cells(line).all(|cell| {
             let dashes = cell.trim_matches(':');
@@ -2069,7 +2069,7 @@ fn is_table_separator(line: &str) -> bool {
         })
 }
 
-fn route_task_column(header: &str) -> Option<usize> {
+pub(crate) fn route_task_column(header: &str) -> Option<usize> {
     if !header.contains('|') {
         return None;
     }

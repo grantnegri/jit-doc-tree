@@ -121,6 +121,15 @@ Pass `--json` for structured CI output:
 jit-doc-tree validate --repo . --rev HEAD --root AGENTS.md --json
 ```
 
+### Repair Orphans and Fat Hubs Automatically
+
+```bash
+jit-doc-tree fix --repo . --root AGENTS.md           # preview the drafted route rows
+jit-doc-tree fix --repo . --root AGENTS.md --apply   # write them; rolls back if any check gets worse
+```
+
+`fix` adds a row to the recommended router's route table for every orphan and for every document that is reachable only by reading a large guide in full. Review the drafted questions and link labels, then rerun `validate`.
+
 > [!TIP]
 > In a Git repository, `jit-doc-tree` inventories tracked Markdown via `git ls-files`. When drafting a new untracked guide, run `git add -N -- path/to/guide.md` so `validate` includes it before your first commit.
 
@@ -135,6 +144,7 @@ jit-doc-tree validate --repo . --rev HEAD --root AGENTS.md --json
 | `reduce` | Compute DAG transitive reduction, immediate dominators, fat-hub candidates, and `orphan_plan` | `json` (`markdown` supported) |
 | `graph` | Render the documentation routing graph for visualization | `mermaid` (`dot`, `json` supported) |
 | `report` | Print Markdown summary and optionally write full JSON (`--out-json`) and Mermaid (`--out-mermaid`) artifacts | `markdown` |
+| `fix` | Draft (and with `--apply`, write) route rows that wire orphans and bypass fat hubs; `--apply` rolls back if orphans, dead links, cycles or byte limits get worse | Plain text |
 
 ### Options
 
@@ -156,6 +166,7 @@ jit-doc-tree validate --repo . --rev HEAD --root AGENTS.md --json
 | `--out-json <PATH>` | None | (`report`) Write complete compiled + reduced JSON snapshot for `render-explorer.py` |
 | `--out-mermaid <PATH>` | None | (`report`) Write collapsed Mermaid flowchart |
 | `--out-md <PATH>` | None | (`report`) Write Markdown audit report |
+| `--apply` | Off | (`fix`) Write the drafted routes instead of only printing them |
 
 ---
 

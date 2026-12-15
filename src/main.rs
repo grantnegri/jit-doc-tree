@@ -30,6 +30,7 @@ USAGE:
 
 SUBCOMMANDS:
     validate   Check active routes, anchors, directives, strict cycles and instruction byte limits
+    fix        Wire orphans and bypass fat hubs by adding routes to the recommended router (dry run unless --apply)
     compile    Show representative scoped routes, constraints, and token costs by destination (JSON or Markdown)
     reduce     Compute a document-level graph projection and identify fat-hub bypasses
     graph      Render Mermaid, DOT, or JSON graph
@@ -44,6 +45,7 @@ OPTIONS:
     --max-startup-bytes <N>             Per-file byte ceiling for root, AGENTS.md, and .agents/rules/*.md [default: 24000]
     --max-instruction-chain-bytes <N>   Maximum root-to-leaf AGENTS.md chain byte ceiling [default: 32768]
     --json                              (validate) Emit structured JSON validation summary
+    --apply                             (fix) Write the drafted routes; rolls back if checks get worse
     --format <FMT>                      Output format: json | mermaid | dot | markdown [default varies by subcommand]
     --collapse-leaves                   Group terminal leaves by subsystem under each router in Mermaid output
     --include-skills                    Include workspace .agents/skills and global ~/.codex/skills in validation/graph
@@ -65,6 +67,7 @@ struct CliOpts {
     max_startup_bytes: usize,
     max_instruction_chain_bytes: usize,
     json: bool,
+    apply: bool,
     format: Option<String>,
     collapse_leaves: bool,
     include_skills: bool,
@@ -100,6 +103,7 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<Cli
         max_startup_bytes: AGENTS_MD_MAX_BYTES,
         max_instruction_chain_bytes: CODEX_CHAIN_MAX_BYTES,
         json: false,
+        apply: false,
         format: None,
         collapse_leaves: false,
         include_skills: false,
@@ -174,6 +178,7 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<Cli
                     .map_err(|_| format!("invalid --max-instruction-chain-bytes `{v}`"))?;
             }
             "--json" => opts.json = true,
+            "--apply" => opts.apply = true,
             "--format" => {
                 i += 1;
                 opts.format = Some(rest.get(i).ok_or("missing --format value")?.clone());
@@ -490,6 +495,47 @@ fn run() -> Result<ExitCode, String> {
         {
             skill_dirs.push(codex_skills);
         }
+    }
+    if opts.sub == "fix" {
+        if opts.rev.is_some() {
+            return Err(
+                "`fix` edits the working tree and cannot be combined with --rev".to_string(),
+            );
+        }
+        let outcome = jit_doc_tree::fix::run_fix(
+            &repo_root,
+            &opts.root_doc,
+            opts.fat_hub_tokens,
+            &skill_dirs,
+            opts.config.as_deref(),
+            opts.apply,
+        )?;
+        for insertion in &outcome.plan {
+            println!("{}", insertion.describe());
+        }
+        if outcome.plan.is_empty() {
+            println!("fix: nothing to repair (no orphans or fat-hub bypasses)");
+            return Ok(ExitCode::SUCCESS);
+        }
+        if let Some(reason) = &outcome.rollback_reason {
+            eprintln!("fix: rolled back all edits because {reason}");
+            return Ok(ExitCode::from(1));
+        }
+        if outcome.applied {
+            let routers: std::collections::BTreeSet<_> =
+                outcome.plan.iter().map(|p| p.router.as_str()).collect();
+            println!(
+                "applied {} routes in {} files; review wording of drafted questions",
+                outcome.plan.len(),
+                routers.len()
+            );
+        } else {
+            println!(
+                "{} routes drafted (dry run); rerun with --apply to write them",
+                outcome.plan.len()
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
     }
     let bundle = match opts.rev.as_deref() {
         Some(rev) => analyze_repo_at_rev_with_options(

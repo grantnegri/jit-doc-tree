@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod dominator;
+pub mod fix;
 pub mod git_tree;
 pub mod graph;
 pub mod guard;
