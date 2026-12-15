@@ -2,7 +2,9 @@
 
 # jit-doc-tree
 
-**Deterministic compiler, scope-visibility validator, and DAG reducer for coding-agent Markdown documentation trees.**
+**A JIT (just-in-time) doc tree is a chain of short guides, each pointing to the next, so an agent loads only what its task needs.**
+
+Everything an agent reads takes up context, so one big manual costs every task the full price. Chained reads keep startup small, but only if every link in the chain is one the agent will see. `jit-doc-tree` checks that.
 
 [![CI](https://github.com/grantnegri/jit-doc-tree/actions/workflows/ci.yml/badge.svg)](https://github.com/grantnegri/jit-doc-tree/actions/workflows/ci.yml)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B%20(2024)-0284c7?logo=rust)](Cargo.toml)

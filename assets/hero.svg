@@ -1,66 +1,86 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 560" width="1080" height="560" role="img" aria-labelledby="hero-title hero-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 590" width="1080" height="590" role="img" aria-labelledby="hero-title hero-desc">
   <title id="hero-title">A working link can still be invisible to an agent</title>
-  <desc id="hero-desc">AGENTS.md sends an agent to the Restore section of ops.md, lines 42 to 68. The agent sees the link to backup.md in that section and opens it. A second link, to runbook.md on line 184, is outside the section, so the agent never sees it. A link checker passes both links. jit-doc-tree validate reports that runbook.md cannot be reached, and jit-doc-tree fix adds a route to it.</desc>
+  <desc id="hero-desc">A JIT doc tree is a chain of short guides, each pointing to the next, so an agent loads only what its task needs. AGENTS.md sends an agent to the Restore section of ops.md, lines 42 to 68. The agent sees the link to backup.md in that section and opens it. A second link, to runbook.md on line 184, is outside the section, so the agent never sees it. A link checker passes both links. jit-doc-tree validate reports that runbook.md cannot be reached, and jit-doc-tree fix adds a route to it.</desc>
   <defs>
     <style>
-      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; fill: #1f2937; font-size: 17px; }
-      .title { font-size: 28px; font-weight: 700; }
-      .step { font-weight: 700; }
-      .file { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; font-weight: 700; }
-      .code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
-      .soft { fill: #4b5563; }
-      .good { fill: #166534; }
-      .bad { fill: #b42318; }
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; fill: #E2E8F0; font-size: 16.5px; }
+      .title { font-size: 25px; font-weight: 700; fill: #F8FAFC; }
+      .file, .code, .step, .tag { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; }
+      .file { font-weight: 700; fill: #F1F5F9; }
+      .code { fill: #7DD3FC; font-size: 16px; }
+      .step { font-size: 14px; font-weight: 700; letter-spacing: 0.8px; }
+      .tag { font-size: 13px; font-weight: 700; text-anchor: middle; }
+      .soft { fill: #94A3B8; }
+      .good { fill: #6EE7B7; }
+      .bad { fill: #FDA4AF; }
       .strong { font-weight: 700; }
     </style>
-    <marker id="seen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#15803d"/></marker>
+    <pattern id="dot-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#334155" opacity="0.45"/>
+    </pattern>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#090E1A"/>
+    </linearGradient>
   </defs>
 
-  <rect x="1" y="1" width="1078" height="558" rx="14" fill="#ffffff" stroke="#d1d5db" stroke-width="2"/>
+  <rect x="4" y="4" width="1072" height="582" rx="16" fill="url(#bg-grad)" stroke="#1E293B" stroke-width="1.5"/>
+  <rect x="4" y="4" width="1072" height="582" rx="16" fill="url(#dot-grid)"/>
 
-  <text x="40" y="54" class="title">A working link can still be invisible to an agent</text>
-  <text x="40" y="84" class="soft">Agents often read only the section they are sent to. Links elsewhere in the file go unseen.</text>
+  <text x="36" y="48" class="title">A working link can still be invisible to an agent</text>
+  <text x="36" y="78">A JIT doc tree is a chain of short guides, each pointing to the next, so an agent loads only what its task needs.</text>
+  <text x="36" y="104" class="soft">The catch: agents often read only the section they are sent to. Links elsewhere in the file go unseen.</text>
 
-  <text x="40" y="134" class="step">1. The agent starts here</text>
-  <text x="400" y="134" class="step">2. It reads one section</text>
-  <text x="800" y="134" class="step">3. What it finds</text>
+  <g transform="translate(0 30)">
+  <!-- Column panels -->
+  <rect x="32" y="98" width="296" height="322" rx="12" fill="#0F172A" fill-opacity="0.92" stroke="#1E293B" stroke-width="1.2"/>
+  <rect x="380" y="98" width="332" height="322" rx="12" fill="#0F172A" fill-opacity="0.92" stroke="#1E293B" stroke-width="1.2"/>
+  <rect x="776" y="98" width="272" height="322" rx="12" fill="#0F172A" fill-opacity="0.92" stroke="#1E293B" stroke-width="1.2"/>
+  <text x="48" y="126" class="step" style="fill:#38BDF8">1. AGENT STARTS HERE</text>
+  <text x="396" y="126" class="step" style="fill:#A5B4FC">2. READS ONE SECTION</text>
+  <text x="792" y="126" class="step" style="fill:#34D399">3. WHAT IT FINDS</text>
 
   <!-- Start file -->
-  <rect x="40" y="152" width="270" height="128" rx="8" fill="#f9fafb" stroke="#9ca3af" stroke-width="1.5"/>
-  <text x="58" y="182" class="file">AGENTS.md</text>
-  <text x="58" y="216">Restoring a backup?</text>
-  <text x="58" y="244">Read <tspan class="code">ops.md#restore</tspan></text>
+  <rect x="48" y="142" width="264" height="122" rx="8" fill="#111827" stroke="#0284C7" stroke-width="1.5"/>
+  <text x="64" y="171" class="file">AGENTS.md</text>
+  <text x="64" y="208">Restoring a backup?</text>
+  <text x="64" y="237">Read <tspan class="code">ops.md#restore</tspan></text>
 
   <!-- Guide -->
-  <rect x="400" y="152" width="290" height="258" rx="8" fill="#f9fafb" stroke="#9ca3af" stroke-width="1.5"/>
-  <text x="418" y="182" class="file">ops.md</text>
-  <rect x="410" y="196" width="270" height="84" rx="6" fill="#dcfce7" stroke="#15803d" stroke-width="2"/>
-  <text x="424" y="224" class="good strong">Lines 42–68: read</text>
-  <text x="424" y="256">See <tspan class="code">backup.md</tspan></text>
-  <rect x="410" y="316" width="270" height="84" rx="6" fill="#ffffff" stroke="#b42318" stroke-width="2" stroke-dasharray="7 5"/>
-  <text x="424" y="344" class="bad strong">Line 184: not read</text>
-  <text x="424" y="376">See <tspan class="code">runbook.md</tspan></text>
+  <rect x="396" y="142" width="300" height="262" rx="8" fill="#111827" stroke="#334155" stroke-width="1.5"/>
+  <text x="412" y="171" class="file">ops.md</text>
+  <rect x="408" y="186" width="276" height="88" rx="6" fill="#064E3B" fill-opacity="0.32" stroke="#10B981" stroke-width="1.8"/>
+  <text x="422" y="217" class="strong">Lines 42–68</text>
+  <rect x="604" y="199" width="68" height="25" rx="4" fill="#065F46"/>
+  <text x="638" y="216" class="tag good">READ</text>
+  <text x="422" y="252">See <tspan class="code">backup.md</tspan></text>
+  <rect x="408" y="304" width="276" height="88" rx="6" fill="#450A0A" fill-opacity="0.32" stroke="#F43F5E" stroke-width="1.8" stroke-dasharray="6 4"/>
+  <text x="422" y="335" class="strong">Line 184</text>
+  <rect x="576" y="317" width="96" height="25" rx="4" fill="#881337"/>
+  <text x="624" y="334" class="tag bad">NOT READ</text>
+  <text x="422" y="370">See <tspan class="code">runbook.md</tspan></text>
 
   <!-- Destinations -->
-  <rect x="800" y="196" width="240" height="84" rx="8" fill="#dcfce7" stroke="#15803d" stroke-width="2"/>
-  <text x="818" y="226" class="file">backup.md</text>
-  <text x="818" y="256" class="good strong">Found</text>
-  <rect x="800" y="316" width="240" height="84" rx="8" fill="#ffffff" stroke="#b42318" stroke-width="2" stroke-dasharray="7 5"/>
-  <text x="818" y="346" class="file">runbook.md</text>
-  <text x="818" y="376" class="bad strong">Never found</text>
+  <rect x="792" y="186" width="240" height="88" rx="8" fill="#064E3B" fill-opacity="0.32" stroke="#10B981" stroke-width="1.8"/>
+  <text x="808" y="217" class="file">backup.md</text>
+  <text x="808" y="252" class="good strong">Found</text>
+  <rect x="792" y="304" width="240" height="88" rx="8" fill="#450A0A" fill-opacity="0.32" stroke="#F43F5E" stroke-width="1.8" stroke-dasharray="6 4"/>
+  <text x="808" y="335" class="file">runbook.md</text>
+  <text x="808" y="370" class="bad strong">Never found</text>
 
   <!-- Reading path -->
-  <path d="M310 238H408" stroke="#15803d" stroke-width="3" fill="none" marker-end="url(#seen)"/>
-  <path d="M680 238H792" stroke="#15803d" stroke-width="3" fill="none" marker-end="url(#seen)"/>
-  <path d="M680 358H724M756 358H800" stroke="#b42318" stroke-width="3" stroke-dasharray="7 5" fill="none"/>
-  <path d="M732 350L748 366M748 350L732 366" stroke="#b42318" stroke-width="3" stroke-linecap="round"/>
+  <path d="M312 230H399M684 230H783" stroke="#34D399" stroke-width="2.5" fill="none"/>
+  <path d="M408 230L397 224V236zM792 230L781 224V236z" fill="#34D399"/>
+  <path d="M684 348H728M756 348H792" stroke="#FB7185" stroke-width="2.5" stroke-dasharray="6 4" fill="none"/>
+  <path d="M734 340L750 356M750 340L734 356" stroke="#FB7185" stroke-width="2.8" stroke-linecap="round"/>
 
   <!-- What each tool says -->
-  <line x1="40" y1="438" x2="1040" y2="438" stroke="#d1d5db" stroke-width="1.5"/>
-  <text x="40" y="470">Link checker</text>
-  <text x="310" y="470"><tspan class="good strong">Passes.</tspan> Both links point to real files.</text>
-  <text x="40" y="502" class="code">jit-doc-tree validate</text>
-  <text x="310" y="502"><tspan class="bad strong">Fails.</tspan> No route from AGENTS.md reaches runbook.md.</text>
-  <text x="40" y="534" class="code">jit-doc-tree fix</text>
-  <text x="310" y="534">Adds a link to runbook.md in a file the agent does read.</text>
+  <rect x="32" y="434" width="1016" height="106" rx="10" fill="#0F172A" fill-opacity="0.92" stroke="#1E293B" stroke-width="1.2"/>
+  <text x="48" y="462" class="soft">Link checker</text>
+  <text x="312" y="462"><tspan class="good strong">Passes.</tspan> Both links point to real files.</text>
+  <text x="48" y="493" class="code">jit-doc-tree validate</text>
+  <text x="312" y="493"><tspan class="bad strong">Fails.</tspan> No route from AGENTS.md reaches runbook.md.</text>
+  <text x="48" y="524" class="code">jit-doc-tree fix</text>
+  <text x="312" y="524">Adds a link to runbook.md in a file the agent does read.</text>
+  </g>
 </svg>
