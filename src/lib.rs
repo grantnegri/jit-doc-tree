@@ -279,6 +279,44 @@ mod tests {
     }
 
     #[test]
+    fn reports_minimum_read_cost_without_replacing_authored_navigation() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("jit-doc-tree-minimum-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let long_guide = format!(
+            "# Long guide\n\n{}\n| Task | Read |\n|---|---|\n| Find the hub | [Hub](hub.md) |\n",
+            "Background that is costly to read every time.\n".repeat(40)
+        );
+        for (path, content) in [
+            (
+                "AGENTS.md",
+                "# Start\n\nSee [hub](hub.md).\n\n| Task | Read |\n|---|---|\n| Start | [Long guide](long.md) |\n",
+            ),
+            ("long.md", &long_guide),
+            (
+                "hub.md",
+                "# Hub\n\n| Task | Read |\n|---|---|\n| Finish | [Leaf](leaf.md) |\n",
+            ),
+            ("leaf.md", "# Leaf\n"),
+        ] {
+            fs::write(dir.join(path), content).unwrap();
+        }
+        track_fixture(&dir);
+        let analysis = analyze_repo(&dir, "AGENTS.md", None).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let leaf = &analysis.compiled.paths["leaf.md"];
+        assert!(leaf.strict_jit_reachable);
+        assert_eq!(leaf.hops[0].to, "long.md");
+        assert_eq!(
+            graph::minimum_read_tokens(&analysis.repo)["leaf.md"],
+            leaf.tokens.total - analysis.repo.docs["long.md"].metrics.full_tokens
+        );
+    }
+
+    #[test]
     fn structured_routes_keep_scope_and_use_manifest_cues() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

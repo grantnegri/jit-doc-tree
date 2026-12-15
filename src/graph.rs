@@ -147,6 +147,7 @@ type RouteState<'a> = (ReadScope<'a>, GuardTerms<'a>);
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd)]
 struct RouteScore {
+    cost_priority: usize,
     cross_refs: usize,
     manifest_hops: usize,
     list_hops: usize,
@@ -155,8 +156,9 @@ struct RouteScore {
 }
 
 impl RouteScore {
-    fn follow(self, edge: &DocEdge, read_tokens: usize) -> Self {
+    fn follow(self, edge: &DocEdge, read_tokens: usize, cost_first: bool) -> Self {
         Self {
+            cost_priority: self.cost_priority + if cost_first { read_tokens } else { 0 },
             cross_refs: self.cross_refs + usize::from(edge.kind == EdgeKind::CrossRef),
             manifest_hops: self.manifest_hops + usize::from(edge.kind == EdgeKind::Manifest),
             list_hops: self.list_hops + usize::from(edge.kind == EdgeKind::RouteList),
@@ -202,21 +204,37 @@ pub fn compute_median(values: &[usize]) -> usize {
     }
 }
 
-pub fn compile_paths(
-    repo: &ParsedRepo,
-    dominators: &BTreeMap<String, String>,
-    fat_hub_override: Option<usize>,
-) -> CompiledGraph {
-    let root_node = &repo.docs[&repo.root_doc];
-    let startup_bytes = root_node.metrics.full_bytes;
-    let startup_tokens = root_node.metrics.full_tokens;
+type Arrival<'a> = (RouteScore, RouteState<'a>, &'a DocEdge);
 
-    let doc_tokens: Vec<usize> = repo.docs.values().map(|d| d.metrics.full_tokens).collect();
-    let median_doc_tokens = compute_median(&doc_tokens);
-    // Derived corpus threshold: 4x median document token size unless overridden by caller.
-    let fat_hub_threshold =
-        fat_hub_override.unwrap_or_else(|| median_doc_tokens.saturating_mul(4).max(1));
+struct RouteSearch<'a> {
+    root: RouteState<'a>,
+    parents: BTreeMap<RouteState<'a>, (RouteState<'a>, &'a DocEdge)>,
+    arrivals: BTreeMap<&'a str, Vec<Arrival<'a>>>,
+}
 
+impl<'a> RouteSearch<'a> {
+    fn chain(
+        &self,
+        target: &str,
+        source: &RouteState<'a>,
+        edge: &'a DocEdge,
+    ) -> Option<Vec<&'a DocEdge>> {
+        let mut chain = vec![edge];
+        let mut state = source;
+        while state != &self.root && state.0.0 != target {
+            let (parent, edge) = &self.parents[state];
+            chain.push(*edge);
+            state = parent;
+        }
+        if state != &self.root {
+            return None;
+        }
+        chain.reverse();
+        Some(chain)
+    }
+}
+
+fn search_routes(repo: &ParsedRepo, cost_first: bool) -> RouteSearch<'_> {
     let mut outgoing: BTreeMap<&str, Vec<&DocEdge>> = BTreeMap::new();
     for edge in &repo.edges {
         outgoing.entry(edge.from.as_str()).or_default().push(edge);
@@ -252,6 +270,7 @@ pub fn compile_paths(
             let next_score = score.follow(
                 edge,
                 target_read_cost(&repo.docs[&edge.to], &edge.read_mode),
+                cost_first,
             );
             arrivals
                 .entry(&edge.to)
@@ -290,26 +309,61 @@ pub fn compile_paths(
             }
         }
     }
+    RouteSearch {
+        root,
+        parents,
+        arrivals,
+    }
+}
 
+/// Minimum estimated read cost over scoped, satisfiable routes. The representative
+/// route separately prioritizes authored navigation.
+pub fn minimum_read_tokens(repo: &ParsedRepo) -> BTreeMap<&str, usize> {
+    let startup = repo.docs[&repo.root_doc].metrics.full_tokens;
+    let mut costs = BTreeMap::from([(repo.root_doc.as_str(), startup)]);
+    let mut search = search_routes(repo, true);
+    let arrivals = std::mem::take(&mut search.arrivals);
+    for (target, mut candidates) in arrivals {
+        candidates.sort_by_key(|(score, _, _)| *score);
+        for (score, source, edge) in candidates {
+            if search
+                .chain(target, &source, edge)
+                .is_some_and(|chain| route_constraint(&chain).satisfiable)
+            {
+                costs.insert(target, startup + score.tokens);
+                break;
+            }
+        }
+    }
+    costs
+}
+
+pub fn compile_paths(
+    repo: &ParsedRepo,
+    dominators: &BTreeMap<String, String>,
+    fat_hub_override: Option<usize>,
+) -> CompiledGraph {
+    let root_node = &repo.docs[&repo.root_doc];
+    let startup_bytes = root_node.metrics.full_bytes;
+    let startup_tokens = root_node.metrics.full_tokens;
+    let doc_tokens: Vec<usize> = repo.docs.values().map(|d| d.metrics.full_tokens).collect();
+    let median_doc_tokens = compute_median(&doc_tokens);
+    // Derived corpus threshold: 4x median document token size unless overridden by caller.
+    let fat_hub_threshold =
+        fat_hub_override.unwrap_or_else(|| median_doc_tokens.saturating_mul(4).max(1));
+    let mut search = search_routes(repo, false);
+    let arrivals = std::mem::take(&mut search.arrivals);
     let mut strict_jit_reachable = BTreeSet::from([repo.root_doc.clone()]);
     let mut routes = BTreeMap::new();
     let mut tree_parents = BTreeSet::new();
-    for (target, candidates) in &mut arrivals {
+    for (target, mut candidates) in arrivals {
         candidates.sort_by_key(|(score, _, edge)| (*score, edge.kind.rank(), edge.id));
         let mut routes_to_target = Vec::new();
         for (score, source, edge) in candidates {
-            let mut chain = vec![*edge];
-            let mut state = &*source;
-            while state != &root && state.0.0 != *target {
-                let (parent, edge) = &parents[state];
-                chain.push(*edge);
-                state = parent;
-            }
-            if state == &root {
-                chain.reverse();
+            if let Some(chain) = search.chain(target, &source, edge) {
                 let constraint = route_constraint(&chain);
                 if score.cross_refs == 0 && constraint.satisfiable {
-                    strict_jit_reachable.insert((*target).to_string());
+                    strict_jit_reachable.insert(target.to_string());
                 }
                 routes_to_target.push((chain, constraint));
             }
@@ -317,7 +371,7 @@ pub fn compile_paths(
         routes_to_target.sort_by_key(|(_, constraint)| !constraint.satisfiable);
         if let Some((first, _)) = routes_to_target.first() {
             tree_parents.extend(first.iter().map(|edge| edge.from.as_str()));
-            routes.insert(*target, routes_to_target);
+            routes.insert(target, routes_to_target);
         }
     }
 

@@ -98,16 +98,19 @@ Cline's old guides described code that no longer exists, which is why so much wa
 
 ### Automatic repair on the 100 most-starred GitHub repositories
 
-`fix --apply` ran on 99 of them, with 62,980 documents. It only adds links and index pages, so it does not shorten files, repair broken links or settle contradictions. Linux has no Markdown file at its root and was not measured.
+The current `fix --apply` was tested on 99 repositories with 62,980 original Markdown files. Linux had no qualifying startup file.
 
 | | Before | After | Change |
 | --- | ---: | ---: | --- |
-| Documents reachable from startup | 12,104 (19%) | 62,965 (almost 100%) | 2,635 index pages added |
-| Startup tokens, all repositories | 1,026,265 | 1,037,753 | +1.1% |
-| Startup tokens, the 50 with an agent startup file | 143,407 | 151,980 | +6.0% |
-| Mean tokens to a document that was already reachable | 22,237 | 19,095 | **-14.1%** |
+| Reachable Markdown files, including new indexes | 12,104 / 62,980 | 65,600 / 65,615 | 2,635 indexes added |
+| Startup tokens, all repositories | 1,026,265 | 1,031,218 | +0.5% |
+| Startup tokens, 50 agent startup files | 143,407 | 145,808 | +1.7% |
+| Mean tokens on the preferred route | 22,237 | 18,994 | **-14.6%** |
+| Mean minimum read tokens | 21,176 | 15,488 | **-26.9%** |
 
-The repair does not help everywhere. Reaching the same documents became at least 1% cheaper in 26 repositories and at least 1% dearer in 32. Most of those grew by about 50 tokens, the cost of the added startup row, but two grew by more than a third: DeepSeek Harness (+38%) and rea (+37%). The cause is not known yet.
+Both means use the same 12,104 documents reachable before and after. All previously reachable paths were preserved, including strict routes. All 99 repairs completed without refusal.
+
+Grouping section links under an index kept DeepSeek Harness's startup increase to 48 tokens (5,475 to 5,523). A 48-token startup row also opened 18 more documents in Ollama. In rea, some preferred routes now read the changelog in full, while the mean minimum read cost fell 3.9%. The JSON report gives both the preferred route's `tokens` and the cheapest satisfiable route's `minimum_read_tokens`.
 
 ### One reorganized monorepo
 

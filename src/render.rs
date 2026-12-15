@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use crate::graph::{CompiledGraph, NodeTreeRole, PathHop};
+use crate::graph::{CompiledGraph, NodeTreeRole, PathHop, minimum_read_tokens};
 use crate::json_min::json_escape;
 use crate::parser::ParsedRepo;
 use crate::reduce::ReductionResult;
@@ -41,6 +41,7 @@ pub fn render_json(
 ) -> String {
     let mut s = String::with_capacity(64 * 1024);
     let m = &reduced.metrics;
+    let minimums = minimum_read_tokens(repo);
 
     s.push_str("{\n");
     let _ = writeln!(s, "  \"root_doc\": {},", json_escape(&repo.root_doc));
@@ -172,6 +173,10 @@ pub fn render_json(
             p.tokens.target_full,
             p.tokens.total
         );
+        let minimum = minimums
+            .get(path.as_str())
+            .map_or_else(|| "null".to_string(), usize::to_string);
+        let _ = writeln!(s, "      \"minimum_read_tokens\": {minimum},");
         let _ = writeln!(
             s,
             "      \"constraint\": {{\"formula\": {}, \"satisfiable\": {}, \"clauses\": [{}]}},",

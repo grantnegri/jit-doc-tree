@@ -205,8 +205,62 @@ pub fn plan_fixes(repo_root: &Path, bundle: &AnalysisBundle) -> Vec<RouteInserti
         }
     }
 
+    compact_startup_sections(repo_root, bundle, &mut plan);
     plan.sort_by(|a, b| (&a.router, &a.target, &a.anchor).cmp(&(&b.router, &b.target, &b.anchor)));
     plan
+}
+
+fn compact_startup_sections(
+    repo_root: &Path,
+    bundle: &AnalysisBundle,
+    plan: &mut Vec<RouteInsertion>,
+) {
+    let root = &bundle.repo.root_doc;
+    if root == INDEX_NAME {
+        return;
+    }
+    let points_to_index = |row: &RouteInsertion| {
+        row.router == *root && row.target == INDEX_NAME && row.anchor.is_none()
+    };
+    let index_planned = plan.iter().any(points_to_index);
+    let index_visible = bundle.repo.edges.iter().any(|edge| {
+        edge.from == *root
+            && edge.to == INDEX_NAME
+            && edge.read_mode == ReadMode::Full
+            && matches!(
+                edge.kind,
+                EdgeKind::RouteTable | EdgeKind::RouteList | EdgeKind::CrossRef
+            )
+    });
+    if !index_planned && !index_visible && repo_root.join(INDEX_NAME).exists() {
+        return;
+    }
+    let section_bypass = |row: &RouteInsertion| {
+        row.router == *root && row.target != INDEX_NAME && row.anchor.is_some()
+    };
+    let startup_sections: Vec<_> = plan.iter().filter(|row| section_bypass(row)).collect();
+    let to_index = RouteInsertion {
+        router: root.clone(),
+        target: INDEX_NAME.to_string(),
+        anchor: None,
+        question: "Anything not listed here".to_string(),
+        label: "All other guides".to_string(),
+        reason: "root index".to_string(),
+    };
+    if startup_sections.is_empty()
+        || (!index_planned
+            && !index_visible
+            && row_tokens(&startup_sections)
+                <= row_tokens(&[&to_index]) + estimate_tokens(&new_index(INDEX_NAME)))
+    {
+        return;
+    }
+    for row in plan.iter_mut().filter(|row| section_bypass(row)) {
+        row.router = INDEX_NAME.to_string();
+    }
+    if !index_planned && !index_visible {
+        plan.push(to_index);
+    }
 }
 
 fn relative_path(from_file: &str, to_file: &str) -> String {
@@ -711,6 +765,41 @@ mod tests {
         let after = analyze_repo_with_options(&dir, "AGENTS.md", Some(50), &[], None).unwrap();
         assert!(after.reduced.fat_hub_bypasses.is_empty());
         assert!(plan_fixes(&dir, &after).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moves_many_startup_section_bypasses_into_a_visible_index() {
+        let mut guide = "# Large guide\n\n".to_string();
+        guide.push_str(&"Long background before the numbered repair procedures.\n".repeat(40));
+        let mut files = vec![(
+            "AGENTS.md".to_string(),
+            "# Start\n\n[Guide](large.md)\n".to_string(),
+        )];
+        for part in 0..12 {
+            guide.push_str(&format!("\n[Procedure {part}](task-{part}.md#restore)\n"));
+            files.push((
+                format!("task-{part}.md"),
+                "# Task\n\n## Restore\n\nRun the repair.\n".to_string(),
+            ));
+        }
+        files.push(("large.md".to_string(), guide));
+        let borrowed: Vec<_> = files
+            .iter()
+            .map(|(name, body)| (name.as_str(), body.as_str()))
+            .collect();
+        let dir = fixture(&borrowed);
+        let outcome = run_fix(&dir, "AGENTS.md", Some(50), &[], None, true).unwrap();
+        assert!(outcome.applied, "{:?}", outcome.rollback_reason);
+        let startup = fs::read_to_string(dir.join("AGENTS.md")).unwrap();
+        assert!(
+            startup.contains("](DOC-INDEX.md)") && !startup.contains("#restore"),
+            "{startup}"
+        );
+        let index = fs::read_to_string(dir.join(INDEX_NAME)).unwrap();
+        assert_eq!(index.matches("#restore)").count(), 12, "{index}");
+        let again = run_fix(&dir, "AGENTS.md", Some(50), &[], None, true).unwrap();
+        assert!(!again.applied, "{:?}", again.plan);
         let _ = fs::remove_dir_all(&dir);
     }
 
