@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run Rust test suite
+        run: cargo test
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Self-validate repository README and bundled skill
+        run: ./target/release/jit-doc-tree validate --repo . --rev HEAD --root README.md --skills-dir skills
+      - name: Run skill command and directive smoke test
+        env:
+          JIT_DOC_TREE_BIN: ${{ github.workspace }}/target/release/jit-doc-tree
+        run: python3 skills/jit-doc-tree/scripts/check-skill.py --scratch "${RUNNER_TEMP}"
