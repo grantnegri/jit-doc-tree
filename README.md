@@ -14,7 +14,7 @@
 
 </div>
 
-![jit-doc-tree Architecture: Scope-Visible Routing and Guarded Documentation Reduction](assets/hero.svg)
+![An agent sent to one section of ops.md finds the link inside it and never sees the link outside it. A link checker passes both; jit-doc-tree reports the missed one.](assets/hero.svg)
 
 `jit-doc-tree` treats repository documentation as an executable routing graph starting from the instructions a fresh coding agent loads on turn zero (`AGENTS.md`, `CLAUDE.md`, or `README.md`). It ships as a **zero-dependency Rust CLI** paired with a **portable agent skill** (`skills/jit-doc-tree`) and a standalone **Before/After HTML read-trace explorer**.
 
