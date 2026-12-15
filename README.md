@@ -10,7 +10,7 @@
 [![Agent Skill](https://img.shields.io/badge/agent%20skill-Codex%20%C2%B7%20Claude%20%C2%B7%20Cursor%20%C2%B7%20Gemini-6366f1)](#install-the-agent-skill)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-64748b)](#license)
 
-[Why Scope Matters](#why-scope-aware-routing-matters) · [Comparison](#how-it-compares) · [Quick Start](#quick-start) · [CLI Reference](#cli-reference) · [Directives](#authoring-routes-and-directives) · [HTML Explorer](#interactive-html-diff-explorer) · [Configuration](#optional-jit-doc-treetoml-configuration) · [CI & Hooks](#ci-and-pre-push-integration)
+[Why Scope Matters](#why-scope-aware-routing-matters) · [Results](#results-on-a-real-repository) · [Comparison](#how-it-compares) · [Quick Start](#quick-start) · [CLI Reference](#cli-reference) · [Directives](#authoring-routes-and-directives) · [HTML Explorer](#interactive-html-diff-explorer) · [Configuration](#optional-jit-doc-treetoml-configuration) · [CI & Hooks](#ci-and-pre-push-integration)
 
 </div>
 
@@ -24,18 +24,34 @@
 
 Coding agents impose hard byte caps on startup instruction files (commonly 24 KB per file and 32 KB across root-to-leaf `AGENTS.md` chains). Splitting monolithic manuals into just-in-time (JIT) domain guides keeps startup lean, but introduces failure modes that ordinary Markdown link checkers cannot see:
 
-1. **The partial-read visibility gap**: When a router directs an agent to read `ops.md#restore` (lines 42–68) or a nine-line opening overview (`head9`), a link sitting at line 184 of `ops.md` exists on disk—so standard link checkers pass—yet no agent following that route ever sees it.
+1. **The partial-read visibility gap**: When a router directs an agent to a specific section (`ops.md#restore`, lines 42–68) or an agent peeks at the opening summary of a long guide (`head -n 9`) before deciding whether to read further, a link sitting at line 184 of `ops.md` exists on disk—so standard link checkers pass—yet no agent following that route ever sees it.
 2. **Contradicted guards and routing loops**: Task tables, conditional directives (`when="env == prod"`), and JSON manifests can form cyclic routing hubs or dead-end guard combinations.
 3. **Silent orphans and bloated transit hubs**: New guides added in pull requests silently lose incoming routes from domain indexes, or force agents to load 18,000-token monolithic intermediate files just to reach a 300-token section.
 
 `jit-doc-tree` models the exact line range visible at each hop, compiles predicates across every path, computes the DAG transitive reduction and immediate dominators, and validates committed Git trees directly from object storage (`--rev HEAD`) in milliseconds.
+
+## Results on a Real Repository
+
+Measured on a 266-document private monorepo maintained by several coding agents, before and after one reorganization pass guided by `jit-doc-tree` (same tokenizer estimate both times):
+
+| Metric | Before | After | Change |
+| --- | ---: | ---: | --- |
+| Startup instruction file | 51 KB | 15.7 KB | -69% loaded every session |
+| Documents reachable from startup | 223 / 266 | 266 / 266 | 43 orphans routed |
+| Dead anchors / routing cycles | 2 / 1 | 0 / 0 | Fixed |
+| Mean tokens to reach a document | 15,074 | 9,454 | **-37.3%** |
+| p95 tokens to reach a document | 61,542 | 15,467 | **-74.9%** |
+| Worst-case tokens to reach a document | 142,550 | 22,886 | **-83.9%** |
+| Total tokens across all routes | 3,361,561 | 2,514,870 | -25.2% |
+
+The always-loaded layer (instructions plus routing table) is about 38 KB and points to roughly 4 MB of guides read on demand, a 106x ratio. In a follow-up check, 20 of 20 test requests opened the exact intended section, and 18 of 20 ranked the owning guide first. Token counts are estimates from the built-in heuristic, not provider billing.
 
 ## How It Compares
 
 | Capability | Monolithic `AGENTS.md` | Standard Link Checkers | `jit-doc-tree` |
 | --- | :---: | :---: | :---: |
 | Dead file & heading `#anchor` detection | — | Yes | **Yes** |
-| Read-scope link visibility (`full`, `head9`, `section#slug`) | — | No | **Yes** |
+| Partial-read link visibility (full file, opening preview, `#section`) | — | No | **Yes** |
 | Startup file & root-to-leaf `AGENTS.md` chain byte caps | Truncates silently | No | **Yes** (`24 KB` / `32 KB` defaults, configurable) |
 | Guard predicate satisfiability & strict-JIT cycle (SCC) checks | — | No | **Yes** |
 | Structured JSON manifest routing (`directory.json` -> `.md`) | — | No | **Yes** (`[[manifest]]`) |
@@ -161,7 +177,7 @@ When you need to declare a hub role explicitly (placed within the first 25 lines
 | Read Scope (`mode`) | Lines Exposed to Downstream Hops | Typical Use |
 | --- | --- | --- |
 | `full` | Entire file | Short guides, mandatory safety policies, startup files |
-| `head9` | Lines `1..=9` | Checking a long guide's 9-line opening overview before reading further |
+| `head9` | Lines `1..=9` | Peeking at a long guide's opening overview (`head -n 9 FILE`). In the JIT doc-tree convention, long guides open with a ≤9-line summary of scope and triggers so agents can check fit in ~150 tokens before loading the full file. |
 | `section` | Heading `#anchor` range until next peer/parent heading | Targeted operational procedures and domain subsections |
 
 Supported `jit-role` values: `root`, `hub`, `guide`, `reference`, `evidence`.

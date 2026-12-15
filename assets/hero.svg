@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 500" width="1080" height="500" role="img" aria-labelledby="hero-title hero-desc">
   <title id="hero-title">jit-doc-tree Architecture: Scope-Visible Routing and Guarded Documentation Reduction</title>
-  <desc id="hero-desc">Diagram showing how jit-doc-tree validates Markdown read-scope visibility (full, head9, section), compiles guarded routes and structured manifests, reduces the routing DAG, and gates CI via git object storage.</desc>
+  <desc id="hero-desc">Diagram showing how jit-doc-tree validates Markdown read-scope visibility (full file, opening preview, or target section), compiles guarded routes and structured manifests, reduces the routing DAG, and gates CI via git object storage.</desc>
   <defs>
     <style>
       .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; }
@@ -152,8 +152,8 @@
 
   <!-- Bottom Capability Strip -->
   <rect x="32" y="440" width="1016" height="38" rx="8" fill="#0F172A" stroke="#1E293B" stroke-width="1"/>
-  <text x="48" y="463" class="mono" font-size="11" fill="#94A3B8">Scopes: <tspan fill="#E2E8F0" font-weight="600">full · head9 · section#slug</tspan></text>
-  <text x="330" y="463" class="mono" font-size="11" fill="#94A3B8">Skills: <tspan fill="#E2E8F0" font-weight="600">frontmatter tokens &amp; link audit</tspan></text>
-  <text x="636" y="463" class="mono" font-size="11" fill="#94A3B8">Git I/O: <tspan fill="#E2E8F0" font-weight="600">ls-tree + cat-file --batch</tspan></text>
+  <text x="48" y="463" class="mono" font-size="11" fill="#94A3B8">Scopes: <tspan fill="#E2E8F0" font-weight="600">full · head preview · #section</tspan></text>
+  <text x="344" y="463" class="mono" font-size="11" fill="#94A3B8">Skills: <tspan fill="#E2E8F0" font-weight="600">frontmatter tokens &amp; link audit</tspan></text>
+  <text x="642" y="463" class="mono" font-size="11" fill="#94A3B8">Git I/O: <tspan fill="#E2E8F0" font-weight="600">ls-tree + cat-file --batch</tspan></text>
   <text x="904" y="463" class="mono" font-size="11" fill="#94A3B8">Rust: <tspan fill="#38BDF8" font-weight="600">1.85+ (2024)</tspan></text>
 </svg>

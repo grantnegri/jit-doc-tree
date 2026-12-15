@@ -85,7 +85,7 @@
   <rect x="110" y="333" width="48" height="17" rx="4" fill="#1E293B"/>
   <text x="134" y="345" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#CBD5E1">GUIDE</text>
   <text x="166" y="346" class="mono" font-size="11.5" fill="#CBD5E1">ops/failover.md</text>
-  <text x="572" y="346" text-anchor="end" class="mono" font-size="10.5" fill="#94A3B8">head9 · +145 tok</text>
+  <text x="572" y="346" text-anchor="end" class="mono" font-size="10.5" fill="#94A3B8">section#failover · +340 tok</text>
 
   <line x1="56" y1="394" x2="70" y2="394" stroke="#334155" stroke-width="1"/>
   <rect x="74" y="385" width="66" height="17" rx="4" fill="#4C1D95"/>
