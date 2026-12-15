@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Resolve a trusted jit-doc-tree analyzer without executing anything from --repo or an untrusted working directory.
+set -euo pipefail
+
+if [[ -n "${JIT_DOC_TREE_BIN:-}" ]]; then
+  if [[ ! -x "$JIT_DOC_TREE_BIN" || ! -f "$JIT_DOC_TREE_BIN" || "$JIT_DOC_TREE_BIN" -ef "${BASH_SOURCE[0]}" ]]; then
+    echo "JIT_DOC_TREE_BIN must name an executable analyzer." >&2
+    exit 1
+  fi
+  exec "$JIT_DOC_TREE_BIN" "$@"
+fi
+
+script_path=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
+bundle_root=$(cd "$(dirname "$script_path")/../../.." 2>/dev/null && pwd || true)
+if [[ -n "$bundle_root" && -f "$bundle_root/Cargo.toml" && -d "$bundle_root/src" ]] && grep -q '^name = "jit-doc-tree"$' "$bundle_root/Cargo.toml"; then
+  bundle_bin="$bundle_root/target/release/jit-doc-tree"
+  if [[ ! -x "$bundle_bin" ]] || [[ -n "$(find "$bundle_root/Cargo.toml" "$bundle_root/src" -newer "$bundle_bin" -print -quit 2>/dev/null)" ]]; then
+    cargo_flags=(--quiet --release --manifest-path "$bundle_root/Cargo.toml")
+    if [[ -f "$bundle_root/.cargo/config.toml" ]]; then
+      cargo_flags+=(--offline)
+    fi
+    (cd "$bundle_root" && cargo build "${cargo_flags[@]}")
+  fi
+  exec "$bundle_bin" "$@"
+fi
+
+while IFS= read -r binary; do
+  if [[ -n "$binary" && ! "$binary" -ef "${BASH_SOURCE[0]}" ]]; then
+    exec "$binary" "$@"
+  fi
+done < <(type -aP jit-doc-tree || true)
+
+cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin/jit-doc-tree"
+if [[ -x "$cargo_bin" && -f "$cargo_bin" && ! "$cargo_bin" -ef "${BASH_SOURCE[0]}" ]]; then
+  exec "$cargo_bin" "$@"
+fi
+
+echo "Cannot find jit-doc-tree. Install with 'cargo install --git https://github.com/grantnegri/jit-doc-tree' or set JIT_DOC_TREE_BIN." >&2
+exit 1

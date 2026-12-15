@@ -1,0 +1,924 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>JIT-IR Documentation Tree Explorer</title>
+  <style>
+    /*__EXPLORER_STYLES__*/
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100vh;
+      font-size: 13px;
+      background-color: var(--color-surface-primary);
+      color: var(--color-text-primary);
+      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .panel {
+      background-color: var(--color-surface-secondary);
+      border: 1px solid var(--color-border-subtle);
+    }
+    .elevated {
+      background-color: var(--color-surface-elevated);
+      border: 1px solid var(--color-border-subtle);
+    }
+    .text-pri { color: var(--color-text-primary); }
+    .text-sec { color: var(--color-text-secondary); }
+    .text-mut { color: var(--color-text-muted); }
+    .accent-bg { background-color: var(--color-accent-primary); color: #ffffff; }
+    .accent-txt { color: var(--color-accent-primary); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    svg text { user-select: none; }
+    .tree-canvas {
+      background-image: radial-gradient(circle, rgba(148, 163, 184, 0.14) 1px, transparent 1px);
+      background-size: 20px 20px;
+      cursor: grab;
+    }
+    .tree-canvas:active { cursor: grabbing; }
+    .chip-active {
+      background-color: var(--color-accent-primary);
+      color: #ffffff;
+      border-color: var(--color-accent-primary);
+    }
+    .chip-idle {
+      background-color: var(--color-surface-elevated);
+      color: var(--color-text-secondary);
+      border-color: var(--color-border-subtle);
+    }
+    .chip-idle:hover {
+      color: var(--color-text-primary);
+      border-color: var(--color-accent-primary);
+    }
+  </style>
+</head>
+<body class="p-4 md:p-6 space-y-4">
+  <header class="panel rounded-xl p-4 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+    <div class="space-y-1">
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="px-2 py-0.5 rounded-md text-xs font-semibold accent-bg mono">JIT-IR</span>
+        <h1 id="appHeading" class="text-lg font-semibold text-pri tracking-tight">JIT-IR Documentation Tree Explorer</h1>
+      </div>
+      <p id="appSubtitle" class="text-xs text-sec">
+        Document-level navigation projection with scoped read traces for each destination.
+      </p>
+    </div>
+    <div id="modeButtons" class="flex flex-wrap items-center gap-2">
+      <button id="modeAfter" class="px-3 py-1.5 rounded-lg border text-xs font-medium transition">After</button>
+      <button id="modeBefore" class="px-3 py-1.5 rounded-lg border text-xs font-medium transition">Before (Baseline)</button>
+      <button id="modeDiff" class="px-3 py-1.5 rounded-lg border text-xs font-medium transition">Savings Diff</button>
+    </div>
+  </header>
+
+  <section id="kpiStrip" class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3"></section>
+
+  <section class="panel rounded-xl p-3 flex flex-wrap items-center gap-3 justify-between">
+    <div class="flex flex-wrap items-center gap-2">
+      <button id="tabFlow" class="px-3 py-1.5 rounded-lg border text-xs font-medium">Flowchart &amp; Inspector</button>
+      <button id="tabReduction" class="px-3 py-1.5 rounded-lg border text-xs font-medium">Reduction &amp; Bottlenecks</button>
+      <span class="text-xs text-mut px-1">|</span>
+      <input id="searchInput" type="search" placeholder="Search path, section, or guard clause..."
+        class="elevated rounded-lg px-3 py-1.5 text-xs text-pri w-72 md:w-80 focus:outline-none" />
+      <select id="subsystemFilter" class="elevated rounded-lg px-2.5 py-1.5 text-xs text-pri">
+        <option value="ALL">All Subsystems</option>
+      </select>
+      <select id="roleFilter" class="elevated rounded-lg px-2.5 py-1.5 text-xs text-pri">
+        <option value="ALL">All Tree Roles</option>
+        <option value="root">Root</option>
+        <option value="branch">Branches</option>
+        <option value="fat_hub">Fat Hubs</option>
+        <option value="terminal">Terminals</option>
+        <option value="orphan">Orphans</option>
+      </select>
+    </div>
+    <div id="flowControls" class="flex flex-wrap items-center gap-1.5">
+      <button id="btnDepth2" class="chip-idle px-2.5 py-1.5 rounded-lg border text-xs">Depth 2</button>
+      <button id="btnExpandAll" class="chip-idle px-2.5 py-1.5 rounded-lg border text-xs">Expand All</button>
+      <button id="btnZoomOut" class="chip-idle px-2.5 py-1.5 rounded-lg border text-xs mono">-</button>
+      <button id="btnZoomIn" class="chip-idle px-2.5 py-1.5 rounded-lg border text-xs mono">+</button>
+      <button id="btnFit" class="chip-idle px-2.5 py-1.5 rounded-lg border text-xs">Fit View</button>
+    </div>
+  </section>
+
+  <main id="flowView" class="grid grid-cols-1 xl:grid-cols-12 gap-4">
+    <section class="xl:col-span-8 panel rounded-xl overflow-hidden flex flex-col">
+      <div class="px-4 py-2.5 border-b border-[var(--color-border-subtle)] flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div class="flex flex-wrap items-center gap-3">
+          <span class="font-medium text-pri" id="canvasTitle">Document projection</span>
+          <span class="text-sec" id="visibleCountLabel"></span>
+        </div>
+        <div class="flex flex-wrap items-center gap-3 text-xs text-sec">
+          <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-blue-500 inline-block"></span>Root</span>
+          <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-emerald-500 inline-block"></span>Branch</span>
+          <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-amber-500 inline-block"></span>Fat Hub</span>
+          <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-slate-500 inline-block"></span>Terminal</span>
+          <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-purple-500 inline-block"></span>Orphan</span>
+        </div>
+      </div>
+      <div id="canvasHost" class="tree-canvas relative w-full h-[640px] overflow-hidden">
+        <svg id="treeSvg" class="w-full h-full">
+          <g id="viewport">
+            <g id="edgeLayer"></g>
+            <g id="nodeLayer"></g>
+          </g>
+        </svg>
+        <div id="orphanTray" class="hidden absolute bottom-3 left-3 right-3 elevated rounded-lg p-3 max-h-40 overflow-y-auto"></div>
+      </div>
+    </section>
+
+    <aside id="inspectorDrawer" class="xl:col-span-4 panel rounded-xl p-4 space-y-4 overflow-y-auto max-h-[690px]"></aside>
+  </main>
+
+  <section id="reductionView" class="hidden space-y-4"></section>
+
+  <script>
+    const APP_TITLE = /*__APP_TITLE__*/"JIT-IR Documentation Tree Explorer";
+    const BEFORE_DATA = /*__BEFORE_DATA__*/null;
+    const AFTER_DATA = /*__AFTER_DATA__*/null;
+
+    document.title = APP_TITLE;
+    document.getElementById('appHeading').textContent = APP_TITLE;
+    document.getElementById('appSubtitle').textContent =
+      `Navigation projection of ${AFTER_DATA.summary.total_docs} documents. Select a destination to inspect its scoped reads and guards.`;
+
+    const HAS_BASELINE = JSON.stringify(BEFORE_DATA) !== JSON.stringify(AFTER_DATA);
+
+    if (!HAS_BASELINE) {
+      document.getElementById('modeBefore').classList.add('hidden');
+      document.getElementById('modeDiff').classList.add('hidden');
+      document.getElementById('modeAfter').textContent = 'Current Snapshot';
+    }
+
+    const ROLE_COLORS = {
+      root: { fill: '#1e3a8a', stroke: '#60a5fa', badge: 'bg-blue-500/20 text-blue-300 border-blue-500/40' },
+      branch: { fill: '#14532d', stroke: '#34d399', badge: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' },
+      fat_hub: { fill: '#7c2d12', stroke: '#fb923c', badge: 'bg-amber-500/20 text-amber-300 border-amber-500/40' },
+      terminal: { fill: '#1e293b', stroke: '#64748b', badge: 'bg-slate-500/20 text-slate-300 border-slate-500/40' },
+      orphan: { fill: '#4c1d95', stroke: '#c084fc', badge: 'bg-purple-500/20 text-purple-300 border-purple-500/40' }
+    };
+
+    const EDGE_COLORS = {
+      startup: '#60a5fa',
+      jit_directive: '#fbbf24',
+      route_table: '#38bdf8',
+      route_list: '#34d399',
+      manifest: '#a78bfa',
+      overview: '#34d399',
+      cross_ref: '#94a3b8',
+      root: '#60a5fa'
+    };
+
+    const state = {
+      mode: 'after',
+      tab: 'flow',
+      search: '',
+      subsystem: 'ALL',
+      role: 'ALL',
+      selectedPath: AFTER_DATA.root_doc,
+      expanded: new Set(),
+      transform: { x: 24, y: 24, k: 0.92 },
+      layoutBounds: { w: 1200, h: 700 }
+    };
+
+    const indexByDataset = (data) => {
+      const byPath = new Map();
+      const children = new Map();
+      const incoming = new Map();
+      const outgoing = new Map();
+      for (const n of data.nodes) {
+        byPath.set(n.path, n);
+        children.set(n.path, []);
+      }
+      const preferred = data.arborescence_edges?.length ? data.arborescence_edges : data.nodes.flatMap(n => {
+        const hop = (n.hops || []).at(-1);
+        return hop ? [hop] : n.parent ? [{from: n.parent, to: n.path}] : [];
+      });
+      for (const edge of [...preferred, ...(data.transitive_reduced_edges || [])]) {
+        if (!byPath.get(edge.to)?.reachable || !byPath.has(edge.from)) continue;
+        if (!outgoing.has(edge.from)) outgoing.set(edge.from, []);
+        outgoing.get(edge.from).push(edge);
+      }
+      // Lay out one rooted navigation projection. A scoped read can revisit a document.
+      const pending = [data.root_doc];
+      const discovered = new Set(pending);
+      for (const path of pending) {
+        for (const edge of outgoing.get(path) || []) {
+          if (discovered.has(edge.to)) continue;
+          discovered.add(edge.to);
+          pending.push(edge.to);
+          incoming.set(edge.to, edge);
+          children.get(path).push(edge.to);
+        }
+      }
+      for (const [, list] of children) {
+        list.sort((a, b) => {
+          const na = byPath.get(a);
+          const nb = byPath.get(b);
+          const ca = children.get(a).length;
+          const cb = children.get(b).length;
+          return cb - ca || na.tokens.total - nb.tokens.total || a.localeCompare(b);
+        });
+      }
+      const subtreeSize = new Map();
+      const calcSize = (p) => {
+        if (subtreeSize.has(p)) return subtreeSize.get(p);
+        let total = 1;
+        for (const c of children.get(p) || []) total += calcSize(c);
+        subtreeSize.set(p, total);
+        return total;
+      };
+      for (const n of data.nodes) calcSize(n.path);
+      return { byPath, children, subtreeSize, incoming };
+    };
+
+    const indexes = {
+      before: indexByDataset(BEFORE_DATA),
+      after: indexByDataset(AFTER_DATA)
+    };
+
+    const activeDataset = () => state.mode === 'before' ? BEFORE_DATA : AFTER_DATA;
+    const activeIndex = () => state.mode === 'before' ? indexes.before : indexes.after;
+
+    const subsystemSelect = document.getElementById('subsystemFilter');
+    const subsystems = Array.from(new Set([
+      ...BEFORE_DATA.nodes.map(n => n.subsystem),
+      ...AFTER_DATA.nodes.map(n => n.subsystem)
+    ].filter(Boolean))).sort();
+    for (const sub of subsystems) {
+      const opt = document.createElement('option');
+      opt.value = sub;
+      opt.textContent = sub;
+      subsystemSelect.appendChild(opt);
+    }
+
+    const resetExpandedDepth2 = () => {
+      state.expanded.clear();
+      const data = activeDataset();
+      for (const n of data.nodes) {
+        if (n.reachable && n.depth <= 1) {
+          state.expanded.add(n.path);
+        }
+      }
+      state.expanded.add(data.root_doc);
+    };
+    resetExpandedDepth2();
+
+    const fmt = (n) => Number(n || 0).toLocaleString('en-US');
+    const pctDelta = (before, after) => {
+      if (!before) return '0.0%';
+      const pct = ((after - before) / before) * 100;
+      return `${pct > 0 ? '+' : ''}${pct.toFixed(1)}%`;
+    };
+    const esc = (s) => String(s ?? '')
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;');
+
+    const shortLabel = (p) => {
+      const parts = p.split('/');
+      if (parts.length <= 2) return p;
+      return `${parts[0]}/${parts.slice(-2).join('/')}`;
+    };
+
+    function renderKpis() {
+      const b = BEFORE_DATA.summary;
+      const a = AFTER_DATA.summary;
+      const cur = activeDataset().summary;
+      const showDiff = HAS_BASELINE && state.mode === 'diff';
+      const cards = [
+        {
+          label: 'Reachability',
+          value: showDiff ? `${b.reachable_docs}/${b.total_docs} -> ${a.reachable_docs}/${a.total_docs}` : `${cur.reachable_docs}/${cur.total_docs}`,
+          sub: !HAS_BASELINE || state.mode === 'before'
+            ? `${cur.strict_jit_reachable_docs} strict-JIT`
+            : `${a.strict_jit_reachable_docs} strict-JIT (${a.strict_jit_reachable_docs - b.strict_jit_reachable_docs >= 0 ? '+' : ''}${a.strict_jit_reachable_docs - b.strict_jit_reachable_docs})`,
+          tone: cur.orphan_docs === 0 ? 'text-emerald-400' : 'text-amber-400'
+        },
+        {
+          label: 'Unreachable Orphans',
+          value: showDiff ? `${b.orphan_docs} -> ${a.orphan_docs}` : `${cur.orphan_docs}`,
+          sub: cur.orphan_docs === 0 ? '100% repo coverage' : 'Need router links',
+          tone: cur.orphan_docs === 0 ? 'text-emerald-400' : 'text-purple-400'
+        },
+        {
+          label: 'Integrity Checks',
+          value: showDiff
+            ? `${b.active_dead_links + b.active_dead_anchors + b.strict_jit_sccs} issues -> ${a.active_dead_links + a.active_dead_anchors + a.strict_jit_sccs}`
+            : `${cur.active_dead_links + cur.active_dead_anchors + cur.strict_jit_sccs + cur.unsatisfiable_paths} failures`,
+          sub: `Dead links ${cur.active_dead_links} | Anchors ${cur.active_dead_anchors} | SCCs ${cur.strict_jit_sccs} | Unsat ${cur.unsatisfiable_paths}`,
+          tone: (cur.active_dead_anchors + cur.strict_jit_sccs + cur.active_dead_links + cur.unsatisfiable_paths) === 0 ? 'text-emerald-400' : 'text-rose-400'
+        },
+        {
+          label: 'Mean Path Tokens',
+          value: showDiff ? `${fmt(b.mean_path_tokens)} -> ${fmt(a.mean_path_tokens)}` : `${fmt(cur.mean_path_tokens)} tok`,
+          sub: HAS_BASELINE
+            ? `${pctDelta(b.mean_path_tokens, a.mean_path_tokens)} | p95 ${fmt(cur.p95_path_tokens)} (${pctDelta(b.p95_path_tokens, a.p95_path_tokens)})`
+            : `median ${fmt(cur.median_path_tokens)} | p95 ${fmt(cur.p95_path_tokens)}`,
+          tone: 'accent-txt'
+        },
+        {
+          label: 'Max Path Tokens',
+          value: showDiff ? `${fmt(b.max_path_tokens)} -> ${fmt(a.max_path_tokens)}` : `${fmt(cur.max_path_tokens)} tok`,
+          sub: HAS_BASELINE
+            ? `Total ${fmt(cur.total_path_tokens)} (${pctDelta(b.total_path_tokens, a.total_path_tokens)})`
+            : `Total ${fmt(cur.total_path_tokens)} tok`,
+          tone: 'text-emerald-400'
+        },
+        {
+          label: 'Graph Reduction Funnel',
+          value: `${cur.raw_edges} -> ${cur.arborescence_edges}`,
+          sub: `DAG ${cur.dag_edges} (-${cur.back_edges_removed}) -> Hasse ${cur.transitive_reduced_edges} (-${cur.transitive_edges_removed})`,
+          tone: 'text-pri'
+        }
+      ];
+      document.getElementById('kpiStrip').innerHTML = cards.map(c => `
+        <div class="panel rounded-xl p-3 space-y-1">
+          <div class="text-xs text-mut">${esc(c.label)}</div>
+          <div class="text-base font-semibold mono ${c.tone}">${esc(c.value)}</div>
+          <div class="text-xs text-sec truncate" title="${esc(c.sub)}">${esc(c.sub)}</div>
+        </div>
+      `).join('');
+    }
+
+    function matchesFilter(node) {
+      if (state.subsystem !== 'ALL' && node.subsystem !== state.subsystem) return false;
+      if (state.role !== 'ALL' && node.tree_role !== state.role) return false;
+      const q = state.search.trim().toLowerCase();
+      if (!q) return true;
+      return node.path.toLowerCase().includes(q)
+        || (node.constraint?.formula || '').toLowerCase().includes(q)
+        || (node.subsystem || '').toLowerCase().includes(q)
+        || [node.hops || [], ...(node.alt_paths || [])].some(route => route.some(hop =>
+          [hop.label, hop.mode, hop.guard].some(value => (value || '').toLowerCase().includes(q))));
+    }
+
+    function buildVisibleTree() {
+      const data = activeDataset();
+      const idx = activeIndex();
+      const rootPath = data.root_doc;
+      const hasActiveFilter = Boolean(state.search.trim()) || state.subsystem !== 'ALL' || state.role !== 'ALL';
+
+      const keepSet = new Set();
+      if (hasActiveFilter) {
+        for (const n of data.nodes) {
+          if (n.reachable && matchesFilter(n)) {
+            let cur = n.path;
+            while (cur) {
+              keepSet.add(cur);
+              cur = idx.incoming.get(cur)?.from || null;
+            }
+          }
+        }
+        keepSet.add(rootPath);
+      }
+
+      const buildNode = (path) => {
+        const doc = idx.byPath.get(path);
+        const allKids = idx.children.get(path) || [];
+        const showKids = hasActiveFilter ? true : state.expanded.has(path);
+        const childModels = [];
+        let hiddenDesc = 0;
+        if (showKids) {
+          for (const k of allKids) {
+            if (!hasActiveFilter || keepSet.has(k)) {
+              childModels.push(buildNode(k));
+            }
+          }
+        } else if (allKids.length > 0) {
+          hiddenDesc = (idx.subtreeSize.get(path) || 1) - 1;
+        }
+        return {
+          path,
+          doc,
+          children: childModels,
+          hasChildren: allKids.length > 0,
+          expanded: showKids && allKids.length > 0,
+          hiddenDesc,
+          matched: !hasActiveFilter || matchesFilter(doc)
+        };
+      };
+
+      const tree = buildNode(rootPath);
+      const NODE_W = 248;
+      const NODE_H = 54;
+      const COL_GAP = 88;
+      const ROW_GAP = 14;
+
+      let nextLeafY = 24;
+      const flatNodes = [];
+      const flatEdges = [];
+
+      const layout = (t, depth) => {
+        t.x = 24 + depth * (NODE_W + COL_GAP);
+        if (t.children.length === 0) {
+          t.y = nextLeafY;
+          nextLeafY += NODE_H + ROW_GAP;
+        } else {
+          for (const c of t.children) {
+            layout(c, depth + 1);
+            flatEdges.push({ from: t, to: c, edge: idx.incoming.get(c.path) });
+          }
+          const firstY = t.children[0].y;
+          const lastY = t.children[t.children.length - 1].y;
+          t.y = (firstY + lastY) / 2;
+        }
+        flatNodes.push(t);
+      };
+      layout(tree, 0);
+
+      const maxX = Math.max(...flatNodes.map(n => n.x + NODE_W + 40), 900);
+      const maxY = Math.max(nextLeafY + 30, 560);
+      state.layoutBounds = { w: maxX, h: maxY };
+
+      const orphans = data.nodes.filter(n => !n.reachable && (!hasActiveFilter || matchesFilter(n)));
+      return { flatNodes, flatEdges, orphans, NODE_W, NODE_H };
+    }
+
+    function applyTransform() {
+      const vp = document.getElementById('viewport');
+      const { x, y, k } = state.transform;
+      vp.setAttribute('transform', `translate(${x}, ${y}) scale(${k})`);
+    }
+
+    function fitView() {
+      const host = document.getElementById('canvasHost');
+      const cw = host.clientWidth || 900;
+      const ch = host.clientHeight || 640;
+      const { w, h } = state.layoutBounds;
+      const k = Math.max(0.25, Math.min(1.05, Math.min((cw - 32) / w, (ch - 32) / h)));
+      state.transform = { x: 16, y: 16, k };
+      applyTransform();
+    }
+
+    function ancestorPathSet(path) {
+      const idx = activeIndex();
+      const set = new Set();
+      let cur = path;
+      while (cur) {
+        set.add(cur);
+        cur = idx.incoming.get(cur)?.from || null;
+      }
+      return set;
+    }
+
+    function renderTree() {
+      const data = activeDataset();
+      const { flatNodes, flatEdges, orphans, NODE_W, NODE_H } = buildVisibleTree();
+      const selectedAnc = ancestorPathSet(state.selectedPath);
+      const edgeLayer = document.getElementById('edgeLayer');
+      const nodeLayer = document.getElementById('nodeLayer');
+
+      document.getElementById('canvasTitle').textContent =
+        state.mode === 'before'
+          ? `Baseline document projection (${data.summary.orphan_docs} orphans)`
+          : state.mode === 'diff' && HAS_BASELINE
+            ? `Savings Diff Overlay (max ${fmt(BEFORE_DATA.summary.max_path_tokens)} -> ${fmt(AFTER_DATA.summary.max_path_tokens)} tok)`
+            : `Document projection (${data.summary.orphan_docs} orphans)`;
+
+      document.getElementById('visibleCountLabel').textContent =
+        `${flatNodes.length} visible / ${data.summary.total_docs} total docs`;
+
+      edgeLayer.innerHTML = flatEdges.map(e => {
+        const kind = e.edge.kind || 'cross_ref';
+        const mode = e.edge.mode || 'full';
+        const onSelected = selectedAnc.has(e.from.path) && selectedAnc.has(e.to.path);
+        const color = onSelected ? '#38bdf8' : (EDGE_COLORS[kind] || '#64748b');
+        const x1 = e.from.x + NODE_W;
+        const y1 = e.from.y + NODE_H / 2;
+        const x2 = e.to.x;
+        const y2 = e.to.y + NODE_H / 2;
+        const mx = (x1 + x2) / 2;
+        const strokeW = onSelected ? 2.6 : 1.3;
+        const opacity = onSelected ? 1 : 0.55;
+        const pinText = mode.startsWith('section#') ? mode.replace('section', '') : '';
+        return `
+          <g data-edge-kind="${esc(kind)}">
+            <title>${esc([e.edge.label, kind, mode].filter(Boolean).join(' · '))}</title>
+            <path d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}"
+              fill="none" stroke="${color}" stroke-width="${strokeW}" stroke-opacity="${opacity}"
+              ${kind === 'cross_ref' ? 'stroke-dasharray="4 3"' : ''} />
+            ${pinText ? `<text x="${mx}" y="${(y1 + y2) / 2 - 4}" text-anchor="middle" font-size="12" fill="#38bdf8" class="mono">${esc(pinText.slice(0, 18))}</text>` : ''}
+          </g>
+        `;
+      }).join('');
+
+      const beforeByPath = indexes.before.byPath;
+      nodeLayer.innerHTML = flatNodes.map(t => {
+        const d = t.doc;
+        const col = ROLE_COLORS[d.tree_role] || ROLE_COLORS.terminal;
+        const isSelected = state.selectedPath === d.path;
+        const onPath = selectedAnc.has(d.path);
+        const bDoc = beforeByPath.get(d.path);
+        let diffTag = '';
+        if (HAS_BASELINE && state.mode === 'diff' && bDoc) {
+          if (!bDoc.reachable && d.reachable) {
+            diffTag = ' | NEWLY WIRED';
+          } else {
+            const delta = d.tokens.total - bDoc.tokens.total;
+            if (delta < 0) diffTag = ` | -${fmt(-delta)}`;
+            else if (delta > 0) diffTag = ` | +${fmt(delta)}`;
+          }
+        }
+        const badgeText = t.hasChildren ? (t.expanded ? '−' : `+${t.hiddenDesc}`) : '';
+        const strokeColor = isSelected ? '#ffffff' : onPath ? '#38bdf8' : col.stroke;
+        const strokeWidth = isSelected ? 2.6 : onPath ? 2 : 1.3;
+        const opacity = t.matched ? 1 : 0.35;
+
+        return `
+          <g class="tree-node" data-path="${esc(d.path)}" opacity="${opacity}" style="cursor:pointer;" tabindex="0" role="button" aria-label="Inspect ${esc(d.path)}">
+            <rect x="${t.x}" y="${t.y}" width="${NODE_W}" height="${NODE_H}" rx="9"
+              fill="${col.fill}" stroke="${strokeColor}" stroke-width="${strokeWidth}" />
+            <text x="${t.x + 10}" y="${t.y + 21}" font-size="12" font-weight="600" fill="#f8fafc" class="mono">
+              ${esc(shortLabel(d.path).slice(0, 31))}
+            </text>
+            <text x="${t.x + 10}" y="${t.y + 41}" font-size="12" fill="#cbd5e1">
+              ${esc(d.subsystem)} · ${fmt(d.tokens.total)} tok${esc(diffTag)}
+            </text>
+            ${t.hasChildren ? `
+              <g class="toggle-branch" data-toggle="${esc(d.path)}" style="cursor:pointer;">
+                <rect x="${t.x + NODE_W - 40}" y="${t.y + 14}" width="32" height="24" rx="6"
+                  fill="#0f172a" stroke="${col.stroke}" stroke-width="1" />
+                <text x="${t.x + NODE_W - 24}" y="${t.y + 30}" text-anchor="middle" font-size="12" font-weight="600" fill="#f8fafc" class="mono">
+                  ${esc(badgeText)}
+                </text>
+              </g>
+            ` : ''}
+          </g>
+        `;
+      }).join('');
+
+      const tray = document.getElementById('orphanTray');
+      if (orphans.length > 0) {
+        tray.classList.remove('hidden');
+        tray.innerHTML = `
+          <div class="text-xs font-semibold text-purple-300 mb-2">Unreachable Orphans (${orphans.length}) — click any to inspect gap</div>
+          <div class="flex flex-wrap gap-1.5">
+            ${orphans.map(o => `
+              <button data-orphan="${esc(o.path)}" class="orphan-btn px-2 py-1 rounded border text-xs mono chip-idle">
+                ${esc(shortLabel(o.path))} (${fmt(o.full_tokens)})
+              </button>
+            `).join('')}
+          </div>
+        `;
+      } else {
+        tray.classList.add('hidden');
+        tray.innerHTML = '';
+      }
+
+      document.querySelectorAll('.tree-node').forEach(el => {
+        const select = () => {
+          state.selectedPath = el.getAttribute('data-path');
+          renderTree();
+          renderInspector();
+        };
+        el.addEventListener('keydown', (ev) => {
+          if (ev.key !== 'Enter' && ev.key !== ' ') return;
+          ev.preventDefault();
+          select();
+          document.getElementById('inspectorTitle').focus();
+        });
+        el.addEventListener('click', (ev) => {
+          const toggle = ev.target.closest('.toggle-branch');
+          if (toggle) {
+            const p = toggle.getAttribute('data-toggle');
+            if (state.expanded.has(p)) state.expanded.delete(p);
+            else state.expanded.add(p);
+            renderTree();
+            return;
+          }
+          select();
+        });
+      });
+
+      document.querySelectorAll('.orphan-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.selectedPath = btn.getAttribute('data-orphan');
+          renderInspector();
+        });
+      });
+
+      applyTransform();
+    }
+
+    function renderInspector() {
+      const idx = activeIndex();
+      const rootDoc = activeDataset().root_doc;
+      let node = idx.byPath.get(state.selectedPath);
+      if (!node) {
+        node = idx.byPath.get(rootDoc) || activeDataset().nodes[0];
+        state.selectedPath = node.path;
+      }
+      const bDoc = indexes.before.byPath.get(node.path);
+      const aDoc = indexes.after.byPath.get(node.path);
+      const col = ROLE_COLORS[node.tree_role] || ROLE_COLORS.terminal;
+
+      const tot = Math.max(1, node.tokens.total);
+      const wStart = (node.tokens.startup / tot) * 100;
+      const wTrans = (node.tokens.transit / tot) * 100;
+      const wTarget = (node.tokens.target / tot) * 100;
+
+      let deltaBanner = '';
+      if (HAS_BASELINE && bDoc && aDoc) {
+        if (!bDoc.reachable && aDoc.reachable) {
+          deltaBanner = `<div class="rounded-lg p-2.5 bg-emerald-500/15 border border-emerald-500/30 text-xs text-emerald-300">Baseline orphan now wired and reachable in ${fmt(aDoc.tokens.total)} tokens (depth ${aDoc.depth}).</div>`;
+        } else if (aDoc.tokens.total !== bDoc.tokens.total) {
+          const diff = aDoc.tokens.total - bDoc.tokens.total;
+          const good = diff < 0;
+          deltaBanner = `<div class="rounded-lg p-2.5 ${good ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300' : 'bg-slate-500/15 border-slate-500/30 text-sec'} text-xs">Before -> After path tokens: <span class="mono font-semibold">${fmt(bDoc.tokens.total)} -> ${fmt(aDoc.tokens.total)}</span> (${good ? '' : '+'}${fmt(diff)} tok).</div>`;
+        }
+      }
+
+      const clauses = node.constraint?.clauses || [];
+      const formula = node.constraint?.formula || '∅ (unreachable)';
+
+      document.getElementById('inspectorDrawer').innerHTML = `
+        <div class="space-y-2 border-b border-[var(--color-border-subtle)] pb-3">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="px-2 py-0.5 rounded border text-xs font-medium ${col.badge}">${esc(node.tree_role)}</span>
+            <span class="px-2 py-0.5 rounded border text-xs chip-idle">${esc(node.subsystem)}</span>
+            <span class="px-2 py-0.5 rounded border text-xs ${node.constraint?.satisfiable ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' : 'bg-rose-500/15 text-rose-300 border-rose-500/30'}">
+              ${node.constraint?.satisfiable ? 'SAT' : 'UNSAT'}
+            </span>
+          </div>
+          <h2 id="inspectorTitle" tabindex="-1" class="mono text-sm font-semibold text-pri break-all">${esc(node.path)}</h2>
+          <div class="grid grid-cols-2 gap-2 text-xs text-sec pt-1">
+            <div>Depth: <span class="text-pri mono">${node.depth}</span> | Strict-JIT: <span class="text-pri mono">${node.strict_jit_reachable ? 'yes' : 'no'}</span></div>
+            <div class="truncate" title="${esc(node.dominator || 'none')}">Idom: <span class="text-pri mono">${esc(node.dominator ? shortLabel(node.dominator) : 'none')}</span></div>
+          </div>
+        </div>
+
+        ${deltaBanner}
+
+        <div class="space-y-2">
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-semibold text-pri">Token Cost Breakdown</span>
+            <span class="mono font-semibold accent-txt">${fmt(node.tokens.total)} tok</span>
+          </div>
+          <div class="w-full h-3 rounded-full overflow-hidden flex bg-slate-800">
+            <div style="width:${wStart}%" class="bg-blue-500" title="Startup ${esc(rootDoc)}: ${fmt(node.tokens.startup)} tok"></div>
+            <div style="width:${wTrans}%" class="bg-amber-500" title="Transit routers: ${fmt(node.tokens.transit)} tok"></div>
+            <div style="width:${wTarget}%" class="bg-emerald-500" title="Target read: ${fmt(node.tokens.target)} tok"></div>
+          </div>
+          <div class="grid grid-cols-3 gap-2 text-xs">
+            <div class="elevated rounded-lg p-2">
+              <div class="text-mut">Startup</div>
+              <div class="mono font-semibold text-blue-300">${fmt(node.tokens.startup)}</div>
+            </div>
+            <div class="elevated rounded-lg p-2">
+              <div class="text-mut">Transit</div>
+              <div class="mono font-semibold text-amber-300">${fmt(node.tokens.transit)}</div>
+            </div>
+            <div class="elevated rounded-lg p-2">
+              <div class="text-mut">Target</div>
+              <div class="mono font-semibold text-emerald-300">${fmt(node.tokens.target)}</div>
+            </div>
+          </div>
+          ${node.hops.length && node.tokens.target < node.tokens.target_full ? `
+            <div class="text-xs text-emerald-300">The selected read estimates ${fmt(node.tokens.target)} target tokens out of ${fmt(node.tokens.target_full)} for the full document.</div>
+          ` : ''}
+        </div>
+
+        <div class="space-y-2">
+          <div class="text-xs font-semibold text-pri">Representative route constraint</div>
+          <div class="elevated rounded-lg p-2.5 text-xs mono text-pri break-words leading-relaxed">${esc(formula)}</div>
+          ${clauses.length ? `
+            <ul class="space-y-1">
+              ${clauses.map((c, i) => `
+                <li class="text-xs mono text-sec flex items-start gap-2">
+                  <span class="text-mut">${i + 1}.</span>
+                  <span class="break-all">${esc(c)}</span>
+                </li>
+              `).join('')}
+            </ul>
+          ` : ''}
+        </div>
+
+        <div class="space-y-2">
+          <div class="text-xs font-semibold text-pri">Representative read trace (${node.hops.length} hops)</div>
+          ${node.hops.length ? renderReadTrace(node.hops, 'representative')
+            : `<div class="text-xs text-sec">${node.path === rootDoc ? `Startup loads ${esc(rootDoc)}.` : `No reachable hops from ${esc(rootDoc)} in this snapshot.`}</div>`}
+          ${renderAlternates(node)}
+        </div>
+      `;
+    }
+
+    function hopOrigin(hop) {
+      if (hop.source_file) return hop.source_line ? `${hop.source_file}:${hop.source_line}` : hop.source_file;
+      if (hop.kind === 'manifest') {
+        return 'Structured manifest (source file unavailable in this snapshot)';
+      }
+      return hop.source_line ? `${hop.from}:${hop.source_line}` : `${hop.from} · line unavailable in this snapshot`;
+    }
+
+    function renderReadTrace(route, type) {
+      const readDocs = new Set([route[0]?.from]);
+      return `<ol data-trace="${esc(type)}" class="space-y-2">${route.map((hop, i) => {
+        const reopened = readDocs.has(hop.to);
+        readDocs.add(hop.to);
+        return `
+          <li class="route-hop elevated rounded-lg p-2.5 space-y-1 text-xs break-words" data-hop-kind="${esc(hop.kind)}">
+            <div class="mono font-semibold text-pri">${i + 1}. ${reopened ? 'Reopen ' : ''}${esc(hop.to)}</div>
+            ${hop.label ? `<div class="route-cue text-pri">${esc(hop.label)}</div>` : ''}
+            <dl class="text-sec space-y-1">
+              <div><dt class="inline text-mut">Source</dt> <dd class="hop-source inline mono">${esc(hopOrigin(hop))}</dd></div>
+              ${hop.kind === 'manifest' ? `<div><dt class="inline text-mut">From</dt> <dd class="inline mono">${esc(hop.from)}</dd></div>` : ''}
+              <div><dt class="inline text-mut">Read scope</dt> <dd class="hop-scope inline mono">${esc(hop.mode || 'full')}</dd></div>
+              <div><dt class="inline text-mut">Guard</dt> <dd class="hop-guard inline mono">${esc(hop.guard || 'Unavailable in this snapshot')}</dd></div>
+              <div class="text-mut">${esc(hop.kind)} · ${fmt(hop.transit_cost)} estimated transit tokens</div>
+            </dl>
+          </li>`;
+      }).join('')}</ol>`;
+    }
+
+    function renderAlternates(node) {
+      if (!node.alt_paths) return '<p class="text-xs text-sec">Alternate read traces are unavailable in this snapshot.</p>';
+      return `<details>
+        <summary class="text-xs font-semibold text-pri cursor-pointer">Alternate read traces (${node.alt_paths.length})</summary>
+        ${node.alt_paths.length ? node.alt_paths.map((route, i) => `<details class="mt-2 space-y-2">
+          <summary class="text-xs text-pri cursor-pointer">Route ${i + 1} · ${route.length} hops</summary>
+          ${renderReadTrace(route, 'alternate')}
+        </details>`).join('') : '<p class="text-xs text-sec">No alternate read traces recorded.</p>'}
+      </details>`;
+    }
+
+    function renderReductionView() {
+      const b = BEFORE_DATA.summary;
+      const a = AFTER_DATA.summary;
+      const orphanPlanSource = BEFORE_DATA.orphan_plan?.length ? BEFORE_DATA.orphan_plan : (AFTER_DATA.orphan_plan || []);
+      const orphanRows = orphanPlanSource.map(o => {
+        const afterNode = indexes.after.byPath.get(o.orphan);
+        return `
+          <tr class="border-t border-[var(--color-border-subtle)] text-xs">
+            <td class="py-2 pr-3 mono text-pri break-all">${esc(o.orphan)}</td>
+            <td class="py-2 pr-3 text-sec">${esc(o.subsystem)}</td>
+            <td class="py-2 pr-3 mono text-sec">${esc(o.recommended_router)}</td>
+            <td class="py-2 pr-3 mono text-right ${afterNode?.reachable ? 'text-emerald-300' : 'text-rose-300'}">
+              ${afterNode?.reachable ? fmt(afterNode.tokens.total) : 'unreachable'}
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      const renderHubTable = (title, hubs) => `
+        <div class="panel rounded-xl p-4 space-y-3">
+          <h2 class="text-sm font-semibold text-pri">${esc(title)} (${hubs.length})</h2>
+          ${hubs.length ? `
+            <div class="overflow-x-auto">
+              <table class="w-full text-left border-collapse">
+                <thead>
+                  <tr class="text-xs text-mut border-b border-[var(--color-border-subtle)]">
+                    <th class="pb-2 pr-3">Fat Hub</th>
+                    <th class="pb-2 pr-3 text-right">Hub Tok</th>
+                    <th class="pb-2 pr-3 text-right">Mediated</th>
+                    <th class="pb-2 pr-3">Bypass Router</th>
+                    <th class="pb-2 text-right">Potential Save</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${hubs.map(h => `
+                    <tr class="border-t border-[var(--color-border-subtle)] text-xs">
+                      <td class="py-2 pr-3 mono text-pri">${esc(h.hub)}</td>
+                      <td class="py-2 pr-3 mono text-right text-amber-300">${fmt(h.hub_full_tokens)}</td>
+                      <td class="py-2 pr-3 mono text-right text-sec">${h.mediated_children}</td>
+                      <td class="py-2 pr-3 mono text-sec">${esc(h.recommended_router)}</td>
+                      <td class="py-2 mono text-right text-emerald-300">${fmt(h.total_tokens_saved)}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          ` : `<p class="text-xs text-sec">None.</p>`}
+        </div>
+      `;
+
+      document.getElementById('reductionView').innerHTML = `
+        <div class="panel rounded-xl p-4 space-y-3">
+          <h2 class="text-sm font-semibold text-pri">Reduction Funnel &amp; Integrity Summary</h2>
+          <div class="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+            <div class="elevated rounded-lg p-3 space-y-1">
+              <div class="text-mut">Acyclic document projection</div>
+              <div class="mono font-semibold text-pri">${a.raw_edges} raw -> ${a.dag_edges} DAG</div>
+              <div class="text-sec">Pruned ${a.back_edges_removed} cycle back-edges; ${a.strict_jit_sccs} strict-JIT SCCs remain${HAS_BASELINE ? ` (was ${b.strict_jit_sccs})` : ''}.</div>
+            </div>
+            <div class="elevated rounded-lg p-3 space-y-1">
+              <div class="text-mut">Projection transitive reduction</div>
+              <div class="mono font-semibold text-pri">${a.dag_edges} DAG -> ${a.transitive_reduced_edges} reduced</div>
+              <div class="text-sec">Removed ${a.transitive_edges_removed} redundant transitive edges with reachability preserved.</div>
+            </div>
+            <div class="elevated rounded-lg p-3 space-y-1">
+              <div class="text-mut">Representative final hops</div>
+              <div class="mono font-semibold text-pri">${a.arborescence_edges} destination arrivals</div>
+              <div class="text-sec">Read traces in the inspector show the scopes and guards for each destination.</div>
+            </div>
+            <div class="elevated rounded-lg p-3 space-y-1">
+              <div class="text-mut">Integrity Status</div>
+              <div class="mono font-semibold ${(a.active_dead_links + a.active_dead_anchors + a.strict_jit_sccs) === 0 ? 'text-emerald-300' : 'text-rose-300'}">
+                ${HAS_BASELINE ? `${b.active_dead_links + b.active_dead_anchors} dead -> ${a.active_dead_links + a.active_dead_anchors} | SCC ${b.strict_jit_sccs} -> ${a.strict_jit_sccs}` : `Dead ${a.active_dead_links + a.active_dead_anchors} | SCC ${a.strict_jit_sccs} | Orphans ${a.orphan_docs}`}
+              </div>
+              <div class="text-sec">Active dead links: ${a.active_dead_links}, dead anchors: ${a.active_dead_anchors}, unsat: ${a.unsatisfiable_paths}.</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 ${HAS_BASELINE ? 'lg:grid-cols-2' : ''} gap-4">
+          ${HAS_BASELINE ? renderHubTable('Before Reduction: Fat-Hub Bottlenecks', BEFORE_DATA.fat_hub_bypasses) : ''}
+          ${renderHubTable(HAS_BASELINE ? 'After Reduction: Remaining Shortcuts' : 'Fat-Hub Bypass Opportunities', AFTER_DATA.fat_hub_bypasses)}
+        </div>
+
+        ${orphanPlanSource.length ? `
+          <div class="panel rounded-xl p-4 space-y-3">
+            <h2 class="text-sm font-semibold text-pri">${HAS_BASELINE ? `Baseline Orphans Tracked (${BEFORE_DATA.orphan_plan.length} -> ${AFTER_DATA.orphan_plan.length})` : `Orphan Wiring Plan (${orphanPlanSource.length})`}</h2>
+            <div class="overflow-x-auto max-h-96 overflow-y-auto">
+              <table class="w-full text-left border-collapse">
+                <thead>
+                  <tr class="text-xs text-mut border-b border-[var(--color-border-subtle)]">
+                    <th class="pb-2 pr-3">Document</th>
+                    <th class="pb-2 pr-3">Subsystem</th>
+                    <th class="pb-2 pr-3">Recommended Router</th>
+                    <th class="pb-2 text-right">Current Path Tokens</th>
+                  </tr>
+                </thead>
+                <tbody>${orphanRows}</tbody>
+              </table>
+            </div>
+          </div>
+        ` : ''}
+      `;
+    }
+
+    function syncButtons() {
+      const modes = { after: 'modeAfter', before: 'modeBefore', diff: 'modeDiff' };
+      for (const [m, id] of Object.entries(modes)) {
+        document.getElementById(id).className = `px-3 py-1.5 rounded-lg border text-xs font-medium transition ${state.mode === m ? 'chip-active' : 'chip-idle'}${!HAS_BASELINE && m !== 'after' ? ' hidden' : ''}`;
+      }
+      document.getElementById('tabFlow').className = `px-3 py-1.5 rounded-lg border text-xs font-medium ${state.tab === 'flow' ? 'chip-active' : 'chip-idle'}`;
+      document.getElementById('tabReduction').className = `px-3 py-1.5 rounded-lg border text-xs font-medium ${state.tab === 'reduction' ? 'chip-active' : 'chip-idle'}`;
+
+      document.getElementById('flowView').classList.toggle('hidden', state.tab !== 'flow');
+      document.getElementById('flowControls').classList.toggle('hidden', state.tab !== 'flow');
+      document.getElementById('reductionView').classList.toggle('hidden', state.tab !== 'reduction');
+    }
+
+    function renderAll(refit = false) {
+      syncButtons();
+      renderKpis();
+      if (state.tab === 'flow') {
+        renderTree();
+        renderInspector();
+        if (refit) fitView();
+      } else {
+        renderReductionView();
+      }
+    }
+
+    document.getElementById('modeAfter').addEventListener('click', () => { state.mode = 'after'; resetExpandedDepth2(); renderAll(true); });
+    document.getElementById('modeBefore').addEventListener('click', () => { state.mode = 'before'; resetExpandedDepth2(); renderAll(true); });
+    document.getElementById('modeDiff').addEventListener('click', () => { state.mode = 'diff'; resetExpandedDepth2(); renderAll(true); });
+    document.getElementById('tabFlow').addEventListener('click', () => { state.tab = 'flow'; renderAll(false); });
+    document.getElementById('tabReduction').addEventListener('click', () => { state.tab = 'reduction'; renderAll(false); });
+    document.getElementById('searchInput').addEventListener('input', (e) => { state.search = e.target.value; renderTree(); });
+    document.getElementById('subsystemFilter').addEventListener('change', (e) => { state.subsystem = e.target.value; renderTree(); fitView(); });
+    document.getElementById('roleFilter').addEventListener('change', (e) => { state.role = e.target.value; renderTree(); fitView(); });
+    document.getElementById('btnDepth2').addEventListener('click', () => { resetExpandedDepth2(); renderTree(); fitView(); });
+    document.getElementById('btnExpandAll').addEventListener('click', () => {
+      for (const n of activeDataset().nodes) state.expanded.add(n.path);
+      renderTree();
+      fitView();
+    });
+    document.getElementById('btnZoomIn').addEventListener('click', () => { state.transform.k = Math.min(2.2, state.transform.k * 1.2); applyTransform(); });
+    document.getElementById('btnZoomOut').addEventListener('click', () => { state.transform.k = Math.max(0.2, state.transform.k / 1.2); applyTransform(); });
+    document.getElementById('btnFit').addEventListener('click', fitView);
+
+    const host = document.getElementById('canvasHost');
+    let dragging = null;
+    host.addEventListener('mousedown', (ev) => {
+      if (ev.target.closest('.tree-node')) return;
+      dragging = { x: ev.clientX - state.transform.x, y: ev.clientY - state.transform.y };
+    });
+    window.addEventListener('mousemove', (ev) => {
+      if (!dragging) return;
+      state.transform.x = ev.clientX - dragging.x;
+      state.transform.y = ev.clientY - dragging.y;
+      applyTransform();
+    });
+    window.addEventListener('mouseup', () => { dragging = null; });
+    host.addEventListener('wheel', (ev) => {
+      ev.preventDefault();
+      const factor = ev.deltaY < 0 ? 1.1 : 0.91;
+      const rect = host.getBoundingClientRect();
+      const cx = ev.clientX - rect.left;
+      const cy = ev.clientY - rect.top;
+      const nextK = Math.max(0.2, Math.min(2.4, state.transform.k * factor));
+      const scaleChange = nextK / state.transform.k;
+      state.transform.x = cx - (cx - state.transform.x) * scaleChange;
+      state.transform.y = cy - (cy - state.transform.y) * scaleChange;
+      state.transform.k = nextK;
+      applyTransform();
+    }, { passive: false });
+
+    renderAll(true);
+  </script>
+</body>
+</html>

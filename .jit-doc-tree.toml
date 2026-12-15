@@ -1,0 +1,5 @@
+# Self-hosting configuration for the jit-doc-tree repository.
+# Bundled agent skills under skills/ are validated via `--skills-dir skills`.
+default_subsystem = "Core"
+default_router = "README.md"
+exclude_prefixes = ["skills/"]

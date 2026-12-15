@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "jit-doc-tree"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Deterministic validator, guarded-route constraint compiler, graph reducer, and token minimizer for AI agent documentation trees"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/grantnegri/jit-doc-tree"
+keywords = ["agents", "documentation", "markdown", "graph", "linter"]
+categories = ["command-line-utilities", "development-tools"]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
