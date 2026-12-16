@@ -1,0 +1,319 @@
+# Technical reference
+
+Use this guide for CLI behavior, authoring routes, configuration and CI. For measurements and a runnable partial-read example, see [Evaluation](EVALUATION.md).
+
+[Scope](#why-scope-aware-routing-matters) · [Quick start](#quick-start) · [CLI](#cli-reference) · [Directives](#authoring-routes-and-directives) · [Explorer](#interactive-html-diff-explorer) · [Configuration](#optional-jit-doc-treetoml-configuration) · [CI](#ci-and-pre-push-integration)
+
+## Why Scope-Aware Routing Matters
+
+Google Antigravity truncates individual rule files at 24,000 bytes after expanding inline includes. Codex defaults to 32 KiB across the combined project instruction chain. The checker uses these sizes as configurable budgets on the source files it inventories. [Antigravity rules](https://antigravity.google/docs/rules/#size-limits-and-token-budgets) · [Codex instructions](https://learn.chatgpt.com/docs/agent-configuration/agents-md#how-codex-discovers-guidance)
+
+Just-in-time (JIT) guides bring three routing problems into view.
+
+1. **The partial-read visibility gap**: When a router directs an agent to a specific section (`ops.md#restore`, lines 42–68) or an agent peeks at the opening summary of a long guide (`head -n 9`) before deciding whether to read further, a link sitting at line 184 of `ops.md` exists on disk—so standard link checkers pass—yet the declared slice never delivers that link. An explicit full-file route can still make that link visible.
+2. **Contradicted guards and routing loops**: Task tables, conditional directives (`when="env == prod"`), and JSON manifests can form cyclic routing hubs or dead-end guard combinations.
+3. **Silent orphans and bloated transit hubs**: New guides added in pull requests silently lose incoming routes from domain indexes, or force agents to load 18,000-token monolithic intermediate files just to reach a 300-token section.
+
+`jit-doc-tree` models the exact line range visible at each hop, compiles predicates across every path, computes the DAG transitive reduction and immediate dominators, and validates committed Git trees directly from object storage (`--rev HEAD`). Read scopes describe declared routing behavior. An agent can choose to read more, which can change both visibility and read cost.
+
+## How It Compares
+
+| Capability | Monolithic `AGENTS.md` | Standard Link Checkers | `jit-doc-tree` |
+| --- | :---: | :---: | :---: |
+| Dead file & heading `#anchor` detection | — | Yes | **Yes** |
+| Partial-read link visibility (full file, opening preview, `#section`) | — | No | **Yes** |
+| Startup file & root-to-leaf `AGENTS.md` chain byte caps | Client-dependent | No | **Yes** (24,000 bytes and 32 KiB by default, configurable) |
+| Guard predicate satisfiability & strict-JIT cycle (SCC) checks | — | No | **Yes** |
+| Structured JSON manifest routing (`directory.json` -> `.md`) | — | No | **Yes** (`[[manifest]]`) |
+| Dominator-based orphan router suggestions (`orphan_plan`) | — | No | **Yes** |
+| Per-route cumulative transit token accounting & fat-hub detection | High turn-0 cost | No | **Yes** |
+| Zero-worktree Git revision validation (`--rev HEAD`) | — | Rare | **Yes** (`git ls-tree` + `cat-file --batch`) |
+| Agent skill `SKILL.md` frontmatter token & link auditing | — | No | **Yes** (`--include-skills` / `--skills-dir`) |
+
+---
+
+## Quick Start
+
+### Install the Rust CLI
+
+Requires Rust **1.85+** (`edition = "2024"`, zero external crate dependencies):
+
+```bash
+cargo install --git https://github.com/grantnegri/jit-doc-tree
+```
+
+Or build from a local checkout:
+
+```bash
+git clone https://github.com/grantnegri/jit-doc-tree.git
+cd jit-doc-tree
+cargo build --release
+```
+
+### Install the Agent Skill
+
+Install the bundled skill (`skills/jit-doc-tree`) via the skills CLI or symlink it into your agent's skill directory:
+
+```bash
+npx skills add grantnegri/jit-doc-tree
+```
+
+```bash
+# Manual symlink for Codex, Claude Code, or workspace-local agents
+ln -s /path/to/jit-doc-tree/skills/jit-doc-tree ~/.codex/skills/jit-doc-tree
+ln -s /path/to/jit-doc-tree/skills/jit-doc-tree ~/.claude/skills/jit-doc-tree
+```
+
+### Run Your First Audit
+
+```bash
+jit-doc-tree validate --repo . --root AGENTS.md --include-skills
+```
+
+Example terminal output:
+
+```text
+validate: PASS (docs=269/269, strict_jit=245, orphans=0, active_dead_links=0, active_dead_anchors=0, sealed_dead=(0/0), strict_sccs=0, unsatisfiable=0, startup_bytes=15749/24000, max_repo_instruction_chain=15749/32768, skills=22 (script_backed=4, prose_only=18, frontmatter_tokens=1972))
+```
+
+When a check fails, `validate` exits `1` and prints exact source coordinates plus dominator-derived router suggestions:
+
+```text
+validate: FAIL (docs=268/269, strict_jit=244, orphans=1, active_dead_links=0, active_dead_anchors=1, ...)
+Orphan documents (1):
+  - services/api/webhooks.md -> suggest `services/api/AGENTS.md`
+Active dead anchor: docs/index.md:48 `DEPLOYMENT.md#rolback` -> `docs/DEPLOYMENT.md#rolback`
+```
+
+Pass `--json` for structured CI output:
+
+```bash
+jit-doc-tree validate --repo . --rev HEAD --root AGENTS.md --json
+```
+
+### Repair Orphans and Fat Hubs Automatically
+
+```bash
+jit-doc-tree fix --repo . --root AGENTS.md           # preview the drafted route rows
+jit-doc-tree fix --repo . --root AGENTS.md --apply   # write them; rolls back if any check gets worse
+```
+
+`fix` adds a row to the recommended router's route table for every orphan and for every document that is reachable only by reading a large guide in full. Review the drafted questions and link labels, then rerun `validate`.
+
+> [!TIP]
+> In a Git repository, `jit-doc-tree` inventories tracked Markdown via `git ls-files`. When drafting a new untracked guide, run `git add -N -- path/to/guide.md` so `validate` includes it before your first commit.
+
+---
+
+## CLI Reference
+
+| Subcommand | Purpose | Default `--format` |
+| --- | --- | --- |
+| `validate` | Gate reachability, scope visibility, links, anchors, directives, SCC cycles, and instruction byte budgets (exits `0` on pass, `1` on findings, `2` on usage error) | Human summary (or `--json`) |
+| `compile` | Compile representative scoped routes, guard predicates, and cumulative transit token costs per document | `json` (`markdown` supported) |
+| `reduce` | Compute DAG transitive reduction, immediate dominators, fat-hub candidates, and `orphan_plan` | `json` (`markdown` supported) |
+| `graph` | Render the documentation routing graph for visualization | `mermaid` (`dot`, `json` supported) |
+| `report` | Print Markdown summary and optionally write full JSON (`--out-json`) and Mermaid (`--out-mermaid`) artifacts | `markdown` |
+| `inventory` | List every sentence, table row and code line of the Markdown files and Cursor rules (`.mdc`) with a stable ID, then what several documents repeat word for word or name in code spans | Plain text |
+| `preserve` | Compare the documents with `--before REV` (default `HEAD`): exits `1` until each earlier statement is present word for word or listed in `--ledger` as `<id> moved <path>` or `<id> dropped <reason>`. A moved statement must keep its code spans and numbers. It does not compare meaning | Plain text |
+| `fix` | Draft (and with `--apply`, write) route rows that wire orphans and bypass fat hubs; `--apply` rolls back if orphans, dead links, cycles or byte limits get worse | Plain text |
+
+### Options
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--repo <DIR>` | Auto-detected | Repository root to analyze |
+| `--rev <GIT_REV>` | Working tree | Read tracked Markdown, symlinks, manifests, and `.gitignore` rules directly from a Git revision (e.g. `--rev HEAD`) |
+| `--root <REL_PATH>` | `AGENTS.md` | Startup root document relative to `--repo` |
+| `--config <PATH>` | `<repo>/.jit-doc-tree.toml` | Explicit configuration file path |
+| `--max-startup-bytes <N>` | `24000` | Per-file byte ceiling for `--root`, indexed `AGENTS.md` files, and `.agents/rules/*.md` |
+| `--max-instruction-chain-bytes <N>` | `32768` | Maximum cumulative byte ceiling along any root-to-leaf `AGENTS.md` directory chain |
+| `--fat-hub-tokens <N>` | `4 * median_doc_tokens` | Override the derived token threshold used to flag oversized transit hubs |
+| `--include-skills` | Off | Audit workspace `.agents/skills` and global `~/.codex/skills` (`$CODEX_HOME/skills`) |
+| `--skills-dir <DIR>` | None | Audit an explicit skills directory (repeatable) |
+| `--collapse-leaves` | Off | Group terminal leaf guides by subsystem under each router in Mermaid output |
+| `--format <FMT>` | Subcommand-specific | `json`, `mermaid`, `dot`, or `markdown` |
+| `--json` | Off | Emit machine-readable JSON validation summary from `validate` |
+| `--out <PATH>` | `stdout` | Write primary command output to `<PATH>` |
+| `--out-json <PATH>` | None | (`report`) Write complete compiled + reduced JSON snapshot for `render-explorer.py` |
+| `--out-mermaid <PATH>` | None | (`report`) Write collapsed Mermaid flowchart |
+| `--out-md <PATH>` | None | (`report`) Write Markdown audit report |
+| `--before <REV>` | `HEAD` | (`preserve`) Revision that holds the original documents |
+| `--ledger <PATH>` | None | (`preserve`) Where reworded statements went and why others were dropped |
+| `--apply` | Off | (`fix`) Write the drafted routes instead of only printing them |
+
+---
+
+## Authoring Routes and Directives
+
+`jit-doc-tree` extracts routing structure from idiomatic Markdown first—no proprietary frontmatter required:
+
+- **Task routing tables**: Two-column or multi-column tables (`| Question | Read first |` or `| Task | Guide |`) turn the task prompt into a route cue and select `section#<anchor>` automatically when a link carries `#anchor`.
+- **Router bullet lists**: Top-level bullet lists inside `root` and `hub` documents register structured outgoing routes.
+- **Prose citations**: Inline and reference-style links provide reachability edges while remaining distinct from strict-JIT routing edges.
+
+When you need to declare a hub role explicitly (placed within the first 25 lines) or attach a guard predicate and partial read scope, add standalone HTML comment directives:
+
+```html
+<!-- jit-role: hub -->
+<!-- jit: target="ops/recovery.md#restore" when="env == prod" mode="section" -->
+```
+
+| Read Scope (`mode`) | Lines Exposed to Downstream Hops | Typical Use |
+| --- | --- | --- |
+| `full` | Entire file | Short guides, mandatory safety policies, startup files |
+| `head9` | Lines `1..=9` | Peeking at a long guide's opening overview (`head -n 9 FILE`). In the JIT doc-tree convention, long guides open with a ≤9-line summary of scope and triggers so agents can check fit in ~150 tokens before loading the full file. |
+| `section` | Heading `#anchor` range until next peer/parent heading | Targeted operational procedures and domain subsections |
+
+Supported `jit-role` values: `root`, `hub`, `guide`, `reference`, `evidence`.
+
+---
+
+## Interactive HTML Diff Explorer
+
+![JIT-IR Documentation Tree HTML Explorer Preview](assets/explorer-preview.svg)
+
+When refactoring documentation routes or trimming startup tokens, capture a `before.json` snapshot, make your edits, and generate a self-contained HTML explorer (zero external CDN requests or server needed):
+
+```bash
+# 1. Capture baseline snapshot before editing
+jit-doc-tree report --repo . --root AGENTS.md --out-json /tmp/before.json
+
+# 2. Edit Markdown routes, split fat hubs, or add directives, then render the explorer.
+#    It reports on the tree as it is now; leave out --before to see only the current state.
+python3 skills/jit-doc-tree/scripts/render-explorer.py \
+  --repo . --root AGENTS.md \
+  --before /tmp/before.json \
+  --out /tmp/doc-tree-explorer.html
+```
+
+Pass `--after FILE` to draw a saved report instead. The page shows when its report was made and warns when documents have changed since.
+
+Open `/tmp/doc-tree-explorer.html` in any browser to inspect reachability deltas, search by guard predicate or path, step hop-by-hop through representative and alternate read traces, and spot reopened files or fat hubs.
+
+---
+
+## Optional `.jit-doc-tree.toml` Configuration
+
+The checker needs no configuration file to analyze Markdown. It selects `AGENTS.md` by default. Use `--root README.md`, or name another guide, when your project starts elsewhere. A missing `docs/index.md` falls back to an existing router or the chosen root. Add `.jit-doc-tree.toml` at your repository root when you want custom domain hubs, immutable sealed-evidence prefixes (whose historical dead links report as warnings rather than active failures), subsystem groupings, or structured JSON manifests that route to Markdown files.
+
+<details>
+<summary><strong>Full <code>.jit-doc-tree.toml</code> schema and annotated example</strong></summary>
+
+```toml
+default_subsystem = "Workspace"
+default_router = "docs/index.md"
+
+# Exclude vendored or generated subtrees from active doc inventory
+exclude_prefixes = ["vendor/", "skills/"]
+
+# Mark domain routers as hubs without needing HTML comments in each file
+hub_files = [
+  "docs/index.md",
+  "services/api/AGENTS.md",
+]
+
+# Classify historical evidence and sealed snapshots
+evidence_prefixes = ["docs/evidence/"]
+sealed_prefixes = ["docs/evidence/"]
+reference_prefixes = ["docs/adr/"]
+reference_files = ["CHANGELOG.md"]
+
+# Group documents into subsystems and assign default orphan routers
+[[subsystem]]
+name = "API"
+prefix = "services/api/"
+router = "services/api/AGENTS.md"
+
+# Shorten long path prefixes in Mermaid / DOT graph labels
+[[short_prefix]]
+strip = "services/"
+replace = "svc/"
+
+# Compile routes from structured JSON manifests (arrays or {"entries": [...]} objects)
+[[manifest]]
+path = "staff/directory.json"
+source_doc = "staff/docs/README.md"
+id_field = "id"
+name_field = "name"
+group_field = "department"
+topic_guard_key = "staff.department"
+topic_guard_label = "Department: {topic}"
+guard_key = "staff.role"
+template_target = "staff/roles/{id}.md"
+template_guard_label = "Specialist {label} ({id})"
+template_context = "Role guide for {label}"
+```
+
+</details>
+
+---
+
+## CI and Pre-Push Integration
+
+> [!IMPORTANT]
+> Always pass `--rev HEAD` (or the pushed commit SHA) in Git hooks and CI jobs. `--rev` reads blobs, tracked `120000` symlinks, `.jit-doc-tree.toml`, and hierarchical `.gitignore` rules directly from Git's object database, so untracked local scratch files or half-saved working-tree edits can never cause false passes or false failures.
+
+### Git `pre-push` Hook
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+jit-doc-tree validate --repo . --rev HEAD --root AGENTS.md
+```
+
+<details>
+<summary><strong>GitHub Actions workflow (<code>.github/workflows/docs.yml</code>)</strong></summary>
+
+```yaml
+name: Documentation Tree
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+
+jobs:
+  jit-doc-tree:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install jit-doc-tree
+        run: cargo install --git https://github.com/grantnegri/jit-doc-tree
+      - name: Validate JIT documentation routes and byte budgets
+        run: jit-doc-tree validate --repo . --rev HEAD --root AGENTS.md
+```
+
+</details>
+
+---
+
+## Repository Layout
+
+```text
+jit-doc-tree/
+├── Cargo.toml                                  # Zero-dependency Rust 2024 package (MSRV 1.85)
+├── assets/                                     # Architecture & HTML explorer vector diagrams
+├── src/
+│   ├── config.rs                               # Zero-dep .jit-doc-tree.toml parser & defaults
+│   ├── git_tree.rs                             # Batched git ls-tree / cat-file revision loader
+│   ├── parser.rs                               # Scope, table, directive, manifest & skill parser
+│   ├── guard.rs                                # Guard predicate AST & contradiction solver
+│   ├── graph.rs                                # Scope-visible path compiler & transit token model
+│   ├── dominator.rs                            # Tarjan SCCs & Cooper-Harvey-Kennedy dominators
+│   ├── reduce.rs                               # DAG transitive reducer & orphan router planner
+│   ├── render.rs                               # JSON, Markdown, Mermaid & Graphviz DOT emitters
+│   └── tokens.rs                               # Heuristic token estimator & GFM slugifier
+├── tests/
+│   └── rev_validate.rs                         # Git revision vs. dirty-worktree parity suite
+└── skills/jit-doc-tree/                        # Portable coding-agent skill bundle
+    ├── SKILL.md                                # Agent workflow instructions
+    ├── scripts/
+    │   ├── jit-doc-tree                        # Safe binary resolver (never executes --repo)
+    │   ├── render-explorer.py                  # Standalone Before/After HTML diff generator
+    │   └── check-skill.py                      # Documented CLI & directive smoke test
+    └── references/
+        ├── restructure.md                      # Steps for reorganizing scattered or monolithic docs
+        ├── explorer-template.html              # Interactive single-file explorer UI
+        └── explorer.css                        # Explorer styles
+```

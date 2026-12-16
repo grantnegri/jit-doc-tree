@@ -236,19 +236,14 @@ fn find_repo_root(explicit: Option<PathBuf>, has_rev: bool) -> Result<PathBuf, S
         return Ok(p);
     }
     let cwd = env::current_dir().map_err(|e| format!("cwd error: {e}"))?;
+    if let Some(root) = cwd.ancestors().find(|path| {
+        path.join(".git").exists()
+            || (has_rev && path.join("HEAD").is_file() && path.join("objects").is_dir())
+    }) {
+        return Ok(root.to_path_buf());
+    }
     if has_rev {
-        let mut cur = cwd.as_path();
-        loop {
-            if cur.join(".git").exists()
-                || (cur.join("HEAD").is_file() && cur.join("objects").is_dir())
-            {
-                return Ok(cur.to_path_buf());
-            }
-            match cur.parent() {
-                Some(p) => cur = p,
-                None => return Ok(cwd),
-            }
-        }
+        return Ok(cwd);
     }
     let mut cur = cwd.as_path();
     loop {

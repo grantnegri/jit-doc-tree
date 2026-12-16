@@ -5,6 +5,8 @@ description: "Organize repository documentation so an agent can find the owning 
 
 # JIT documentation tree
 
+For exact CLI behavior, open the [technical reference](https://github.com/grantnegri/jit-doc-tree/blob/main/REFERENCE.md) directly.
+
 Start at the instructions a fresh agent receives. The startup file holds standing rules and points to domain indexes. Each index maps a recognizable question to the guide, section or evidence that answers it. Keep instructions at their owning source. A short opening should explain when to read a longer guide.
 
 ## Reorganize scattered or monolithic documentation

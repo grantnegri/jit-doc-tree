@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
-/// First 9 lines overview convention documented in `docs/index.md` (`head -n 9 FILE`).
+/// The `head9` read mode exposes the first nine source lines.
 pub const OVERVIEW_LINE_BUDGET: usize = 9;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,7 +18,7 @@ pub struct DocMetrics {
     pub section_lines: BTreeMap<String, Range<usize>>,
 }
 
-/// Deterministic subword token estimator modeled on BPE chunk density:
+/// Deterministic Markdown token heuristic based on byte-run lengths:
 /// - ASCII alphanumeric runs charge `ceil(len / 4)` tokens
 /// - ASCII punctuation/symbol runs charge 1 token per contiguous run (up to 2 chars per token)
 /// - Whitespace separates runs; newlines charge 1 token per line break

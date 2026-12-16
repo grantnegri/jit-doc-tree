@@ -5,6 +5,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use jit_doc_tree::json_min::{JsonValue, parse_json};
 use jit_doc_tree::{analyze_repo, analyze_repo_at_rev, render};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -74,6 +75,99 @@ fn run_cli(args: &[&str]) -> Output {
         .args(args)
         .output()
         .expect("spawn jit-doc-tree")
+}
+
+#[test]
+fn scoped_read_exposes_the_answer_only_after_the_route_is_repaired() {
+    const COMMAND: &str = "deployctl rollback --previous";
+    const ROUTER: &str = "# Start\n\n| Task | Read first |\n| --- | --- |\n| Deploy | [Deploy procedure](ops.md#deploy) |\n";
+    const ROLLBACK_ROUTE: &str = "| Roll back | [Rollback procedure](ops.md#rollback) |\n";
+    const GUIDE: &str = "# Ops\n\n## Deploy\n\nRun `deployctl apply`.\n\n## Rollback\n\nRead the [rollback command](rollback.md).\n";
+    let repo = TempDir::new("scoped-read-example");
+    init_git_repo(&repo.path);
+    write_file(&repo.path, "AGENTS.md", ROUTER);
+    write_file(&repo.path, "ops.md", GUIDE);
+    write_file(
+        &repo.path,
+        "rollback.md",
+        &format!("# Rollback command\n\n`{COMMAND}`\n"),
+    );
+    write_file(&repo.path, "src/.keep", "");
+    let before = commit_all(&repo.path, "Route to the deploy section");
+
+    let compile = |revision: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_jit-doc-tree"));
+        command.current_dir(repo.path.join("src")).arg("compile");
+        if let Some(revision) = revision {
+            command.args(["--rev", revision]);
+        }
+        let result = command.output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let graph = parse_json(&String::from_utf8(result.stdout).unwrap()).unwrap();
+        graph
+            .get("nodes")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .find(|node| node.get("path").and_then(JsonValue::as_str) == Some("rollback.md"))
+            .expect("rendered rollback node")
+            .clone()
+    };
+    assert_eq!(
+        compile(None).get("reachable"),
+        Some(&JsonValue::Bool(false))
+    );
+    assert_eq!(
+        compile(Some(&before)).get("reachable"),
+        Some(&JsonValue::Bool(false))
+    );
+
+    write_file(
+        &repo.path,
+        "AGENTS.md",
+        &format!("{ROUTER}{ROLLBACK_ROUTE}"),
+    );
+    let after = commit_all(&repo.path, "Route rollback to the owning section");
+    let node = compile(Some(&after));
+    assert_eq!(node.get("reachable"), Some(&JsonValue::Bool(true)));
+    let hops = node.get("hops").unwrap().as_arr().unwrap();
+    assert_eq!(hops.len(), 2);
+    assert_eq!(
+        hops[0].get("to").and_then(JsonValue::as_str),
+        Some("ops.md")
+    );
+    assert_eq!(
+        hops[0].get("mode").and_then(JsonValue::as_str),
+        Some("section#rollback")
+    );
+    assert_eq!(
+        hops[1].get("to").and_then(JsonValue::as_str),
+        Some("rollback.md")
+    );
+
+    // Read the declared fixture ranges independently of the analyzer's Markdown tokenizer.
+    let guide = fs::read_to_string(repo.path.join("ops.md")).unwrap();
+    let (_title, sections) = guide.split_once("## Deploy").unwrap();
+    let (deploy_text, rollback_text) = sections.split_once("## Rollback").unwrap();
+    let deploy_slice = format!("## Deploy{deploy_text}");
+    let rollback_slice = format!("## Rollback{rollback_text}");
+    let answer = fs::read_to_string(repo.path.join("rollback.md")).unwrap();
+    assert!(!deploy_slice.contains("rollback.md"));
+    assert!(rollback_slice.contains("(rollback.md)"));
+    assert!(answer.contains(COMMAND));
+    println!(
+        "Before, {} bytes delivered\nAGENTS.md\n{ROUTER}ops.md#deploy\n{deploy_slice}",
+        ROUTER.len() + deploy_slice.len()
+    );
+    println!(
+        "After, {} bytes delivered\nAGENTS.md\n{ROUTER}{ROLLBACK_ROUTE}ops.md#rollback\n{rollback_slice}rollback.md\n{answer}",
+        ROUTER.len() + ROLLBACK_ROUTE.len() + rollback_slice.len() + answer.len()
+    );
 }
 
 #[test]
