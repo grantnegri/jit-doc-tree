@@ -8,31 +8,12 @@ use std::process::Command;
 
 use crate::graph::AGENTS_MD_MAX_BYTES;
 use crate::guard::ReadMode;
-use crate::parser::{EdgeKind, is_table_separator, route_task_column, table_cells};
+use crate::parser::{DESTINATION_HEADERS, EdgeKind, is_table_separator, route_task_column, table_cells};
 use crate::tokens::{estimate_tokens, strip_md_links_and_code};
 use crate::{AnalysisBundle, analyze_repo_with_options};
 
 /// Not `index.md` or `README.md`: documentation sites and package registries publish those names.
 const INDEX_NAME: &str = "DOC-INDEX.md";
-
-const DESTINATION_HEADERS: [&str; 16] = [
-    "read",
-    "read first",
-    "read next",
-    "guide",
-    "documentation",
-    "docs",
-    "doc",
-    "destination",
-    "staff entry",
-    "path",
-    "file",
-    "link",
-    "source",
-    "entry",
-    "reference",
-    "where",
-];
 
 fn is_reserved_index_folder(folder: &str) -> bool {
     folder.split('/').any(|seg| {

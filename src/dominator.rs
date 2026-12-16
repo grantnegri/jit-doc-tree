@@ -8,75 +8,88 @@ pub fn tarjan_sccs(
     nodes: &BTreeSet<String>,
     adj: &BTreeMap<String, BTreeSet<String>>,
 ) -> Vec<Vec<String>> {
-    struct State<'a> {
-        adj: &'a BTreeMap<String, BTreeSet<String>>,
-        index: usize,
-        indices: BTreeMap<String, usize>,
-        lowlink: BTreeMap<String, usize>,
-        on_stack: BTreeSet<String>,
-        stack: Vec<String>,
-        sccs: Vec<Vec<String>>,
+    let mut all_nodes: BTreeSet<&str> = nodes.iter().map(String::as_str).collect();
+    for (u, vs) in adj {
+        all_nodes.insert(u.as_str());
+        for v in vs {
+            all_nodes.insert(v.as_str());
+        }
+    }
+    let node_list: Vec<&str> = all_nodes.into_iter().collect();
+    let n = node_list.len();
+    let idx_of: BTreeMap<&str, usize> = node_list
+        .iter()
+        .enumerate()
+        .map(|(i, &name)| (name, i))
+        .collect();
+    let mut adj_idx: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (u, vs) in adj {
+        if let Some(&u_idx) = idx_of.get(u.as_str()) {
+            adj_idx[u_idx] = vs
+                .iter()
+                .filter_map(|v| idx_of.get(v.as_str()).copied())
+                .collect();
+        }
     }
 
-    fn strongconnect(v: &str, st: &mut State<'_>) {
-        let v_idx = st.index;
-        st.indices.insert(v.to_string(), v_idx);
-        st.lowlink.insert(v.to_string(), v_idx);
-        st.index += 1;
-        st.stack.push(v.to_string());
-        st.on_stack.insert(v.to_string());
+    let mut index = 0usize;
+    let mut indices: Vec<Option<usize>> = vec![None; n];
+    let mut lowlink: Vec<usize> = vec![0; n];
+    let mut on_stack: Vec<bool> = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+    let mut sccs: Vec<Vec<String>> = Vec::new();
 
-        if let Some(neighbors) = st.adj.get(v) {
-            for w in neighbors {
-                if !st.indices.contains_key(w) {
-                    strongconnect(w, st);
-                    let w_low = st.lowlink[w];
-                    if let Some(v_low) = st.lowlink.get_mut(v) {
-                        *v_low = (*v_low).min(w_low);
+    for start in nodes.iter().filter_map(|name| idx_of.get(name.as_str()).copied()) {
+        if indices[start].is_some() {
+            continue;
+        }
+        indices[start] = Some(index);
+        lowlink[start] = index;
+        index += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
+
+        while let Some(&(v, next_edge)) = call_stack.last() {
+            if next_edge < adj_idx[v].len() {
+                let w = adj_idx[v][next_edge];
+                call_stack.last_mut().expect("frame").1 += 1;
+                if indices[w].is_none() {
+                    indices[w] = Some(index);
+                    lowlink[w] = index;
+                    index += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push((w, 0));
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(indices[w].expect("indexed"));
+                }
+            } else {
+                call_stack.pop();
+                if lowlink[v] == indices[v].expect("indexed") {
+                    let mut comp = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        comp.push(node_list[w].to_string());
+                        if w == v {
+                            break;
+                        }
                     }
-                } else if st.on_stack.contains(w) {
-                    let w_idx = st.indices[w];
-                    if let Some(v_low) = st.lowlink.get_mut(v) {
-                        *v_low = (*v_low).min(w_idx);
+                    comp.sort();
+                    if comp.len() > 1 {
+                        sccs.push(comp);
                     }
+                }
+                if let Some(&(parent, _)) = call_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[v]);
                 }
             }
         }
-
-        if st.lowlink[v] == st.indices[v] {
-            let mut comp = Vec::new();
-            while let Some(w) = st.stack.pop() {
-                st.on_stack.remove(&w);
-                let done = w == v;
-                comp.push(w);
-                if done {
-                    break;
-                }
-            }
-            comp.sort();
-            if comp.len() > 1 {
-                st.sccs.push(comp);
-            }
-        }
     }
 
-    let mut st = State {
-        adj,
-        index: 0,
-        indices: BTreeMap::new(),
-        lowlink: BTreeMap::new(),
-        on_stack: BTreeSet::new(),
-        stack: Vec::new(),
-        sccs: Vec::new(),
-    };
-
-    for node in nodes {
-        if !st.indices.contains_key(node) {
-            strongconnect(node, &mut st);
-        }
-    }
-    st.sccs.sort();
-    st.sccs
+    sccs.sort();
+    sccs
 }
 
 /// Cooper-Harvey-Kennedy iterative dominator algorithm from `root`.
@@ -87,25 +100,36 @@ pub fn immediate_dominators(
 ) -> BTreeMap<String, String> {
     let mut visited = BTreeSet::new();
     let mut postorder = Vec::new();
+    let mut dfs_stack: Vec<(&str, Vec<&str>, usize)> = Vec::new();
 
-    fn dfs(
-        u: &str,
-        adj: &BTreeMap<String, BTreeSet<String>>,
-        visited: &mut BTreeSet<String>,
-        postorder: &mut Vec<String>,
-    ) {
-        visited.insert(u.to_string());
-        if let Some(nexts) = adj.get(u) {
-            for v in nexts {
-                if !visited.contains(v) {
-                    dfs(v, adj, visited, postorder);
-                }
+    visited.insert(root);
+    let root_nexts = adj
+        .get(root)
+        .map(|s| s.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    dfs_stack.push((root, root_nexts, 0));
+
+    while let Some(frame) = dfs_stack.last_mut() {
+        let mut pushed_child: Option<&str> = None;
+        while frame.2 < frame.1.len() {
+            let v = frame.1[frame.2];
+            frame.2 += 1;
+            if visited.insert(v) {
+                pushed_child = Some(v);
+                break;
             }
         }
-        postorder.push(u.to_string());
+        if let Some(child) = pushed_child {
+            let nexts = adj
+                .get(child)
+                .map(|s| s.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            dfs_stack.push((child, nexts, 0));
+        } else {
+            let (u, _, _) = dfs_stack.pop().expect("frame");
+            postorder.push(u.to_string());
+        }
     }
-
-    dfs(root, adj, &mut visited, &mut postorder);
     let rpo: Vec<String> = postorder.into_iter().rev().collect();
     let n = rpo.len();
     let mut idx_of: BTreeMap<String, usize> = BTreeMap::new();
@@ -214,5 +238,27 @@ mod tests {
         assert_eq!(idom.get("C").map(String::as_str), Some("A"));
         assert_eq!(idom.get("D").map(String::as_str), Some("A"));
         assert!(dominates("A", &idom, "A", "D"));
+    }
+
+    #[test]
+    fn test_10000_node_chain_does_not_overflow_stack() {
+        let n = 10_000usize;
+        let mut nodes = BTreeSet::new();
+        let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for i in 0..n {
+            let cur = format!("node_{i:05}");
+            nodes.insert(cur.clone());
+            if i + 1 < n {
+                adj.entry(cur).or_default().insert(format!("node_{:05}", i + 1));
+            }
+        }
+        let sccs = tarjan_sccs(&nodes, &adj);
+        assert!(sccs.is_empty());
+        let idom = immediate_dominators("node_00000", &adj);
+        assert_eq!(idom.len(), n - 1);
+        assert_eq!(
+            idom.get("node_09999").map(String::as_str),
+            Some("node_09998")
+        );
     }
 }

@@ -273,7 +273,7 @@ impl RepoConfig {
             return DocRole::Hub;
         }
         if self.hub_files.is_empty()
-            && (matches!(path, "README.md" | "docs/index.md" | "docs/README.md")
+            && (matches!(path, "docs/index.md" | "docs/README.md")
                 || path.ends_with("/docs/README.md")
                 || path.ends_with("/docs/index.md"))
         {
@@ -328,7 +328,9 @@ impl RepoConfig {
         out.push(self.default_router.clone());
         if self.subsystems.is_empty() {
             out.push("docs/README.md".to_string());
-            out.push("README.md".to_string());
+            if root_doc == "README.md" {
+                out.push("README.md".to_string());
+            }
         }
         out.push(root_doc.to_string());
         out
@@ -941,6 +943,17 @@ validate_targets = false
         assert!(parse_repo_config("unknown_key = \"x\"\n").is_err());
         assert!(parse_repo_config("[[bogus]]\n").is_err());
         assert!(parse_repo_config("hub_files = [\"a\"\n").is_err());
+    }
+
+    #[test]
+    fn readme_is_not_treated_as_hub_or_router_when_root_is_agents_md() {
+        let cfg = RepoConfig::default();
+        assert_eq!(cfg.default_role("README.md", "AGENTS.md"), DocRole::Guide);
+        assert_eq!(cfg.default_role("README.md", "README.md"), DocRole::Root);
+        let candidates = cfg.recommended_router_candidates("docs/guide.md", "AGENTS.md");
+        assert!(!candidates.contains(&"README.md".to_string()));
+        let readme_candidates = cfg.recommended_router_candidates("docs/guide.md", "README.md");
+        assert!(readme_candidates.contains(&"README.md".to_string()));
     }
 
     #[test]

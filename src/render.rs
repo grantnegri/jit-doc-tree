@@ -697,6 +697,7 @@ mod tests {
                 read_in_full: false,
                 metrics,
                 subsystem: "docs".to_string(),
+                is_symlink_alias: false,
             },
         );
         let hops = vec![PathHop {

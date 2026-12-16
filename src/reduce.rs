@@ -1,6 +1,6 @@
 //! Reduces the document-level graph and identifies opportunities to simplify routing.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::dominator::{immediate_dominators, tarjan_sccs};
 use crate::graph::{CompiledGraph, CompiledPath, target_read_cost, transit_cost};
@@ -123,7 +123,6 @@ pub fn reduce_and_plan(
     }
 
     let mut dag_edges = Vec::new();
-    let mut dag_adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut back_edges_removed = 0usize;
 
     let mut ordered_pairs = best_pair_edges;
@@ -137,90 +136,250 @@ pub fn reduce_and_plan(
             .then_with(|| a.to.cmp(&b.to))
     });
 
-    let spanning = projection_spanning_edges(&ordered_pairs, &repo.root_doc);
-    for edge in ordered_pairs
-        .iter()
-        .filter(|edge| spanning.contains(&edge.id))
-    {
-        dag_adj
-            .entry(edge.from.clone())
-            .or_default()
-            .insert(edge.to.clone());
-        dag_edges.push(edge.clone());
+    let mut node_list: Vec<&str> = Vec::with_capacity(nodes.len() + 1);
+    let mut node_set: BTreeSet<&str> = BTreeSet::new();
+    if node_set.insert(repo.root_doc.as_str()) {
+        node_list.push(repo.root_doc.as_str());
     }
-    for edge in ordered_pairs
-        .into_iter()
-        .filter(|edge| !spanning.contains(&edge.id))
+    for doc in &nodes {
+        if node_set.insert(doc.as_str()) {
+            node_list.push(doc.as_str());
+        }
+    }
+    for edge in &repo.edges {
+        if node_set.insert(edge.from.as_str()) {
+            node_list.push(edge.from.as_str());
+        }
+        if node_set.insert(edge.to.as_str()) {
+            node_list.push(edge.to.as_str());
+        }
+    }
+    let n = node_list.len();
+    let words = n.div_ceil(64).max(1);
+    let node_idx: HashMap<&str, usize> = node_list
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| (*name, idx))
+        .collect();
+    let root_idx = node_idx[repo.root_doc.as_str()];
+
+    let mut reach: Vec<Vec<u64>> = vec![vec![0u64; words]; n];
+    for (i, row) in reach.iter_mut().enumerate() {
+        row[i >> 6] |= 1u64 << (i & 63);
+    }
+
+    let mut dag_out_edge_idx: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    let mut dag_rev_idx: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut dag_edge_pairs: Vec<(usize, usize)> = Vec::with_capacity(ordered_pairs.len());
+
+    let spanning = projection_spanning_edges(&ordered_pairs, &repo.root_doc);
+    let mut non_spanning_edges = Vec::new();
+    for edge in ordered_pairs {
+        if spanning.contains(&edge.id) {
+            let u = node_idx[edge.from.as_str()];
+            let v = node_idx[edge.to.as_str()];
+            let edge_pos = dag_edges.len();
+            dag_out_edge_idx[u].push((v, edge_pos));
+            dag_rev_idx[v].push(u);
+            dag_edge_pairs.push((u, v));
+            dag_edges.push(edge);
+        } else {
+            non_spanning_edges.push(edge);
+        }
+    }
+
+    // Bottom-up transitive closure on the spanning tree before scanning non-spanning edges.
     {
-        let creates_cycle = reaches(&dag_adj, &edge.to, &edge.from);
+        let mut in_deg = vec![0usize; n];
+        for &(_, v) in &dag_edge_pairs {
+            in_deg[v] += 1;
+        }
+        let mut topo = Vec::with_capacity(n);
+        let mut q = VecDeque::new();
+        for (i, &deg) in in_deg.iter().enumerate() {
+            if deg == 0 {
+                q.push_back(i);
+            }
+        }
+        while let Some(u) = q.pop_front() {
+            topo.push(u);
+            for &(v, _) in &dag_out_edge_idx[u] {
+                in_deg[v] -= 1;
+                if in_deg[v] == 0 {
+                    q.push_back(v);
+                }
+            }
+        }
+        for &u in topo.iter().rev() {
+            for idx in 0..dag_out_edge_idx[u].len() {
+                let v = dag_out_edge_idx[u][idx].0;
+                if u != v {
+                    or_bitset_rows(&mut reach, u, v);
+                }
+            }
+        }
+    }
+
+    let mut seen_stamp = vec![0u32; n];
+    let mut stamp = 0u32;
+    let mut prop_queue = VecDeque::new();
+    let mut scratch = vec![0u64; words];
+
+    for edge in non_spanning_edges {
+        let u = node_idx[edge.from.as_str()];
+        let v = node_idx[edge.to.as_str()];
+        let creates_cycle = ((reach[v][u >> 6] >> (u & 63)) & 1) != 0;
         if creates_cycle {
             back_edges_removed += 1;
         } else {
-            dag_adj
-                .entry(edge.from.clone())
-                .or_default()
-                .insert(edge.to.clone());
+            let edge_pos = dag_edges.len();
+            dag_out_edge_idx[u].push((v, edge_pos));
+            dag_rev_idx[v].push(u);
+            dag_edge_pairs.push((u, v));
+            let already_reaches = ((reach[u][v >> 6] >> (v & 63)) & 1) != 0;
+            if !already_reaches {
+                scratch.copy_from_slice(&reach[v]);
+                stamp += 1;
+                seen_stamp[u] = stamp;
+                prop_queue.push_back(u);
+                while let Some(cur) = prop_queue.pop_front() {
+                    let mut changed = false;
+                    for (dst, &src) in reach[cur].iter_mut().zip(scratch.iter()) {
+                        let new_val = *dst | src;
+                        if new_val != *dst {
+                            *dst = new_val;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        for &pred in &dag_rev_idx[cur] {
+                            if seen_stamp[pred] != stamp {
+                                seen_stamp[pred] = stamp;
+                                prop_queue.push_back(pred);
+                            }
+                        }
+                    }
+                }
+            }
             dag_edges.push(edge);
         }
     }
 
     // Stage 2: Aho-Garey-Ullman topological transitive reduction on the DAG.
-    // Remove (u -> v) when an alternate directed path u ~> v remains in the DAG, pruning weakest
-    // edge kinds first and asserting full reachability equivalence with the raw graph.
-    let mut transitive_reduced_edges = Vec::new();
-    let mut tr_adj = dag_adj.clone();
-    let mut transitive_edges_removed = 0usize;
-
-    // Try pruning weakest / highest-rank edges first.
-    let mut candidate_order = dag_edges.clone();
-    candidate_order.sort_by(|a, b| {
-        b.kind
-            .rank()
-            .cmp(&a.kind.rank())
-            .then_with(|| b.from.cmp(&a.from))
-            .then_with(|| b.to.cmp(&a.to))
-    });
-
-    for edge in &candidate_order {
-        if let Some(set) = tr_adj.get_mut(&edge.from) {
-            set.remove(&edge.to);
+    // Every edge (u -> v) without an alternate directed path u -> w ->* v in the DAG
+    // belongs to the unique transitive reduction; check in reverse topological order.
+    let mut dag_in_deg = vec![0usize; n];
+    for &(_, v) in &dag_edge_pairs {
+        dag_in_deg[v] += 1;
+    }
+    let mut dag_topo = Vec::with_capacity(n);
+    {
+        let mut q = VecDeque::new();
+        for (i, &deg) in dag_in_deg.iter().enumerate() {
+            if deg == 0 {
+                q.push_back(i);
+            }
         }
-        if reaches(&tr_adj, &edge.from, &edge.to) {
-            transitive_edges_removed += 1;
-        } else {
-            tr_adj
-                .entry(edge.from.clone())
-                .or_default()
-                .insert(edge.to.clone());
+        while let Some(u) = q.pop_front() {
+            dag_topo.push(u);
+            for &(v, _) in &dag_out_edge_idx[u] {
+                dag_in_deg[v] -= 1;
+                if dag_in_deg[v] == 0 {
+                    q.push_back(v);
+                }
+            }
+        }
+    }
+    for (i, row) in reach.iter_mut().enumerate() {
+        row.fill(0);
+        row[i >> 6] |= 1u64 << (i & 63);
+    }
+    for &u in dag_topo.iter().rev() {
+        for idx in 0..dag_out_edge_idx[u].len() {
+            let v = dag_out_edge_idx[u][idx].0;
+            if u != v {
+                or_bitset_rows(&mut reach, u, v);
+            }
         }
     }
 
-    for edge in &dag_edges {
-        if tr_adj
-            .get(&edge.from)
-            .is_some_and(|set| set.contains(&edge.to))
-        {
+    let mut kept = vec![true; dag_edges.len()];
+    for outs in &dag_out_edge_idx {
+        if outs.len() <= 1 {
+            continue;
+        }
+        if outs.len() <= 64 {
+            for (i, &(v, edge_pos)) in outs.iter().enumerate() {
+                if outs
+                    .iter()
+                    .enumerate()
+                    .any(|(j, &(w, _))| j != i && ((reach[w][v >> 6] >> (v & 63)) & 1) != 0)
+                {
+                    kept[edge_pos] = false;
+                }
+            }
+        } else {
+            let mut suffix_or = vec![vec![0u64; words]; outs.len()];
+            for k in (0..outs.len() - 1).rev() {
+                let w = outs[k + 1].0;
+                let (head, tail) = suffix_or.split_at_mut(k + 1);
+                for ((dst, &prev), &src) in head[k]
+                    .iter_mut()
+                    .zip(tail[0].iter())
+                    .zip(reach[w].iter())
+                {
+                    *dst = prev | src;
+                }
+            }
+            let mut prefix = vec![0u64; words];
+            for (i, &(v, edge_pos)) in outs.iter().enumerate() {
+                let w_idx = v >> 6;
+                let mask = 1u64 << (v & 63);
+                if ((prefix[w_idx] | suffix_or[i][w_idx]) & mask) != 0 {
+                    kept[edge_pos] = false;
+                }
+                for (dst, &src) in prefix.iter_mut().zip(reach[v].iter()) {
+                    *dst |= src;
+                }
+            }
+        }
+    }
+
+    let mut transitive_reduced_edges = Vec::with_capacity(dag_edges.len());
+    let mut tr_adj_idx: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut transitive_edges_removed = 0usize;
+    for (idx, edge) in dag_edges.iter().enumerate() {
+        if kept[idx] {
+            let (u, v) = dag_edge_pairs[idx];
+            tr_adj_idx[u].push(v);
             transitive_reduced_edges.push(edge.clone());
+        } else {
+            transitive_edges_removed += 1;
         }
     }
 
     // Assert reachability invariant between raw_adj and tr_adj from root_doc.
-    let raw_reach = reachable_set(&raw_adj, &repo.root_doc);
-    let tr_reach = reachable_set(&tr_adj, &repo.root_doc);
-    if raw_reach != tr_reach {
+    let mut raw_adj_idx: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for edge in &repo.edges {
+        raw_adj_idx[node_idx[edge.from.as_str()]].push(node_idx[edge.to.as_str()]);
+    }
+    let raw_vis = bfs_visited(&raw_adj_idx, root_idx, n);
+    let tr_vis = bfs_visited(&tr_adj_idx, root_idx, n);
+    if raw_vis != tr_vis {
+        let raw_count = raw_vis.iter().filter(|&&b| b).count();
+        let tr_count = tr_vis.iter().filter(|&&b| b).count();
         return Err(format!(
-            "Transitive reduction broke reachability invariant: raw={} vs reduced={}",
-            raw_reach.len(),
-            tr_reach.len()
+            "Transitive reduction broke reachability invariant: raw={raw_count} vs reduced={tr_count}"
         ));
     }
 
     // Stage 3: Representative final hops. A document's preferred arrival scope can
     // differ from the scope used to reach a downstream target through that document.
+    let edges_by_id: HashMap<usize, &DocEdge> = repo.edges.iter().map(|e| (e.id, e)).collect();
     let mut arborescence_edges = Vec::new();
     for path in compiled.paths.values() {
         if let Some(last_hop) = path.hops.last()
-            && let Some(edge) = repo.edges.iter().find(|e| e.id == last_hop.edge_id)
+            && let Some(&edge) = edges_by_id.get(&last_hop.edge_id)
         {
             arborescence_edges.push(edge.clone());
         }
@@ -298,42 +457,32 @@ fn deduplicate_parallel_edges(edges: &[DocEdge]) -> Vec<DocEdge> {
     map.into_values().collect()
 }
 
-fn reaches(adj: &BTreeMap<String, BTreeSet<String>>, start: &str, target: &str) -> bool {
-    if start == target {
-        return true;
+fn or_bitset_rows(reach: &mut [Vec<u64>], dst_row: usize, src_row: usize) {
+    let (dst, src) = if dst_row < src_row {
+        let (a, b) = reach.split_at_mut(src_row);
+        (&mut a[dst_row], &b[0])
+    } else {
+        let (a, b) = reach.split_at_mut(dst_row);
+        (&mut b[0], &a[src_row])
+    };
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d |= s;
     }
-    let mut visited = BTreeSet::new();
-    let mut stack = vec![start.to_string()];
-    while let Some(u) = stack.pop() {
-        if !visited.insert(u.clone()) {
-            continue;
-        }
-        if let Some(nexts) = adj.get(&u) {
-            for v in nexts {
-                if v == target {
-                    return true;
-                }
-                if !visited.contains(v) {
-                    stack.push(v.clone());
-                }
-            }
-        }
-    }
-    false
 }
 
-fn reachable_set(adj: &BTreeMap<String, BTreeSet<String>>, root: &str) -> BTreeSet<String> {
-    let mut visited = BTreeSet::new();
-    let mut stack = vec![root.to_string()];
-    while let Some(u) = stack.pop() {
-        if !visited.insert(u.clone()) {
-            continue;
-        }
-        if let Some(nexts) = adj.get(&u) {
-            for v in nexts {
-                if !visited.contains(v) {
-                    stack.push(v.clone());
-                }
+fn bfs_visited(adj: &[Vec<usize>], root: usize, n: usize) -> Vec<bool> {
+    let mut visited = vec![false; n];
+    if root >= n {
+        return visited;
+    }
+    let mut queue = VecDeque::new();
+    visited[root] = true;
+    queue.push_back(root);
+    while let Some(u) = queue.pop_front() {
+        for &v in &adj[u] {
+            if !visited[v] {
+                visited[v] = true;
+                queue.push_back(v);
             }
         }
     }
@@ -344,7 +493,13 @@ pub fn recommended_router_for(path: &str, repo: &ParsedRepo) -> String {
     repo.config
         .recommended_router_candidates(path, &repo.root_doc)
         .into_iter()
-        .find(|candidate| candidate != path && repo.docs.contains_key(candidate))
+        .find(|candidate| {
+            candidate != path
+                && repo
+                    .docs
+                    .get(candidate)
+                    .is_some_and(|doc| !doc.intentionally_unrouted)
+        })
         .unwrap_or_else(|| repo.root_doc.clone())
 }
 
@@ -404,31 +559,36 @@ fn compute_section_pins(
     compiled: &CompiledGraph,
     arborescence_edges: &[DocEdge],
 ) -> Vec<SectionPinOpportunity> {
+    let mut intermediate_edge_ids: HashSet<usize> = HashSet::new();
+    for path in compiled.paths.values() {
+        for hop in path.hops.iter().rev().skip(1) {
+            intermediate_edge_ids.insert(hop.edge_id);
+        }
+    }
+    let mut anchored_by_pair: HashMap<(&str, &str), Vec<&DocEdge>> = HashMap::new();
+    for alternate in &repo.edges {
+        if alternate.anchor.is_some() {
+            anchored_by_pair
+                .entry((alternate.from.as_str(), alternate.to.as_str()))
+                .or_default()
+                .push(alternate);
+        }
+    }
+
     let mut out = Vec::new();
     for edge in arborescence_edges {
-        if edge.anchor.is_some()
-            || compiled.paths.values().any(|path| {
-                path.hops
-                    .iter()
-                    .rev()
-                    .skip(1)
-                    .any(|hop| hop.edge_id == edge.id)
-            })
-        {
+        if edge.anchor.is_some() || intermediate_edge_ids.contains(&edge.id) {
             continue;
         }
         let target_node = &repo.docs[&edge.to];
         if target_node.metrics.full_tokens > compiled.fat_hub_threshold {
             // Only an authored section link for the same context provides evidence
             // that a smaller read can serve this route.
-            let best = repo
-                .edges
-                .iter()
-                .filter(|alternate| {
-                    alternate.from == edge.from
-                        && alternate.to == edge.to
-                        && alternate.guard == edge.guard
-                })
+            let best = anchored_by_pair
+                .get(&(edge.from.as_str(), edge.to.as_str()))
+                .into_iter()
+                .flatten()
+                .filter(|alternate| alternate.guard == edge.guard)
                 .filter_map(|alternate| alternate.anchor.as_ref())
                 .filter_map(|anchor| {
                     target_node
@@ -614,6 +774,7 @@ mod tests {
             read_in_full: false,
             metrics: parse_doc_metrics(tokens_text),
             subsystem: "Workspace".to_string(),
+            is_symlink_alias: false,
         }
     }
 
@@ -802,5 +963,161 @@ mod tests {
 
         let unscoped = build(crate::guard::ReadMode::Full, None);
         assert_eq!(unscoped.fat_hub_bypasses.len(), 1);
+    }
+
+    #[test]
+    fn reduce_handles_10000_node_dag_within_two_seconds() {
+        use crate::guard::GuardExpr;
+        use crate::parser::EdgeKind;
+        use std::time::Instant;
+
+        let hubs = 20usize;
+        let sub_hubs = 200usize;
+        let leaves = 9_780usize;
+        let mut docs = BTreeMap::new();
+        let mut edges = Vec::with_capacity(hubs + sub_hubs * 2 + leaves + 20);
+        let mut edge_id = 1usize;
+
+        docs.insert(
+            "AGENTS.md".into(),
+            mk_doc("AGENTS.md", DocRole::Root, "# Root\n"),
+        );
+        for h in 0..hubs {
+            let hub = format!("docs/hub_{h:02}.md");
+            docs.insert(hub.clone(), mk_doc(&hub, DocRole::Hub, "# Hub\n"));
+            edges.push(DocEdge {
+                id: edge_id,
+                from: "AGENTS.md".into(),
+                to: hub,
+                kind: EdgeKind::RouteTable,
+                guard: GuardExpr::task(&format!("hub_{h}"), &format!("hub_{h}")),
+                read_mode: crate::guard::ReadMode::Full,
+                anchor: None,
+                line: h + 1,
+                context: format!("hub_{h}"),
+                source_file: None,
+            });
+            edge_id += 1;
+        }
+        for s in 0..sub_hubs {
+            let sub = format!("docs/sub_{s:03}.md");
+            let parent_hub = format!("docs/hub_{:02}.md", s / 10);
+            docs.insert(sub.clone(), mk_doc(&sub, DocRole::Guide, "# Sub\n"));
+            edges.push(DocEdge {
+                id: edge_id,
+                from: parent_hub.clone(),
+                to: sub.clone(),
+                kind: EdgeKind::RouteTable,
+                guard: GuardExpr::task(&format!("sub_{s}"), &format!("sub_{s}")),
+                read_mode: crate::guard::ReadMode::Full,
+                anchor: None,
+                line: s + 1,
+                context: format!("sub_{s}"),
+                source_file: None,
+            });
+            edge_id += 1;
+            // Transitive shortcut directly from AGENTS.md -> sub_hub.
+            edges.push(DocEdge {
+                id: edge_id,
+                from: "AGENTS.md".into(),
+                to: sub.clone(),
+                kind: EdgeKind::CrossRef,
+                guard: GuardExpr::cross_ref(&format!("short_{s}"), &format!("short_{s}")),
+                read_mode: crate::guard::ReadMode::Full,
+                anchor: None,
+                line: s + 100,
+                context: format!("short_{s}"),
+                source_file: None,
+            });
+            edge_id += 1;
+            if s < hubs {
+                edges.push(DocEdge {
+                    id: edge_id,
+                    from: sub,
+                    to: parent_hub,
+                    kind: EdgeKind::CrossRef,
+                    guard: GuardExpr::cross_ref(&format!("back_{s}"), &format!("back_{s}")),
+                    read_mode: crate::guard::ReadMode::Full,
+                    anchor: None,
+                    line: 999,
+                    context: format!("back_{s}"),
+                    source_file: None,
+                });
+                edge_id += 1;
+            }
+        }
+        for l in 0..leaves {
+            let leaf = format!("docs/leaf_{l:04}.md");
+            let sub = format!("docs/sub_{:03}.md", l % sub_hubs);
+            docs.insert(leaf.clone(), mk_doc(&leaf, DocRole::Guide, "# Leaf\n"));
+            edges.push(DocEdge {
+                id: edge_id,
+                from: sub,
+                to: leaf,
+                kind: EdgeKind::CrossRef,
+                guard: GuardExpr::cross_ref(&format!("leaf_{l}"), &format!("leaf_{l}")),
+                read_mode: crate::guard::ReadMode::Full,
+                anchor: None,
+                line: l + 1,
+                context: format!("leaf_{l}"),
+                source_file: None,
+            });
+            edge_id += 1;
+        }
+
+        let repo = ParsedRepo {
+            repo_root: PathBuf::from("."),
+            root_doc: "AGENTS.md".into(),
+            config: crate::config::RepoConfig::default(),
+            docs,
+            skills: Vec::new(),
+            edges,
+            dead_links: Vec::new(),
+            dead_anchors: Vec::new(),
+            directive_errors: Vec::new(),
+        };
+
+        let start = Instant::now();
+        let raw_adj = build_adjacency(&repo.edges, false);
+        let idom = immediate_dominators("AGENTS.md", &raw_adj);
+        let compiled = crate::graph::compile_paths(&repo, &idom, Some(50));
+        let reduced = reduce_and_plan(&repo, &compiled).expect("large DAG reduce succeeds");
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed.as_secs_f64() < 2.0,
+            "10k-node DAG reduction took {elapsed:?} (>= 2s)"
+        );
+        assert_eq!(reduced.metrics.back_edges_removed, hubs);
+        assert_eq!(reduced.metrics.transitive_edges_removed, sub_hubs);
+        assert_eq!(
+            reduced.transitive_reduced_edges.len(),
+            hubs + sub_hubs + leaves
+        );
+    }
+
+    #[test]
+    fn recommended_router_for_skips_intentionally_unrouted_candidates() {
+        let mut docs = BTreeMap::new();
+        docs.insert("AGENTS.md".into(), mk_doc("AGENTS.md", DocRole::Root, "# Root\n"));
+        let mut unrouted = mk_doc("docs/README.md", DocRole::Hub, "# Index\n");
+        unrouted.intentionally_unrouted = true;
+        docs.insert("docs/README.md".into(), unrouted);
+        docs.insert(
+            "docs/orphan.md".into(),
+            mk_doc("docs/orphan.md", DocRole::Guide, "# Orphan\n"),
+        );
+        let repo = ParsedRepo {
+            repo_root: PathBuf::from("."),
+            root_doc: "AGENTS.md".into(),
+            config: crate::config::RepoConfig::default(),
+            docs,
+            skills: Vec::new(),
+            edges: Vec::new(),
+            dead_links: Vec::new(),
+            dead_anchors: Vec::new(),
+            directive_errors: Vec::new(),
+        };
+        assert_eq!(recommended_router_for("docs/orphan.md", &repo), "AGENTS.md");
     }
 }

@@ -126,7 +126,7 @@ jit-doc-tree fix --repo . --root AGENTS.md --apply   # write them; rolls back if
 | `--rev <GIT_REV>` | Working tree | Read tracked Markdown, symlinks, manifests, and `.gitignore` rules directly from a Git revision (e.g. `--rev HEAD`) |
 | `--root <REL_PATH>` | `AGENTS.md` | Startup root document relative to `--repo` |
 | `--config <PATH>` | `<repo>/.jit-doc-tree.toml` | Explicit configuration file path |
-| `--max-startup-bytes <N>` | `24000` | Per-file byte ceiling for `--root`, nested `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `AGENTS.override.md`, `.agents/rules/*.md`, and configured `startup_files` (excluding `tests/`/`fixtures/`/`examples/`/`templates/`) |
+| `--max-startup-bytes <N>` | `24000` | Per-file byte ceiling for `--root`, nested `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `AGENTS.override.md`, `.agents/rules/*.md`, and configured `startup_files` (excluding `fixtures/`/`testdata/`/`snapshots/`/`mocks/`/`golden/`/`templates/`). Enforces byte budgets without truncating link extraction |
 | `--max-instruction-chain-bytes <N>` | `32768` | Maximum cumulative byte ceiling along any root-to-leaf `AGENTS.md` directory chain |
 | `--fat-hub-tokens <N>` | `4 * median_doc_tokens` | Override the derived token threshold used to flag oversized transit hubs |
 | `--include-skills` | Off | Audit workspace `.agents/skills` and global `~/.codex/skills` (`$CODEX_HOME/skills`) |
@@ -148,9 +148,9 @@ jit-doc-tree fix --repo . --root AGENTS.md --apply   # write them; rolls back if
 
 `jit-doc-tree` extracts routing structure from idiomatic Markdown first—no proprietary frontmatter required:
 
-- **Task routing tables**: Two-column or multi-column tables (`| Question | Read first |` or `| Task | Guide |`) turn the task prompt into a route cue and select `section#<anchor>` automatically when a link carries `#anchor`.
-- **Router bullet lists**: Top-level bullet lists inside `root` and `hub` documents register structured outgoing routes.
-- **Prose citations & HTML links**: Inline `[label](target)`, CommonMark shortcut `[ref]` links, root-relative `/docs/...` paths, and HTML `<a href="...">` links provide reachability edges while remaining distinct from strict-JIT routing edges. External schemes (`https:`, `irc:`, `stun:`, `jetbrains:`, etc.), rustdoc `::` paths, CLI `-flag=val`, and `#L` line anchors are skipped rather than treated as dead paths.
+- **Task routing tables**: Two-column or multi-column tables matching recognized task headers (`Task`, `Question`, `For`, `Purpose`, `Topic`, `When`, `Use for`, `Directory`, `Area`, `Domain`, `Scope`) and destination headers (`Read`, `Read first`, `Read next`, `Guide`, `Documentation`, `Docs`, `Doc`, `Destination`, `Staff entry`, `Path`, `File`, `Link`, `Source`, `Entry`, `Reference`, `Where`, `Local docs`, `Skill`, `Skills`, `Target`) turn the prompt into a route cue and select `section#<anchor>` automatically when a link carries `#anchor`.
+- **Router bullet lists**: Top-level bullet lists inside `root` and `hub` documents (both single-line `- Label: [link](path)` and Prettier-wrapped two-line `- Label\n  [link](path)`) register structured outgoing routes (`RouteList`).
+- **Prose citations & HTML links (`strict_jit` vs reachability)**: Inline `[label](target)`, CommonMark shortcut `[ref]` links, root-relative `/docs/...` paths, and HTML `<a href="...">` links provide reachability edges while remaining distinct from `strict_jit` routes (startup, directives, task tables, router bullet lists, and manifests). External schemes (`https:`, `irc:`, `stun:`, `jetbrains:`, etc.), rustdoc `::` paths, CLI `-flag=val`, `#L` line anchors, and paths inside initialized or uninitialized git submodules are skipped/recognized rather than treated as dead paths. Relative `@import` lines in agent-loaded files emit dead-link diagnostics when missing.
 
 When you need to declare a role or exemption explicitly (placed within the first 25 lines) or attach a guard predicate and partial read scope, add standalone HTML comment directives:
 

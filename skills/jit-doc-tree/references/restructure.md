@@ -6,13 +6,13 @@ Use this when a repository has no startup file, one oversized file, or notes tha
 
 ## 1. Check repo gates, set the scope and record the starting point
 
-Check repository-specific gates before editing anything: no-AI or contribution policies, Markdown formatters, tighter startup byte caps, CI or test checks that require startup copies to stay byte-identical or read `CLAUDE.md` directly, and Markdown used as program input or shipped product skills.
+Check repository-specific gates before editing anything: no-AI or contribution policies, Markdown formatters, root `.gitignore` rules ignoring `*.md`, tighter startup byte caps, code/tests/CI/review bots that match `AGENTS.md` or moved paths directly or require startup copies to stay byte-identical or read `CLAUDE.md`, plugin-managed sections, and Markdown used as program input or shipped product skills.
 
 Run `scripts/jit-doc-tree` from this skill's directory, or an installed `jit-doc-tree`, with `--repo` naming the repository.
 
-Decide whose documents these are next. Leave out vendored copies, licences, generated files, test fixtures, translations, build/program-input Markdown and shipped product skills with `exclude_prefixes` in `.jit-doc-tree.toml` (supporting `*`, `?`, `**` globs and `!` negation, including `!.claude/...` opt-ins); the inventory's folder counts show where they are. Product documentation for end users has its own readers, so leave it out too unless the owner wants it reorganized. Mark intentionally local folder READMEs with `<!-- jit-unrouted -->` (or `unrouted_files`) instead of hiding them under `exclude_prefixes`, and mark guides that must be read in full with `<!-- jit-read-in-full -->` (or `read_in_full_files`).
+Decide whose documents these are next, **before** recording `inventory.txt` or `--before` baselines. Leave out vendored copies, licences, generated files, test fixtures, translations, build/program-input Markdown and shipped product skills with `exclude_prefixes` in `.jit-doc-tree.toml` (supporting `*`, `?`, `**` globs and `!` negation, including `!.claude/...` opt-ins); the inventory's folder counts show where they are. Product documentation for end users has its own readers, so leave it out too unless the owner wants it reorganized. Mark intentionally local folder READMEs with `<!-- jit-unrouted -->` (or `unrouted_files`) instead of hiding them under `exclude_prefixes`, and mark guides that must be read in full with `<!-- jit-read-in-full -->` (or `read_in_full_files`).
 
-Then run `validate`. If an agent startup file is already small (for example well under 12 KB), routes to one guide per topic, and has no systemic contradictions, use the repair path instead of a full rebuild: fix the dead links, conflicts and unrouted guides you find, run `preserve` when dropping or rewording rules, report them, and stop. When the provided `--root` is a public product `README.md`, catalog, or VitePress home page, leave that public landing page intact and create a dedicated `AGENTS.md` (with owner confirmation).
+Then run `validate`. If an agent startup file already fits well under the 24,000-byte limit (targeting ~12 KB when tests or plugin-managed sections do not pin root content), routes to one guide per topic, and has no systemic contradictions, use the repair path instead of a full rebuild: fix the dead links, conflicts and unrouted guides you find, run `preserve` when dropping or rewording rules, report them, and stop. When the provided `--root` is a public product `README.md`, catalog, or VitePress home page, leave that public landing page intact and create a dedicated `AGENTS.md` (with owner confirmation).
 
 Otherwise start from a clean commit on a branch. `audit` is a scratch directory outside the repository.
 
@@ -50,7 +50,7 @@ Group the cards and ask them together. Without a question tool, send the same co
 
 Write down the questions people and agents bring to this repository. Each guide answers one group of them. Then plan:
 
-- **Startup file** (`AGENTS.md`): what the project is, the rules every task needs, and a table from question to guide.
+- **Startup file** (`AGENTS.md`): what the project is, the rules every task needs (preserving any test-pinned or plugin-managed blocks), and a route table (`| Task/Question/Topic/Directory/Area/Domain/Scope | Read/Read first/Guide/Local docs/Skill/Target |`) or bullet list (single-line or wrapped two-line bullets).
 - **Guides:** one owner per topic, next to the code when it concerns one directory. Open with a line that says when to read it. Use a heading for each question so a route can point to the section.
 - **Index files:** only when the startup table has grown too long to scan.
 - **Other clients:** one set of rules. Only when CI, tests, and review bots do not require standalone text in another file, point other client startup files at `AGENTS.md` (for example, `CLAUDE.md` containing `@AGENTS.md`); otherwise leave the required client copy or keep them in sync.
@@ -61,7 +61,7 @@ Show the owner the planned files and the open cards before you edit, unless they
 
 ## 5. Move the text
 
-Move sentences as they are and rewrite only what is wrong or unclear. Use `git mv` when a file keeps most of its content. Where a fact appeared in several places, keep it in its owner and link to it from the others. Run `git add -N` on new guides so the tool sees them. Delete an old file when all of its statements have a new home or a reason to go.
+Move sentences as they are and rewrite only what is wrong or unclear. Use `git mv` when a file keeps most of its content, and update any code/test/CI/review-bot string references to moved paths. Where a fact appeared in several places, keep it in its owner and link to it from the others. Check `.gitignore` before creating new Markdown files and run `git add -N` on new guides so the tool sees them. Delete an old file when all of its statements have a new home or a reason to go.
 
 ## 6. Prove nothing was lost
 

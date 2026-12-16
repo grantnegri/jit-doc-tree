@@ -63,6 +63,7 @@ pub struct DocNode {
     pub read_in_full: bool,
     pub metrics: DocMetrics,
     pub subsystem: String,
+    pub is_symlink_alias: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,7 +207,7 @@ fn walk_markdown_fallback(
             .map_err(|e| format!("file type {}: {e}", path.display()))?;
         if kind.is_dir() {
             walk_markdown_fallback(root, &path, config, out)?;
-        } else if kind.is_file()
+        } else if (kind.is_file() || (kind.is_symlink() && path.is_file()))
             && path
                 .extension()
                 .and_then(|s| s.to_str())
@@ -223,24 +224,114 @@ fn walk_markdown_fallback(
 }
 
 enum RepoSource {
-    Worktree(PathBuf),
+    Worktree {
+        root: PathBuf,
+        uninit_submodules: Vec<String>,
+    },
     GitRev(Box<GitTree>),
 }
 
+fn path_in_prefix_list(rel_path: &str, prefixes: &[String]) -> bool {
+    prefixes.iter().any(|sm| {
+        rel_path == sm
+            || (rel_path.starts_with(sm) && rel_path.as_bytes().get(sm.len()) == Some(&b'/'))
+    })
+}
+
+fn collect_uninitialized_submodules(root: &Path) -> Vec<String> {
+    let mut candidates = BTreeSet::new();
+    if let Ok(gitmodules) = fs::read_to_string(root.join(".gitmodules")) {
+        for raw_line in gitmodules.lines() {
+            let trimmed = raw_line.trim();
+            if let Some(after_key) = trimmed.strip_prefix("path")
+                && let Some(eq_rest) = after_key.trim_start().strip_prefix('=')
+            {
+                let path = eq_rest
+                    .trim()
+                    .trim_matches('"')
+                    .trim_start_matches("./")
+                    .trim_end_matches('/');
+                if !path.is_empty() {
+                    candidates.insert(path.to_string());
+                }
+            }
+        }
+    }
+    if let Ok(output) = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z", "--stage"])
+        .output()
+        && output.status.success()
+    {
+        for entry in output.stdout.split(|&b| b == 0) {
+            if let Ok(text) = std::str::from_utf8(entry)
+                && let Some((meta, path)) = text.split_once('\t')
+                && meta.starts_with("160000 ")
+            {
+                let trimmed = path.trim_end_matches('/');
+                if !trimmed.is_empty() {
+                    candidates.insert(trimmed.to_string());
+                }
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|sm| !root.join(sm).join(".git").exists())
+        .collect()
+}
+
 impl RepoSource {
+    fn worktree(root: PathBuf) -> Self {
+        let uninit_submodules = collect_uninitialized_submodules(&root);
+        Self::Worktree {
+            root,
+            uninit_submodules,
+        }
+    }
+
     fn repo_target_exists(&self, rel_path: &str) -> bool {
         match self {
-            Self::Worktree(root) => root.join(rel_path).exists(),
+            Self::Worktree {
+                root,
+                uninit_submodules,
+            } => root.join(rel_path).exists() || path_in_prefix_list(rel_path, uninit_submodules),
             Self::GitRev(tree) => tree.target_exists(rel_path),
         }
     }
 
     fn read_optional_file(&self, rel_path: &str) -> Option<String> {
         match self {
-            Self::Worktree(root) => fs::read_to_string(root.join(rel_path)).ok(),
+            Self::Worktree { root, .. } => fs::read_to_string(root.join(rel_path)).ok(),
             Self::GitRev(tree) => tree.read_optional_string(rel_path),
         }
     }
+}
+
+fn deduplicate_symlink_aliases<K: Ord>(entries: Vec<(String, String, K, bool)>) -> BTreeMap<String, String> {
+    let mut groups: BTreeMap<K, Vec<(String, bool)>> = BTreeMap::new();
+    let mut texts: BTreeMap<String, String> = BTreeMap::new();
+    for (path, text, key, is_sym) in entries {
+        groups.entry(key).or_default().push((path.clone(), is_sym));
+        texts.insert(path, text);
+    }
+    let mut skipped = BTreeSet::new();
+    for mut group in groups.into_values() {
+        if group.len() <= 1 {
+            continue;
+        }
+        group.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        for (path, is_sym) in group.into_iter().skip(1) {
+            if is_sym {
+                skipped.insert(path);
+            }
+        }
+    }
+    texts
+        .into_iter()
+        .filter(|(path, _)| !skipped.contains(path))
+        .collect()
 }
 
 /// The text of every active document and Cursor rule, at `rev` or in the working tree. A tracked file deleted from the
@@ -258,16 +349,17 @@ pub fn read_documents(
                 .into_iter()
                 .filter(|p| is_rule(p)),
         );
-        return paths
-            .into_iter()
-            .filter(|path| repo_root.join(path).is_file())
-            .map(|path| {
-                let text = fs::read(repo_root.join(&path))
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                    .map_err(|e| format!("failed to read `{path}`: {e}"))?;
-                Ok((path, text))
-            })
-            .collect();
+        let mut entries = Vec::new();
+        for path in paths.into_iter().filter(|path| repo_root.join(path).is_file()) {
+            let abs = repo_root.join(&path);
+            let text = fs::read(&abs)
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .map_err(|e| format!("failed to read `{path}`: {e}"))?;
+            let is_sym = fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink());
+            let canon = canonical_or_normalized(&abs);
+            entries.push((path, text, canon, is_sym));
+        }
+        return Ok(deduplicate_symlink_aliases(entries));
     };
     let mut tree = GitTree::load(repo_root, rev, |p| config.is_active_doc_path(p), &[], &[])?;
     let rules: BTreeSet<String> =
@@ -281,10 +373,16 @@ pub fn read_documents(
     )?;
     let mut paths = tree.tracked_markdown(|p| config.is_active_doc_path(p));
     paths.extend(rules);
-    paths
-        .into_iter()
-        .map(|path| Ok((path.clone(), tree.read_to_string(&path)?)))
-        .collect()
+    let mut entries = Vec::new();
+    for path in paths {
+        let text = tree.read_to_string(&path)?;
+        let is_sym = tree.is_symlink(&path);
+        let canon = tree
+            .resolve_repo_path(&path)
+            .unwrap_or_else(|| normalize_rel(&path));
+        entries.push((path, text, canon, is_sym));
+    }
+    Ok(deduplicate_symlink_aliases(entries))
 }
 
 /// Before-revision documents partitioned by current configuration.
@@ -363,13 +461,17 @@ pub fn read_preserve_before_documents(
         before_tree.ensure_cached_paths(repo_root, &extra_to_cache)?;
     }
 
-    let mut docs = BTreeMap::new();
+    let mut entries = Vec::new();
     for path in to_read {
         let text = before_tree.read_to_string(&path)?;
-        docs.insert(path, text);
+        let is_sym = before_tree.is_symlink(&path);
+        let canon = before_tree
+            .resolve_repo_path(&path)
+            .unwrap_or_else(|| normalize_rel(&path));
+        entries.push((path, text, canon, is_sym));
     }
     Ok(PreserveBeforeDocs {
-        docs,
+        docs: deduplicate_symlink_aliases(entries),
         excluded_still_present,
         excluded_deleted,
     })
@@ -396,7 +498,13 @@ fn git_paths(repo_root: &Path, args: &[&str]) -> Vec<String> {
 
 /// The configuration named on the command line, or the repository's own.
 pub fn load_config(repo_root: &Path, explicit: Option<&Path>) -> Result<RepoConfig, String> {
-    load_config_for_source(explicit, &RepoSource::Worktree(repo_root.to_path_buf()))
+    load_config_for_source(
+        explicit,
+        &RepoSource::Worktree {
+            root: repo_root.to_path_buf(),
+            uninit_submodules: Vec::new(),
+        },
+    )
 }
 
 /// The configuration named on the command line, or the repository's own at `rev`.
@@ -418,7 +526,16 @@ fn is_fixture_or_example_path(path: &str) -> bool {
     path.split('/').any(|seg| {
         matches!(
             seg,
-            "tests" | "test" | "fixtures" | "fixture" | "testdata" | "examples" | "templates"
+            "fixtures"
+                | "fixture"
+                | "__fixtures__"
+                | "testdata"
+                | "snapshots"
+                | "__snapshots__"
+                | "mocks"
+                | "__mocks__"
+                | "golden"
+                | "templates"
         )
     })
 }
@@ -428,7 +545,10 @@ fn is_standard_skill_file(path: &str) -> bool {
     match segs.as_slice() {
         ["skills", dir, "SKILL.md"] => !dir.is_empty(),
         [root, "skills", dir, "SKILL.md"]
-            if matches!(*root, ".agents" | ".codex" | ".claude" | ".gemini") =>
+            if matches!(
+                *root,
+                ".agents" | ".codex" | ".claude" | ".gemini" | ".qwen" | ".omp"
+            ) =>
         {
             !dir.is_empty()
         }
@@ -468,20 +588,27 @@ fn is_client_loaded(path: &str, root_doc: &str, config: &RepoConfig) -> bool {
 }
 
 /// `@path` lines, which Claude Code and Gemini replace with the named file. Returns (line, path as written).
-fn imports(content: &str) -> impl Iterator<Item = (usize, &str)> {
-    content.lines().enumerate().filter_map(|(index, line)| {
-        let line = line.trim().trim_start_matches("- ");
-        let path = line.strip_prefix('@')?;
-        (path.ends_with(".md") && !path.contains(char::is_whitespace)).then_some((index + 1, path))
-    })
+fn imports(content: &str) -> Vec<(usize, String)> {
+    markdown_lines(content)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            let line = row.text.trim().trim_start_matches("- ");
+            let path = line.strip_prefix('@')?;
+            (path.ends_with(".md") && !path.contains(char::is_whitespace))
+                .then(|| (index + 1, path.to_string()))
+        })
+        .collect()
 }
 
 fn push_client_loads(
     root_doc: &str,
     config: &RepoConfig,
+    repo_source: &RepoSource,
     docs: &BTreeMap<String, DocNode>,
     contents: &BTreeMap<String, String>,
     edges: &mut Vec<DocEdge>,
+    dead_links: &mut Vec<DeadTarget>,
     edge_id: &mut usize,
 ) {
     let mut add = |from: &str, to: &str, line: usize, context: String| {
@@ -513,15 +640,27 @@ fn push_client_loads(
             format!("{path} is loaded by the agent client"),
         );
         let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
-        for (line, target) in contents
+        for (line, raw_target) in contents
             .get(path)
             .into_iter()
             .flat_map(|text| imports(text))
         {
-            let target = normalize_rel(&format!("{folder}/{target}"));
+            if raw_target.starts_with('~') {
+                continue;
+            }
+            let target = normalize_rel(&format!("{folder}/{raw_target}"));
             let target = target.trim_start_matches('/');
             if docs.contains_key(target) {
                 add(path, target, line, format!("import of {target}"));
+            } else if !repo_source.repo_target_exists(target) {
+                dead_links.push(DeadTarget {
+                    from: path.clone(),
+                    line,
+                    raw_target: format!("@{raw_target}"),
+                    resolved: target.to_string(),
+                    reason: "Imported file does not exist".to_string(),
+                    sealed_source: docs[path].sealed_evidence,
+                });
             }
         }
     }
@@ -573,7 +712,7 @@ pub fn parse_repo_with_options(
         root_doc,
         skill_dirs,
         config_path,
-        RepoSource::Worktree(repo_root.to_path_buf()),
+        RepoSource::worktree(repo_root.to_path_buf()),
     )
 }
 
@@ -653,7 +792,7 @@ fn parse_repo_with_source(
         }
     }
     let tracked = match &repo_source {
-        RepoSource::Worktree(_) => discover_tracked_markdown_with_config(repo_root, &config)?,
+        RepoSource::Worktree { .. } => discover_tracked_markdown_with_config(repo_root, &config)?,
         RepoSource::GitRev(tree) => tree.tracked_markdown(|p| config.is_active_doc_path(p)),
     };
     if !tracked.contains(root_doc) {
@@ -669,23 +808,26 @@ fn parse_repo_with_source(
     let mut contents = BTreeMap::new();
     let mut node_abs_paths = BTreeMap::new();
     let mut abs_to_node = BTreeMap::new();
+    let mut paths_by_canon: BTreeMap<PathBuf, Vec<(String, bool)>> = BTreeMap::new();
     for path in &tracked {
-        let (content, canon) = match &repo_source {
-            RepoSource::Worktree(_) => {
+        let (content, canon, is_sym) = match &repo_source {
+            RepoSource::Worktree { .. } => {
                 let abs = repo_root.join(path);
                 let text = fs::read(&abs)
                     .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                     .map_err(|e| format!("failed to read {}: {e}", abs.display()))?;
+                let is_sym = fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink());
                 let canon = canonical_or_normalized(&abs);
-                (text, canon)
+                (text, canon, is_sym)
             }
             RepoSource::GitRev(tree) => {
                 let text = tree.read_to_string(path)?;
+                let is_sym = tree.is_symlink(path);
                 let resolved_rel = tree
                     .resolve_repo_path(path)
                     .unwrap_or_else(|| normalize_rel(path));
                 let canon = virtual_repo_root.join(resolved_rel);
-                (text, canon)
+                (text, canon, is_sym)
             }
         };
         let metrics = parse_doc_metrics(&content);
@@ -707,11 +849,32 @@ fn parse_repo_with_source(
                 read_in_full,
                 metrics,
                 subsystem: config.classify_subsystem(path),
+                is_symlink_alias: false,
             },
         );
         contents.insert(path.clone(), content);
         abs_to_node.insert(canon.clone(), path.clone());
+        paths_by_canon
+            .entry(canon.clone())
+            .or_default()
+            .push((path.clone(), is_sym));
         node_abs_paths.insert(path.clone(), canon);
+    }
+    for mut group in paths_by_canon.into_values() {
+        if group.len() <= 1 {
+            continue;
+        }
+        group.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        if let Some((canonical_owner, _)) = group.first() {
+            if let Some(canon_abs) = node_abs_paths.get(canonical_owner).cloned() {
+                abs_to_node.insert(canon_abs, canonical_owner.clone());
+            }
+        }
+        for (alias_path, is_sym) in group.into_iter().skip(1) {
+            if is_sym && let Some(node) = docs.get_mut(&alias_path) {
+                node.is_symlink_alias = true;
+            }
+        }
     }
 
     let mut skills = Vec::new();
@@ -799,7 +962,7 @@ fn parse_repo_with_source(
                                         .metrics
                                         .anchors
                                         .iter()
-                                        .any(|a| a == anch)
+                                        .any(|a| a.eq_ignore_ascii_case(anch))
                                 {
                                     dead_anchors.push(DeadTarget {
                                         from: source.clone(),
@@ -872,8 +1035,21 @@ fn parse_repo_with_source(
                     .collect::<BTreeSet<_>>()
                     .len()
                     > 1;
-            let is_bullet_route = (trimmed.starts_with("- ") || trimmed.starts_with("* "))
-                && matches!(docs[source].role, DocRole::Root | DocRole::Hub);
+            let wrapped_bullet_parent = if (line.starts_with(' ') || line.starts_with('\t'))
+                && !(trimmed.starts_with("- ") || trimmed.starts_with("* "))
+                && matches!(docs[source].role, DocRole::Root | DocRole::Hub)
+            {
+                line_idx
+                    .checked_sub(1)
+                    .map(|prev_idx| visible[prev_idx].text.trim_start())
+                    .filter(|prev| (prev.starts_with("- ") || prev.starts_with("* ")) && !prev.contains("]("))
+            } else {
+                None
+            };
+            let is_bullet_route = matches!(docs[source].role, DocRole::Root | DocRole::Hub)
+                && (trimmed.starts_with("- ")
+                    || trimmed.starts_with("* ")
+                    || wrapped_bullet_parent.is_some());
 
             for link in line_links {
                 if let Some(anchor_only) = link.target.strip_prefix('#') {
@@ -882,7 +1058,11 @@ fn parse_repo_with_source(
                     };
                     if !anchor.is_empty()
                         && !is_github_line_anchor(&anchor)
-                        && !docs[source].metrics.anchors.iter().any(|a| a == &anchor)
+                        && !docs[source]
+                            .metrics
+                            .anchors
+                            .iter()
+                            .any(|a| a.eq_ignore_ascii_case(&anchor))
                     {
                         dead_anchors.push(DeadTarget {
                             from: source.clone(),
@@ -909,7 +1089,11 @@ fn parse_repo_with_source(
                     if res.rel_path == *source {
                         if let Some(ref anch) = res.anchor
                             && !is_github_line_anchor(anch)
-                            && !docs[source].metrics.anchors.iter().any(|a| a == anch)
+                            && !docs[source]
+                                .metrics
+                                .anchors
+                                .iter()
+                                .any(|a| a.eq_ignore_ascii_case(anch))
                         {
                             dead_anchors.push(DeadTarget {
                                 from: source.clone(),
@@ -928,7 +1112,7 @@ fn parse_repo_with_source(
                             .metrics
                             .anchors
                             .iter()
-                            .any(|a| a == anch)
+                            .any(|a| a.eq_ignore_ascii_case(anch))
                     {
                         dead_anchors.push(DeadTarget {
                             from: source.clone(),
@@ -956,7 +1140,8 @@ fn parse_repo_with_source(
                         let slug = guard_slug(&desc);
                         (EdgeKind::RouteTable, GuardExpr::task(&slug, &desc), desc)
                     } else if is_bullet_route {
-                        let desc = clean_routing_label(trimmed, &link.label);
+                        let bullet_line = wrapped_bullet_parent.unwrap_or(trimmed);
+                        let desc = clean_routing_label(bullet_line, &link.label);
                         let slug = guard_slug(&desc);
                         (EdgeKind::RouteList, GuardExpr::topic(&slug, &desc), desc)
                     } else {
@@ -987,12 +1172,11 @@ fn parse_repo_with_source(
                     });
                 } else {
                     // Validate non-markdown files (e.g. Cargo.toml, scripts, .json, .py, .ts).
-                    let target_exists = match (&repo_source, &res.disk_path) {
-                        (_, Some(disk_path)) => disk_path.exists(),
-                        // Documentation sites link to `guide.mdx` as `guide`.
-                        (backend, None) => {
-                            backend.repo_target_exists(&res.rel_path)
-                                || backend.repo_target_exists(&format!("{}.mdx", res.rel_path))
+                    let target_exists = match &res.disk_path {
+                        Some(disk_path) if disk_path.exists() => true,
+                        _ => {
+                            repo_source.repo_target_exists(&res.rel_path)
+                                || repo_source.repo_target_exists(&format!("{}.mdx", res.rel_path))
                         }
                     };
                     if !target_exists {
@@ -1028,9 +1212,11 @@ fn parse_repo_with_source(
     push_client_loads(
         root_doc,
         &config,
+        &repo_source,
         &docs,
         &contents,
         &mut edges,
+        &mut dead_links,
         &mut edge_id,
     );
 
@@ -1711,7 +1897,7 @@ fn collect_skill_roots_for_source(
     repo_source: &RepoSource,
 ) -> Vec<(PathBuf, String, String)> {
     match repo_source {
-        RepoSource::Worktree(_) => collect_skill_roots(repo_root, skill_dirs),
+        RepoSource::Worktree { .. } => collect_skill_roots(repo_root, skill_dirs),
         RepoSource::GitRev(tree) => {
             let mut seen = BTreeSet::new();
             let mut entries = Vec::new();
@@ -1942,6 +2128,7 @@ fn ingest_skill_dir_entries(
                 read_in_full: false,
                 metrics,
                 subsystem: "Skills".to_string(),
+                is_symlink_alias: false,
             },
         );
         contents.insert(vpath.clone(), content);
@@ -1986,6 +2173,7 @@ fn ingest_skill_dir_entries(
                     read_in_full: false,
                     metrics,
                     subsystem: "Skills".to_string(),
+                    is_symlink_alias: false,
                 },
             );
             contents.insert(vpath.clone(), content);
@@ -2348,7 +2536,7 @@ fn resolve_edge_target(
     }
 
     let base_root = match repo_source {
-        RepoSource::Worktree(_) => repo_root,
+        RepoSource::Worktree { .. } => repo_root,
         RepoSource::GitRev(_) => virtual_repo_root,
     };
     let candidate_abs = if file_part.starts_with('/') {
@@ -2356,7 +2544,7 @@ fn resolve_edge_target(
         let root_rel = file_part.trim_start_matches('/');
         let root_joined = base_root.join(root_rel);
         let norm_abs = match repo_source {
-            RepoSource::Worktree(_) => canonical_or_normalized(&abs),
+            RepoSource::Worktree { .. } => canonical_or_normalized(&abs),
             RepoSource::GitRev(tree) => normalize_candidate_in_rev(
                 virtual_repo_root,
                 abs_input_root,
@@ -2376,7 +2564,7 @@ fn resolve_edge_target(
         source_abs.parent().unwrap_or(base_root).join(&file_part)
     };
     let normalized_abs = match repo_source {
-        RepoSource::Worktree(_) => canonical_or_normalized(&candidate_abs),
+        RepoSource::Worktree { .. } => canonical_or_normalized(&candidate_abs),
         RepoSource::GitRev(tree) => normalize_candidate_in_rev(
             virtual_repo_root,
             abs_input_root,
@@ -2400,7 +2588,7 @@ fn resolve_edge_target(
     };
     if let Some(node_rel) = abs_to_node.get(&normalized_abs) {
         let disk_path = match repo_source {
-            RepoSource::Worktree(_) => Some(normalized_abs),
+            RepoSource::Worktree { .. } => Some(normalized_abs),
             RepoSource::GitRev(_) => None,
         };
         return Some(ResolvedTarget {
@@ -2420,7 +2608,7 @@ fn resolve_edge_target(
                 rel_path: root_rel,
                 anchor: anchor_part,
                 disk_path: match repo_source {
-                    RepoSource::Worktree(_) => Some(normalized_abs),
+                    RepoSource::Worktree { .. } => Some(normalized_abs),
                     RepoSource::GitRev(_) => None,
                 },
             });
@@ -2584,6 +2772,29 @@ pub(crate) fn is_table_separator(line: &str) -> bool {
         })
 }
 
+pub(crate) const DESTINATION_HEADERS: &[&str] = &[
+    "read",
+    "read first",
+    "read next",
+    "guide",
+    "documentation",
+    "docs",
+    "doc",
+    "destination",
+    "staff entry",
+    "path",
+    "file",
+    "link",
+    "source",
+    "entry",
+    "reference",
+    "where",
+    "local docs",
+    "skill",
+    "skills",
+    "target",
+];
+
 pub(crate) fn route_task_column(header: &str) -> Option<usize> {
     if !header.contains('|') {
         return None;
@@ -2591,19 +2802,26 @@ pub(crate) fn route_task_column(header: &str) -> Option<usize> {
     let columns: Vec<_> = table_cells(header)
         .map(|cell| strip_md_links_and_code(cell).to_ascii_lowercase())
         .collect();
-    let has_destination = columns.iter().any(|cell| {
-        matches!(
-            cell.as_str(),
-            "read" | "read first" | "guide" | "documentation" | "destination" | "staff entry"
-        )
-    });
+    let has_destination = columns
+        .iter()
+        .any(|cell| DESTINATION_HEADERS.contains(&cell.as_str()));
     if !has_destination {
         return None;
     }
     columns.iter().position(|cell| {
         matches!(
             cell.as_str(),
-            "task" | "question" | "for" | "purpose" | "topic" | "when" | "use for"
+            "task"
+                | "question"
+                | "for"
+                | "purpose"
+                | "topic"
+                | "when"
+                | "use for"
+                | "directory"
+                | "area"
+                | "domain"
+                | "scope"
         )
     })
 }
@@ -2719,5 +2937,83 @@ mod tests {
         let html_links = extract_html_links("See <a href=\"docs/EXTRA.md#sec\">Extra</a>.");
         assert_eq!(html_links.len(), 1);
         assert_eq!(html_links[0].target, "docs/EXTRA.md#sec");
+    }
+
+    #[test]
+    fn parser_supports_expanded_headers_qwen_omp_skills_wrapped_bullets_case_anchors_and_tests_docs() {
+        assert_ne!(route_task_column("| Directory | Local docs |"), None);
+        assert_ne!(route_task_column("| Area | Skill |"), None);
+        assert_ne!(route_task_column("| Domain | Target |"), None);
+        assert_ne!(route_task_column("| Scope | Guide |"), None);
+
+        assert!(is_standard_skill_file(".qwen/skills/foo/SKILL.md"));
+        assert!(is_standard_skill_file(".omp/skills/bar/SKILL.md"));
+        assert!(!is_fixture_or_example_path("test/AGENTS.md"));
+        assert!(!is_fixture_or_example_path("tests/CLAUDE.md"));
+        assert!(!is_fixture_or_example_path("examples/AGENTS.md"));
+        assert!(is_fixture_or_example_path("tests/fixtures/AGENTS.md"));
+        assert!(is_fixture_or_example_path("__snapshots__/foo.md"));
+
+        let root = std::env::temp_dir().join(format!(
+            "jit_parser_upgrade_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::create_dir_all(root.join("test")).unwrap();
+        fs::write(
+            root.join("AGENTS.md"),
+            "# Root\n\n- **Wrapped Auth**\n  [docs/auth.md](docs/auth.md#Overview)\n\nSee [Missing import test](test/CLAUDE.md).\n",
+        )
+        .unwrap();
+        fs::write(root.join("docs/auth.md"), "## Overview\nDetails.\n").unwrap();
+        fs::write(root.join("test/CLAUDE.md"), "@missing.md\n").unwrap();
+        fs::write(root.join(".gitmodules"), "[submodule \"vendor/sub\"]\n\tpath = vendor/sub\n\turl = https://example.com/sub.git\n").unwrap();
+        fs::write(
+            root.join("docs/sublink.md"),
+            "<!-- jit-unrouted -->\nSee [Sub doc](../vendor/sub/README.md).\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("AGENTS.md", root.join("CLAUDE.md")).unwrap();
+
+        let parsed = parse_repo(&root, "AGENTS.md").unwrap();
+        assert!(parsed.dead_anchors.is_empty(), "{:?}", parsed.dead_anchors);
+        assert!(
+            parsed
+                .edges
+                .iter()
+                .any(|e| e.from == "AGENTS.md" && e.to == "docs/auth.md" && e.kind == EdgeKind::RouteList),
+            "{:?}",
+            parsed.edges
+        );
+        assert!(
+            parsed
+                .dead_links
+                .iter()
+                .any(|d| d.from == "test/CLAUDE.md" && d.raw_target == "@missing.md"),
+            "{:?}",
+            parsed.dead_links
+        );
+        assert!(
+            !parsed
+                .dead_links
+                .iter()
+                .any(|d| d.from == "docs/sublink.md"),
+            "{:?}",
+            parsed.dead_links
+        );
+        #[cfg(unix)]
+        {
+            assert!(parsed.docs["CLAUDE.md"].is_symlink_alias);
+            assert!(!parsed.docs["AGENTS.md"].is_symlink_alias);
+            let docs_map = read_documents(&root, None, &RepoConfig::default()).unwrap();
+            assert!(docs_map.contains_key("AGENTS.md"));
+            assert!(!docs_map.contains_key("CLAUDE.md"));
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

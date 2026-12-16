@@ -318,6 +318,10 @@ impl GitTree {
         Some(resolved.join("/"))
     }
 
+    pub fn is_symlink(&self, rel_path: &str) -> bool {
+        self.symlinks.contains_key(rel_path)
+    }
+
     pub fn dir_exists(&self, rel_dir: &str) -> bool {
         let Some(canon) = self.resolve_repo_path(rel_dir) else {
             return false;
@@ -340,7 +344,10 @@ impl GitTree {
         };
         if self.blobs.contains_key(&canon)
             || self.dirs.contains(&canon)
-            || self.submodules.contains(&canon)
+            || self.submodules.iter().any(|sm| {
+                canon == *sm
+                    || (canon.starts_with(sm) && canon.as_bytes().get(sm.len()) == Some(&b'/'))
+            })
         {
             return true;
         }
@@ -837,5 +844,21 @@ mod tests {
         assert!(!tree.is_ignored("SubProj/docs/evidence/raw.tar.gz"));
         assert!(!tree.is_ignored("docs/missing.md"));
         assert!(!tree.is_ignored("SubProj/src/Missing.ts"));
+    }
+
+    #[test]
+    fn target_exists_matches_submodule_prefixes_and_child_paths() {
+        let tree = GitTree {
+            tree_oid: "0".repeat(40),
+            blobs: HashMap::new(),
+            symlinks: BTreeMap::new(),
+            dirs: HashSet::new(),
+            submodules: HashSet::from(["vendor/sub".to_string()]),
+            blob_cache: HashMap::new(),
+            ignore_files: Vec::new(),
+        };
+        assert!(tree.target_exists("vendor/sub"));
+        assert!(tree.target_exists("vendor/sub/README.md"));
+        assert!(!tree.target_exists("vendor/sub_other/README.md"));
     }
 }

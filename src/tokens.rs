@@ -250,10 +250,96 @@ fn strip_custom_heading_id(heading: &str) -> (&str, Option<String>) {
     (trimmed, None)
 }
 
+fn strip_md_links_and_stars(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '[' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] != ']' {
+                j += 1;
+            }
+            if j + 1 < chars.len() && chars[j + 1] == '(' {
+                let mut k = j + 2;
+                while k < chars.len() && chars[k] != ')' {
+                    k += 1;
+                }
+                if k < chars.len() {
+                    for ch in &chars[i + 1..j] {
+                        out.push(*ch);
+                    }
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        if chars[i] != '*' {
+            out.push(chars[i]);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn render_heading_text_for_slug(heading: &str) -> String {
+    let mut out = String::with_capacity(heading.len());
+    let bytes = heading.as_bytes();
+    let mut i = 0usize;
+    let mut plain_start = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let open_start = i;
+            let mut ticks = 0usize;
+            while i < bytes.len() && bytes[i] == b'`' {
+                ticks += 1;
+                i += 1;
+            }
+            // Find matching closing run of exact length `ticks`.
+            let code_start = i;
+            let mut j = code_start;
+            let mut found_close = None;
+            while j < bytes.len() {
+                if bytes[j] == b'`' {
+                    let close_start = j;
+                    let mut close_ticks = 0usize;
+                    while j < bytes.len() && bytes[j] == b'`' {
+                        close_ticks += 1;
+                        j += 1;
+                    }
+                    if close_ticks == ticks {
+                        found_close = Some((close_start, j));
+                        break;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            if let Some((close_start, close_end)) = found_close {
+                if plain_start < open_start {
+                    let plain = strip_md_links_and_stars(&heading[plain_start..open_start]);
+                    out.push_str(&decode_html_entities_and_strip_tags(&plain));
+                }
+                out.push_str(&heading[code_start..close_start]);
+                plain_start = close_end;
+                i = close_end;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if plain_start < heading.len() {
+        let plain = strip_md_links_and_stars(&heading[plain_start..]);
+        out.push_str(&decode_html_entities_and_strip_tags(&plain));
+    }
+    out
+}
+
 /// Generate a GFM-compatible heading anchor slug.
 pub fn gfm_slug(heading: &str) -> String {
     let (clean_heading, _) = strip_custom_heading_id(heading);
-    let rendered = decode_html_entities_and_strip_tags(&strip_md_links_and_code(clean_heading));
+    let rendered = render_heading_text_for_slug(clean_heading);
     let trimmed = rendered.trim().trim_end_matches('#').trim();
     let mut out = String::with_capacity(trimmed.len());
     for ch in trimmed.chars() {
@@ -487,31 +573,89 @@ fn extract_html_anchors(line: &str, out: &mut Vec<String>) {
     }
 }
 
-fn extract_tag_anchors(line: &str, out: &mut Vec<String>) {
-    for attr in [" id=\"", " id='", " name=\"", " name='"] {
-        let quote = attr.as_bytes()[attr.len() - 1] as char;
-        let mut rest = line;
-        while let Some(pos) = rest.find(attr) {
-            let after = &rest[pos + attr.len()..];
-            if let Some(end) = after.find(quote) {
-                let val = after[..end].trim();
-                if !val.is_empty() {
-                    out.push(val.to_string());
-                }
-                rest = &after[end + 1..];
-            } else {
-                break;
+fn extract_tag_anchors(tag: &str, out: &mut Vec<String>) {
+    let bytes = tag.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if i == 0 || !bytes[i - 1].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let attr_len = if bytes
+            .get(i..i + 2)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"id"))
+        {
+            2
+        } else if bytes
+            .get(i..i + 4)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"name"))
+        {
+            4
+        } else {
+            i += 1;
+            continue;
+        };
+        let mut j = i + attr_len;
+        while j < len && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= len || bytes[j] != b'=' {
+            i += attr_len;
+            continue;
+        }
+        j += 1;
+        while j < len && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= len || !matches!(bytes[j], b'"' | b'\'') {
+            i = j;
+            continue;
+        }
+        let quote = bytes[j];
+        let val_start = j + 1;
+        if let Some(rel_end) = bytes[val_start..].iter().position(|&b| b == quote) {
+            let val_end = val_start + rel_end;
+            let val = tag[val_start..val_end].trim();
+            if !val.is_empty() {
+                out.push(val.to_string());
             }
+            i = val_end + 1;
+        } else {
+            break;
         }
     }
 }
 
-fn is_routing_line(line: &str) -> bool {
+fn is_bullet_line(line: &str) -> bool {
     let trimmed = line.trim();
+    trimmed.starts_with("- ") || trimmed.starts_with("* ")
+}
+
+fn is_wrapped_bullet_continuation(prev: &str, line: &str) -> bool {
+    is_bullet_line(prev)
+        && !prev.trim().contains("](")
+        && (line.starts_with(' ') || line.starts_with('\t'))
+        && !is_bullet_line(line)
+        && line.trim().contains("](")
+}
+
+fn is_routing_line_at(visible: &[MarkdownLine], idx: usize) -> bool {
+    let cur = &visible[idx].text;
+    let trimmed = cur.trim();
     if trimmed.starts_with('|') {
         return true;
     }
-    if (trimmed.starts_with("- ") || trimmed.starts_with("* ")) && trimmed.contains("](") {
+    if is_bullet_line(cur) && trimmed.contains("](") {
+        return true;
+    }
+    if is_bullet_line(cur)
+        && let Some(next) = visible.get(idx + 1)
+        && is_wrapped_bullet_continuation(cur, &next.text)
+    {
+        return true;
+    }
+    if idx > 0 && is_wrapped_bullet_continuation(&visible[idx - 1].text, cur) {
         return true;
     }
     false
@@ -528,7 +672,7 @@ pub fn parse_doc_metrics(content: &str) -> DocMetrics {
     let visible = markdown_lines(content);
     let mut routing_lines: Vec<&str> = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
-        if idx < overview_end || is_routing_line(&visible[idx].text) {
+        if idx < overview_end || is_routing_line_at(&visible, idx) {
             routing_lines.push(*line);
         }
     }
@@ -673,5 +817,30 @@ mod tests {
         assert!(!m.anchors.contains(&"not-a-heading".to_string()));
         assert_eq!(gfm_slug("Item&nbsp;One<sup>1</sup>"), "item-one1");
         assert_eq!(gfm_slug("देवनागरी ไทย"), "देवनागरी-ไทย");
+    }
+
+    #[test]
+    fn slugger_preserves_literal_tags_inside_inline_code_and_parses_case_insensitive_anchors() {
+        assert_eq!(
+            gfm_slug("Per-provider context length (`CONTEXT_LENGTH_<PROVIDER>`)"),
+            "per-provider-context-length-context_length_provider"
+        );
+        let doc = "# Main\n\n<a ID = \"af-123\"></a>\n<a Name='LegacyAnchor'></a>\n";
+        let m = parse_doc_metrics(doc);
+        assert!(m.anchors.contains(&"af-123".to_string()));
+        assert!(m.anchors.contains(&"LegacyAnchor".to_string()));
+    }
+
+    #[test]
+    fn wrapped_two_line_bullet_routes_count_toward_routing_surface() {
+        let mut lines = vec!["# Root".to_string()];
+        for i in 0..OVERVIEW_LINE_BUDGET {
+            lines.push(format!("Intro line {i}."));
+        }
+        lines.push("- **Authentication**".to_string());
+        lines.push("  [Auth Guide](docs/auth.md)".to_string());
+        let doc = lines.join("\n");
+        let m = parse_doc_metrics(&doc);
+        assert!(m.routing_surface_tokens > m.overview_tokens);
     }
 }

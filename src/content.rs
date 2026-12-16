@@ -5,7 +5,7 @@
 //! spacing, Markdown emphasis or local relative link targets. Deleting a link, changing an external URL or rewording a
 //! statement requires a ledger line.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +106,46 @@ fn normalize(text: &str) -> String {
         .to_string()
 }
 
+fn normalize_for_plain_local_links(text: &str) -> String {
+    let unwrapped = rewrite_links(text, |is_image, label, target_raw, out| {
+        if is_image {
+            out.push_str("![");
+            out.push_str(label);
+            out.push_str("](<link>)");
+            return;
+        }
+        let clean = clean_link_target(target_raw);
+        if crate::parser::has_external_scheme(clean) {
+            out.push('[');
+            out.push_str(label);
+            out.push_str("](");
+            out.push_str(clean);
+            out.push(')');
+        } else {
+            out.push_str(label);
+        }
+    });
+    normalize(&unwrapped)
+}
+
+fn ends_with_abbreviation(chunk: &str) -> bool {
+    const ABBREVS: &[&str] = &[
+        "e.g.", "i.e.", "etc.", "vs.", "cf.", "fig.", "no.", "dr.", "mr.", "ms.",
+    ];
+    ABBREVS.iter().any(|abbr| {
+        if chunk.len() < abbr.len() {
+            return false;
+        }
+        let split_at = chunk.len() - abbr.len();
+        chunk.is_char_boundary(split_at)
+            && chunk[split_at..].eq_ignore_ascii_case(abbr)
+            && chunk[..split_at]
+                .chars()
+                .next_back()
+                .is_none_or(|prev| !prev.is_alphanumeric())
+    })
+}
+
 /// Split prose at sentence ends that are outside code spans and followed by the start of another sentence.
 fn sentences(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
@@ -124,6 +164,7 @@ fn sentences(text: &str) -> Vec<&str> {
             && *space == ' '
             && !next.is_lowercase()
             && !next.is_whitespace()
+            && (*end != '.' || !ends_with_abbreviation(&text[start..*space_at]))
         {
             out.push(text[start..*space_at].trim());
             start = *space_at;
@@ -257,33 +298,45 @@ pub fn all_statements(docs: &BTreeMap<String, String>) -> Vec<Statement> {
         .collect()
 }
 
-fn code_spans(text: &str) -> Vec<String> {
+fn code_span_pairs(text: &str) -> Vec<(String, String)> {
     text.split('`')
         .skip(1)
         .step_by(2)
-        .map(|span| span.trim().to_lowercase())
-        .filter(|span| !span.is_empty())
+        .filter_map(|span| {
+            let display = span.split_whitespace().collect::<Vec<_>>().join(" ");
+            (!display.is_empty()).then(|| (display.to_lowercase(), display))
+        })
+        .collect()
+}
+
+fn code_spans(text: &str) -> Vec<String> {
+    code_span_pairs(text)
+        .into_iter()
+        .map(|(lower, _)| lower)
         .collect()
 }
 
 /// The parts of a statement that a rewording must carry over: code spans, external URLs, and anything with a digit in it.
-fn specifics(statement: &Statement) -> BTreeSet<String> {
+fn specifics(statement: &Statement) -> BTreeMap<String, String> {
     let text = without_link_targets(&statement.text);
     let outside_code: String = text.split('`').step_by(2).collect::<Vec<_>>().join(" ");
-    let mut out: BTreeSet<String> = code_spans(&text).into_iter().collect();
-    out.extend(
-        outside_code
-            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '|' | '"'))
-            .map(|word| {
-                word.trim_matches(|c: char| !c.is_alphanumeric())
-                    .to_lowercase()
-            })
-            .filter(|word| word.bytes().any(|b| b.is_ascii_digit())),
-    );
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for (key, display) in code_span_pairs(&text) {
+        out.entry(key).or_insert(display);
+    }
+    for raw_word in outside_code.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '|' | '"'))
+    {
+        let word = raw_word.trim_matches(|c: char| !c.is_alphanumeric());
+        if word.bytes().any(|b| b.is_ascii_digit()) {
+            out.entry(word.to_lowercase())
+                .or_insert_with(|| word.to_string());
+        }
+    }
     let _ = rewrite_links(&statement.text, |_, _, target_raw, _| {
         let clean = clean_link_target(target_raw);
         if crate::parser::has_external_scheme(clean) {
-            out.insert(clean.to_lowercase());
+            out.entry(clean.to_lowercase())
+                .or_insert_with(|| clean.to_string());
         }
     });
     out
@@ -432,15 +485,21 @@ fn parse_ledger(text: &str) -> Result<BTreeMap<String, Disposition>, String> {
     Ok(out)
 }
 
-fn decrement_count<K: Ord>(counts: &mut BTreeMap<K, usize>, key: &K) -> bool {
-    let Some(count) = counts.get_mut(key) else {
+fn take_unused_index<K: Ord>(
+    index_map: &mut BTreeMap<K, VecDeque<usize>>,
+    key: &K,
+    used: &mut [bool],
+) -> bool {
+    let Some(queue) = index_map.get_mut(key) else {
         return false;
     };
-    if *count == 0 {
-        return false;
+    while let Some(idx) = queue.pop_front() {
+        if !used[idx] {
+            used[idx] = true;
+            return true;
+        }
     }
-    *count -= 1;
-    true
+    false
 }
 
 /// Account for every statement of `before` in `after`. `read` returns the text of any current repository file.
@@ -454,27 +513,49 @@ pub fn check_preserved(
     let ledger = parse_ledger(ledger)?;
     let before_all = all_statements(before);
     let after_all = all_statements(after);
-    let mut after_by_doc: BTreeMap<(String, String), usize> = BTreeMap::new();
-    let mut after_any: BTreeMap<String, usize> = BTreeMap::new();
-    for statement in &after_all {
-        *after_by_doc
+    let mut after_by_doc: BTreeMap<(String, String), VecDeque<usize>> = BTreeMap::new();
+    let mut after_any: BTreeMap<String, VecDeque<usize>> = BTreeMap::new();
+    for (idx, statement) in after_all.iter().enumerate() {
+        after_by_doc
             .entry((statement.doc.clone(), statement.key.clone()))
-            .or_default() += 1;
-        *after_any.entry(statement.key.clone()).or_default() += 1;
+            .or_default()
+            .push_back(idx);
+        after_any
+            .entry(statement.key.clone())
+            .or_default()
+            .push_back(idx);
     }
 
+    let mut after_used = vec![false; after_all.len()];
     let mut matched = vec![false; before_all.len()];
     let mut kept = 0usize;
     for (idx, statement) in before_all.iter().enumerate() {
         let doc_key = (statement.doc.clone(), statement.key.clone());
-        if decrement_count(&mut after_by_doc, &doc_key) {
-            let _ = decrement_count(&mut after_any, &statement.key);
+        if take_unused_index(&mut after_by_doc, &doc_key, &mut after_used) {
             matched[idx] = true;
             kept += 1;
         }
     }
     for (idx, statement) in before_all.iter().enumerate() {
-        if !matched[idx] && decrement_count(&mut after_any, &statement.key) {
+        if !matched[idx] && take_unused_index(&mut after_any, &statement.key, &mut after_used) {
+            matched[idx] = true;
+            kept += 1;
+        }
+    }
+    let mut after_unwrapped: BTreeMap<String, VecDeque<usize>> = BTreeMap::new();
+    for (idx, statement) in after_all.iter().enumerate() {
+        if !after_used[idx] {
+            after_unwrapped
+                .entry(normalize_for_plain_local_links(&statement.text))
+                .or_default()
+                .push_back(idx);
+        }
+    }
+    for (idx, statement) in before_all.iter().enumerate() {
+        if !matched[idx]
+            && !statement.text.contains("](")
+            && take_unused_index(&mut after_unwrapped, &statement.key, &mut after_used)
+        {
             matched[idx] = true;
             kept += 1;
         }
@@ -526,10 +607,15 @@ pub fn check_preserved(
                     } else {
                         text.to_lowercase()
                     };
+                    let normalized_haystack: String =
+                        haystack.split_whitespace().collect::<Vec<_>>().join(" ");
                     let lost: Vec<_> = specifics(statement)
                         .into_iter()
-                        .filter(|part| !haystack.contains(part.as_str()))
-                        .map(|part| format!("`{part}`"))
+                        .filter(|(part, _)| {
+                            !haystack.contains(part.as_str())
+                                && !normalized_haystack.contains(part.as_str())
+                        })
+                        .map(|(_, display)| format!("`{display}`"))
                         .collect();
                     if lost.is_empty() {
                         moved += 1;
@@ -779,5 +865,69 @@ mod tests {
         ]));
         assert!(report.contains("repeated word for word: 1"), "{report}");
         assert!(report.contains("`x` (a.md, b.md)"), "{report}");
+    }
+
+    #[test]
+    fn sentences_keep_abbreviations_and_preserve_handles_wrapped_code_and_added_local_links() {
+        let split = sentences("Use tools (e.g. Cargo or pytest, i.e. fast checks, etc.) before push. Next sentence.");
+        assert_eq!(split.len(), 2, "{split:?}");
+
+        let before = docs(&[
+            (
+                "AGENTS.md",
+                "Run `cargo test --release` before pushing.\nSee `AUTH_TOKEN` spec.\n",
+            ),
+            ("a.md", "Keep existing [link](old.md) intact.\n"),
+        ]);
+        let after = docs(&[
+            (
+                "AGENTS.md",
+                "Run [cargo test --release](docs/TEST.md) before pushing.\nReorganized to [docs/AUTH.md](docs/AUTH.md).\n",
+            ),
+            ("a.md", "Keep existing [link](new.md) intact.\n"),
+            ("docs/AUTH.md", "# Auth\n\nCheck `AUTH_TOKEN`\nspec with `AUTH_SECRET`\nheader.\n"),
+        ]);
+        // Only the moved statement needs a ledger line; adding the local link wrapper around
+        // `cargo test --release` matches automatically without dropping deletion checks.
+        let id_auth = all_statements(&before)
+            .into_iter()
+            .find(|s| s.text.contains("AUTH_TOKEN"))
+            .unwrap()
+            .id();
+        let ledger = format!("- {id_auth} moved docs/AUTH.md#auth\n");
+        let (report, ok) = check_preserved(&before, &after, &ledger, |p| after.get(p).cloned()).unwrap();
+        assert!(ok, "{report}");
+
+        // Wrapped multi-line code span preserves `cargo test\n--all` when split across lines in target.
+        let wrapped_before = docs(&[("b.md", "Execute `cargo test --all` cleanly.\n")]);
+        let wrapped_stmt_id = all_statements(&wrapped_before)[0].id();
+        let wrapped_after = docs(&[(
+            "docs/ci.md",
+            "# CI\n\nRun `cargo test\n--all` in pipeline.\n",
+        )]);
+        let wrapped_ledger = format!("- {wrapped_stmt_id} moved docs/ci.md#ci\n");
+        let (wrapped_report, wrapped_ok) = check_preserved(
+            &wrapped_before,
+            &wrapped_after,
+            &wrapped_ledger,
+            |p| wrapped_after.get(p).cloned(),
+        )
+        .unwrap();
+        assert!(wrapped_ok, "{wrapped_report}");
+
+        // Missing mixed-case code span reports original casing in `lacks`.
+        let missing_after = docs(&[("docs/ci.md", "# CI\n\nUnrelated text.\n")]);
+        let (missing_report, missing_ok) = check_preserved(
+            &docs(&[("b.md", "Set `AUTH_TOKEN` first.\n")]),
+            &missing_after,
+            &format!(
+                "- {} moved docs/ci.md#ci\n",
+                all_statements(&docs(&[("b.md", "Set `AUTH_TOKEN` first.\n")]))[0].id()
+            ),
+            |p| missing_after.get(p).cloned(),
+        )
+        .unwrap();
+        assert!(!missing_ok);
+        assert!(missing_report.contains("lacks `AUTH_TOKEN`"), "{missing_report}");
     }
 }
