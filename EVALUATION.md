@@ -54,7 +54,7 @@ END {printf "%d paired documents; preferred %.0f -> %.0f; minimum %.0f -> %.0f\n
   benchmarks/top-repositories.tsv
 ```
 
-Grouping section links under an index kept DeepSeek Harness's startup increase to 48 tokens (5,475 to 5,523). A 48-token startup row also opened 18 more documents in Ollama. In rea, some preferred routes now read the changelog in full, while the mean minimum read cost fell 3.9%. The JSON report gives both the preferred route's `tokens` and the cheapest satisfiable route's `minimum_read_tokens`.
+Grouping section links under an index kept DeepSeek Harness's startup increase to 48 tokens (5,475 to 5,523). A 48-token startup row also opened 18 more documents in Ollama. In morluto/rea, some preferred routes now read the changelog in full, while the mean minimum read cost fell 3.9%. The JSON report gives both the preferred route's `tokens` and the cheapest satisfiable route's `minimum_read_tokens`.
 
 ### One reorganized monorepo
 
