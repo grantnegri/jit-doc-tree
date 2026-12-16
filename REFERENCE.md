@@ -115,8 +115,8 @@ jit-doc-tree fix --repo . --root AGENTS.md --apply   # write them; rolls back if
 | `graph` | Render the documentation routing graph for visualization | `mermaid` (`dot`, `json` supported) |
 | `report` | Print Markdown summary and optionally write full JSON (`--out-json`) and Mermaid (`--out-mermaid`) artifacts | `markdown` |
 | `inventory` | List every sentence, table row and code line of the Markdown files and Cursor rules (`.mdc`) with a stable ID, then what several documents repeat word for word or name in code spans | Plain text |
-| `preserve` | Compare the documents with `--before REV` (default `HEAD`): exits `1` until each earlier statement is present word for word or listed in `--ledger` as `<id> moved <path>` or `<id> dropped <reason>`. A moved statement must keep its code spans and numbers. It does not compare meaning | Plain text |
-| `fix` | Draft (and with `--apply`, write) route rows that wire orphans and bypass fat hubs; `--apply` rolls back if orphans, dead links, cycles or byte limits get worse | Plain text |
+| `preserve` | Compare the documents with `--before REV` (default `HEAD`): exits `1` until each earlier statement copy is present (tracking multiplicity, link presence and external URLs) or listed in `--ledger` as `<id> moved <path>[#<anchor>]`, `<id> corrected <reason>` or `<id> dropped <reason>`. Moved checks keep code spans, external URLs and numbers inside `<path>` (or its `#<anchor>` section), and files deleted behind new `exclude_prefixes` are still checked | Plain text |
+| `fix` | Draft (and with `--apply`, write) route rows into declared `[[subsystem]]` routers or existing route tables while skipping reserved scanned folders (`agents/`, `skills/`, `.changeset/`, etc.) and refusing VitePress `layout: home` pages; `--apply` rolls back if orphans, dead links, cycles or byte limits get worse | Plain text |
 
 ### Options
 
@@ -126,7 +126,7 @@ jit-doc-tree fix --repo . --root AGENTS.md --apply   # write them; rolls back if
 | `--rev <GIT_REV>` | Working tree | Read tracked Markdown, symlinks, manifests, and `.gitignore` rules directly from a Git revision (e.g. `--rev HEAD`) |
 | `--root <REL_PATH>` | `AGENTS.md` | Startup root document relative to `--repo` |
 | `--config <PATH>` | `<repo>/.jit-doc-tree.toml` | Explicit configuration file path |
-| `--max-startup-bytes <N>` | `24000` | Per-file byte ceiling for `--root`, indexed `AGENTS.md` files, and `.agents/rules/*.md` |
+| `--max-startup-bytes <N>` | `24000` | Per-file byte ceiling for `--root`, nested `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `AGENTS.override.md`, `.agents/rules/*.md`, and configured `startup_files` (excluding `tests/`/`fixtures/`/`examples/`/`templates/`) |
 | `--max-instruction-chain-bytes <N>` | `32768` | Maximum cumulative byte ceiling along any root-to-leaf `AGENTS.md` directory chain |
 | `--fat-hub-tokens <N>` | `4 * median_doc_tokens` | Override the derived token threshold used to flag oversized transit hubs |
 | `--include-skills` | Off | Audit workspace `.agents/skills` and global `~/.codex/skills` (`$CODEX_HOME/skills`) |
@@ -150,12 +150,14 @@ jit-doc-tree fix --repo . --root AGENTS.md --apply   # write them; rolls back if
 
 - **Task routing tables**: Two-column or multi-column tables (`| Question | Read first |` or `| Task | Guide |`) turn the task prompt into a route cue and select `section#<anchor>` automatically when a link carries `#anchor`.
 - **Router bullet lists**: Top-level bullet lists inside `root` and `hub` documents register structured outgoing routes.
-- **Prose citations**: Inline and reference-style links provide reachability edges while remaining distinct from strict-JIT routing edges.
+- **Prose citations & HTML links**: Inline `[label](target)`, CommonMark shortcut `[ref]` links, root-relative `/docs/...` paths, and HTML `<a href="...">` links provide reachability edges while remaining distinct from strict-JIT routing edges. External schemes (`https:`, `irc:`, `stun:`, `jetbrains:`, etc.), rustdoc `::` paths, CLI `-flag=val`, and `#L` line anchors are skipped rather than treated as dead paths.
 
-When you need to declare a hub role explicitly (placed within the first 25 lines) or attach a guard predicate and partial read scope, add standalone HTML comment directives:
+When you need to declare a role or exemption explicitly (placed within the first 25 lines) or attach a guard predicate and partial read scope, add standalone HTML comment directives:
 
 ```html
 <!-- jit-role: hub -->
+<!-- jit-unrouted -->
+<!-- jit-read-in-full -->
 <!-- jit: target="ops/recovery.md#restore" when="env == prod" mode="section" -->
 ```
 
@@ -163,9 +165,9 @@ When you need to declare a hub role explicitly (placed within the first 25 lines
 | --- | --- | --- |
 | `full` | Entire file | Short guides, mandatory safety policies, startup files |
 | `head9` | Lines `1..=9` | Peeking at a long guide's opening overview (`head -n 9 FILE`). In the JIT doc-tree convention, long guides open with a ≤9-line summary of scope and triggers so agents can check fit in ~150 tokens before loading the full file. |
-| `section` | Heading `#anchor` range until next peer/parent heading | Targeted operational procedures and domain subsections |
+| `section` | Heading `#anchor` range until next peer/parent heading (emitted as `section_lines: [start, end]` in JSON) | Targeted operational procedures and domain subsections |
 
-Supported `jit-role` values: `root`, `hub`, `guide`, `reference`, `evidence`.
+Supported `jit-role` values: `root`, `hub`, `guide`, `reference`, `evidence`. Heading anchors accept GFM slugs (including Unicode marks and entities/tags), `{#id}`, and `[#id]` custom heading IDs; ATX headings follow CommonMark (`<= 3` leading spaces) and list-item headings (`- ## Topic`), while fenced code blocks (including indented fences) are ignored. `<!-- jit-unrouted -->` exempts local folder READMEs from orphan checks, and `<!-- jit-read-in-full -->` exempts required full-read docs from fat-hub bypass suggestions.
 
 ---
 
@@ -195,7 +197,7 @@ Open `/tmp/doc-tree-explorer.html` in any browser to inspect reachability deltas
 
 ## Optional `.jit-doc-tree.toml` Configuration
 
-The checker needs no configuration file to analyze Markdown. It selects `AGENTS.md` by default. Use `--root README.md`, or name another guide, when your project starts elsewhere. A missing `docs/index.md` falls back to an existing router or the chosen root. Add `.jit-doc-tree.toml` at your repository root when you want custom domain hubs, immutable sealed-evidence prefixes (whose historical dead links report as warnings rather than active failures), subsystem groupings, or structured JSON manifests that route to Markdown files.
+The checker needs no configuration file to analyze Markdown. It selects `AGENTS.md` by default. Use `--root README.md`, or name another guide, when your project starts elsewhere. A missing `docs/index.md` falls back to an existing router or the chosen root. Add `.jit-doc-tree.toml` at your repository root when you want globs/negation in `exclude_prefixes` (including `!.claude/...` opt-ins), `unrouted_files`, `read_in_full_files`, extra `startup_files`, custom domain hubs, immutable sealed-evidence prefixes (whose historical dead links report as warnings rather than active failures), subsystem groupings, or structured JSON manifests that route to Markdown files. Default hub, evidence, and folder-router inference stays active whenever those lists or `[[subsystem]]` rules are omitted.
 
 <details>
 <summary><strong>Full <code>.jit-doc-tree.toml</code> schema and annotated example</strong></summary>
@@ -204,8 +206,13 @@ The checker needs no configuration file to analyze Markdown. It selects `AGENTS.
 default_subsystem = "Workspace"
 default_router = "docs/index.md"
 
-# Exclude vendored or generated subtrees from active doc inventory
-exclude_prefixes = ["vendor/", "skills/"]
+# Exclude vendored or translated subtrees with globs, and opt in specific hidden client files
+exclude_prefixes = ["vendor/", "docs/i18n/**", "!docs/i18n/en/**", "!.claude/CLAUDE.md"]
+
+# Exempt local folder READMEs from orphan checks, or keep guides read in full without fat-hub bypasses
+unrouted_files = ["**/README.md", "!docs/README.md"]
+read_in_full_files = ["docs/SYSTEM.md"]
+startup_files = [".github/copilot-instructions.md"]
 
 # Mark domain routers as hubs without needing HTML comments in each file
 hub_files = [

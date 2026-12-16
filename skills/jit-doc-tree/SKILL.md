@@ -5,13 +5,18 @@ description: "Organize repository documentation so an agent can find the owning 
 
 # JIT documentation tree
 
-For exact CLI behavior, open the [technical reference](https://github.com/grantnegri/jit-doc-tree/blob/main/REFERENCE.md) directly.
-
 Start at the instructions a fresh agent receives. The startup file holds standing rules and points to domain indexes. Each index maps a recognizable question to the guide, section or evidence that answers it. Keep instructions at their owning source. A short opening should explain when to read a longer guide.
 
-## Reorganize scattered or monolithic documentation
+## Scope, repo gates and path choice
 
-When the repository has no startup file, one oversized file, or notes that repeat and contradict each other, follow [the reorganization steps](references/restructure.md). They record every existing statement, settle conflicts from the code or with question cards to the owner, and prove that nothing was lost. The sections below cover a tree that is already in order.
+Check repository-specific gates before editing anything: no-AI or contribution policies, Markdown formatters, tighter startup byte caps, tests/CI/review bots that read `CLAUDE.md` or require startup copies to stay byte-identical, and Markdown used as program input or shipped product skills.
+
+Set `.jit-doc-tree.toml` `exclude_prefixes` (supporting `*`, `?`, `**` globs and `!` negation, including `!.claude/...` opt-ins) for vendored copies, translations, fixtures, generated API docs, program-input Markdown, shipped product skills, and end-user documentation unless the owner wants it reorganized. When inspecting client instruction files, `validate` checks `--root`, nested `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `AGENTS.override.md`, `.agents/rules/*.md`, and configured `startup_files` (excluding `tests/`/`fixtures/`/`examples/`/`templates/`).
+
+Choose the path from the scoped tree:
+- **Repair path:** an agent startup file exists, stays well under 24,000 bytes (for example under ~12 KB), and already routes to topic guides without systemic contradictions. Fix scope, dead links/anchors, orphans, and fat hubs directly; run `preserve` with a ledger whenever deleting or rewording existing instructions.
+- **Restructure path:** follow [the reorganization steps](references/restructure.md) when there is no agent startup file, an oversized startup file, a small stub routing to nothing, or scattered/contradictory docs. They record every existing statement, settle conflicts from the code or with question cards to the owner, and prove nothing was lost.
+- **Product `README.md`, catalog, or VitePress home root:** do not gut a public landing page or `layout: home` file. Keep it intact for readers and create an agent-facing `AGENTS.md` (with owner confirmation) that links into the repository instead.
 
 ## Build and inspect the routes
 
@@ -24,22 +29,22 @@ scripts/jit-doc-tree validate --repo . --root AGENTS.md
 scripts/jit-doc-tree report --repo . --root AGENTS.md --out-json "$audit/before.json"
 ```
 
-Inspect the unreachable documents, dead targets and anchors, routing cycles and paths through large guides. Let the tool draft the mechanical repairs: `scripts/jit-doc-tree fix --repo . --root AGENTS.md` previews them, and `--apply` writes them. For every orphan and every document reached only through a fat hub, it adds a row to the recommended router's route table, and it rolls every edit back if orphans, dead links, cycles or byte limits get worse. Then rewrite each drafted row by hand: make the question cell the question a new agent would ask, give the link a descriptive label, rerun `validate` and `report`, and read the result. Keep a fat hub in place only when the full guide is required context, and say so in the router. Give each orphan a route from the domain that owns it. A link in a table of evidence may be a citation. Write a task row when a reader should choose a destination from that table. A question shared by several links must apply to each one; give each destination its own descriptive label. Preserve immutable evidence and repair its editable incoming routes. For a required full read, keep the link to the full guide.
+Inspect the unreachable documents, dead targets and anchors, routing cycles and paths through large guides. Let the tool draft the mechanical repairs: `scripts/jit-doc-tree fix --repo . --root AGENTS.md` previews them, and `--apply` writes them. It wires orphans and fat-hub bypasses into declared `[[subsystem]]` routers or existing route tables, and creates `DOC-INDEX.md` folder indexes when that saves startup tokens (never inside reserved scanned folders like `agents/`, `skills/`, or `.changeset/`, and refusing VitePress `layout: home` pages). It rolls every edit back if orphans, dead links, cycles or byte limits get worse. Because `validate` passes on mechanical drafts, always rewrite drafted questions and labels by hand—making the question cell what a fresh agent would ask—or replace a folder-mirror index with domain routes when needed, then rerun `validate` and `report`. Mark folder-local READMEs that only concern people opening that folder with `<!-- jit-unrouted -->` (or `unrouted_files` in `.jit-doc-tree.toml`) so `validate` leaves them unrouted instead of routing trivia. Keep a fat hub in place only when the full guide is required context: mark it with `<!-- jit-read-in-full -->` (or `read_in_full_files`) and say so in the router. Give each orphan a route from the domain that owns it. A link in a table of evidence may be a citation. Write a task row when a reader should choose a destination from that table. A question shared by several links must apply to each one; give each destination its own descriptive label. Preserve immutable evidence and repair its editable incoming routes. For a required full read, keep the link to the full guide.
 
-Prefer ordinary links and headings. Mark a domain router explicitly when the analyzer needs its role. Put the standalone marker in its first 25 lines. A guarded edge names a target and uses quoted attributes. For example:
+Prefer ordinary links and headings. Mark a domain router (`<!-- jit-role: hub -->`), intentionally unrouted folder README (`<!-- jit-unrouted -->`), or required full-read hub (`<!-- jit-read-in-full -->`) when the analyzer needs its role or exemption. Put standalone markers in the first 25 lines. A guarded edge names a target and uses quoted attributes. For example:
 
 ```html
 <!-- jit-role: hub -->
 <!-- jit: target="guide.md#restore" when="env == dev" mode="section" -->
 ```
 
-The analyzer distinguishes startup, directives, task tables, router lists, structured manifests and prose references. Each hop specifies a full document, its first nine lines (`head9`), or a named section. Check that the next link is visible in that read scope and that its guard is compatible with the request. The graph is a projection of representative routes. A rollback section and a release procedure can take different routes to the same guide. Use the token estimate for the reads the task actually requires. The fat-hub threshold identifies candidates for inspection.
+The analyzer distinguishes startup, directives, task tables, router lists, structured manifests and prose references. Each hop specifies a full document, its first nine lines (`head9`), or a named section (with `section_lines` `[start, end]` in `compile`/`report` JSON so you can spot `#section` targets that clip sibling headings or span almost the entire file). Check that the next link is visible in that read scope and that its guard is compatible with the request. The graph is a projection of representative routes. A rollback section and a release procedure can take different routes to the same guide. Use the token estimate for the reads the task actually requires. The fat-hub threshold identifies candidates for inspection.
 
 ## Verify graph coverage and actual retrieval
 
 In a Git checkout the graph inventories Markdown using `git ls-files`. Stage a new guide, or mark it with `git add -N -- path/to/guide.md`, when it belongs in the check. Compare the graph with the guides present in the checkout and available through the live reader. Check material external paths and optional linked workspaces separately.
 
-`validate` requires every inventoried document to be reachable, zero active dead links and anchors, zero strict routing cycles and unsatisfiable destination routes, and zero directive errors. The startup file, indexed `AGENTS.md` files and indexed Markdown under `.agents/rules/` must fit in 24,000 bytes each, and the longest inventoried repository instruction chain must fit in 32,768 bytes (both configurable via CLI flags). Prose-only paths can pass. Record sealed-evidence warnings, unverified external links and costly full-document transit where they affect the task.
+`validate` requires every inventoried non-`unrouted` document to be reachable, zero active dead links and anchors, zero strict routing cycles and unsatisfiable destination routes, and zero directive errors. The startup file, nested `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `AGENTS.override.md`, indexed Markdown under `.agents/rules/`, and configured `startup_files` must fit in 24,000 bytes each, and the longest inventoried repository instruction chain must fit in 32,768 bytes (both configurable via CLI flags). Prose-only paths can pass. Record sealed-evidence warnings, unverified external links and costly full-document transit where they affect the task.
 
 Walk the domain routes from startup. At each fork, read the question as a new agent would and check that it still fits the selected child. To test search, record the expected owner, section and answer before running the query. Include ordinary requests, fresh paraphrases and tasks that could plausibly belong to a neighboring domain.
 

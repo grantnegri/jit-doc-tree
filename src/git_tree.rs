@@ -82,6 +82,10 @@ pub fn resolve_tree_oid(repo_root: &Path, rev: &str) -> Result<String, String> {
     Ok(oid)
 }
 
+fn is_markdown_path(path: &str) -> bool {
+    path.len() >= 3 && path[path.len() - 3..].eq_ignore_ascii_case(".md")
+}
+
 fn insert_parent_dirs(dirs: &mut HashSet<String>, path: &str) {
     let mut cur = path;
     while let Some((parent, _)) = cur.rsplit_once('/') {
@@ -163,8 +167,8 @@ impl GitTree {
                 continue;
             }
             let is_extra = extra_paths.contains(&path.as_str());
-            let is_active_md = path.ends_with(".md") && is_active_doc(path);
-            let is_ws_skill_md = path.ends_with(".md")
+            let is_active_md = is_markdown_path(path) && is_active_doc(path);
+            let is_ws_skill_md = is_markdown_path(path)
                 && workspace_skill_prefixes
                     .iter()
                     .any(|prefix| is_under_dir(path, prefix));
@@ -200,9 +204,9 @@ impl GitTree {
         // initial path filter (e.g. a symlinked `.md` pointing to a `.txt` or vendored blob) are cached.
         let mut extra_oids = BTreeSet::new();
         for path in symlink_oids.keys() {
-            let may_read = (path.ends_with(".md") && is_active_doc(path))
+            let may_read = (is_markdown_path(path) && is_active_doc(path))
                 || extra_paths.contains(&path.as_str())
-                || (path.ends_with(".md")
+                || (is_markdown_path(path)
                     && workspace_skill_prefixes
                         .iter()
                         .any(|prefix| is_under_dir(path, prefix)));
@@ -269,7 +273,7 @@ impl GitTree {
             let readable = self
                 .resolve_repo_path(path)
                 .is_some_and(|target| self.blobs.contains_key(&target));
-            if path.ends_with(".md") && is_active_doc(path) && readable {
+            if is_markdown_path(path) && is_active_doc(path) && readable {
                 set.insert(path.clone());
             }
         }
@@ -412,7 +416,7 @@ impl GitTree {
                 if !first.is_empty() && !first.starts_with('.') {
                     subdirs.insert(first.to_string());
                 }
-            } else if !rest.starts_with('.') && rest.ends_with(".md") {
+            } else if !rest.starts_with('.') && is_markdown_path(rest) {
                 md_files.insert(rest.to_string());
             }
         }

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::dominator::{immediate_dominators, tarjan_sccs};
-use crate::graph::{CompiledGraph, CompiledPath, transit_cost};
+use crate::graph::{CompiledGraph, CompiledPath, target_read_cost, transit_cost};
 use crate::guard::DocRole;
 use crate::parser::{DocEdge, ParsedRepo};
 
@@ -349,24 +349,28 @@ pub fn recommended_router_for(path: &str, repo: &ParsedRepo) -> String {
 }
 
 fn compute_fat_hub_bypasses(repo: &ParsedRepo, compiled: &CompiledGraph) -> Vec<FatHubBypass> {
-    let mut children_by_hub: BTreeMap<String, Vec<&CompiledPath>> = BTreeMap::new();
+    let mut children_by_hub: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     for p in compiled.paths.values() {
         if !p.reachable {
             continue;
         }
-        // Check every intermediate hop strictly between root and target.
+        // Check every intermediate hop strictly between root and target, weighted by read scope.
         for hop in p.hops.iter().take(p.hops.len().saturating_sub(1)) {
             let hub_node = &repo.docs[&hop.to];
-            if !matches!(hub_node.role, DocRole::Root | DocRole::Hub)
-                && transit_cost(hub_node) > compiled.fat_hub_threshold
+            let hop_cost = target_read_cost(hub_node, &hop.read_mode);
+            if !hub_node.read_in_full
+                && !matches!(hub_node.role, DocRole::Root | DocRole::Hub)
+                && hop_cost > compiled.fat_hub_threshold
             {
-                children_by_hub.entry(hop.to.clone()).or_default().push(p);
+                let child_map = children_by_hub.entry(hop.to.clone()).or_default();
+                let entry = child_map.entry(p.target.clone()).or_insert(0);
+                *entry = (*entry).max(hop_cost);
             }
         }
     }
 
     let mut out = Vec::new();
-    for (hub, descendants) in children_by_hub {
+    for (hub, child_costs) in children_by_hub {
         let hub_node = &repo.docs[&hub];
         let router = recommended_router_for(&hub, repo);
         let router_tokens = repo
@@ -375,21 +379,19 @@ fn compute_fat_hub_bypasses(repo: &ParsedRepo, compiled: &CompiledGraph) -> Vec<
             .map(|d| d.metrics.routing_surface_tokens)
             .unwrap_or(0);
         let hub_tokens = transit_cost(hub_node);
-        let mut unique_targets = BTreeSet::new();
-        for d in &descendants {
-            unique_targets.insert(d.target.clone());
-        }
-        let per_child_save = hub_tokens.saturating_sub(router_tokens);
-        let total_saved = per_child_save.saturating_mul(unique_targets.len());
+        let total_saved: usize = child_costs
+            .values()
+            .map(|&cost| cost.saturating_sub(router_tokens))
+            .sum();
         if total_saved > 0 {
             out.push(FatHubBypass {
                 hub,
                 hub_full_tokens: hub_tokens,
-                mediated_children: unique_targets.len(),
+                mediated_children: child_costs.len(),
                 recommended_router: router,
                 router_surface_tokens: router_tokens,
                 total_tokens_saved: total_saved,
-                sample_children: unique_targets.into_iter().collect(),
+                sample_children: child_costs.into_keys().collect(),
             });
         }
     }
@@ -451,19 +453,48 @@ fn compute_section_pins(
     out
 }
 
+fn declared_router_chain_reaches_root(
+    start: &str,
+    repo: &ParsedRepo,
+    compiled: &CompiledGraph,
+) -> bool {
+    let mut cur = start.to_string();
+    let max_steps = repo.config.subsystems.len() + 2;
+    let mut visited = BTreeSet::from([cur.clone()]);
+    for _ in 0..max_steps {
+        if cur == repo.root_doc || compiled.paths.get(&cur).is_some_and(|path| path.reachable) {
+            return true;
+        }
+        if !repo.config.is_declared_subsystem_router(&cur) {
+            return false;
+        }
+        let next = recommended_router_for(&cur, repo);
+        if !visited.insert(next.clone()) {
+            return false;
+        }
+        cur = next;
+    }
+    false
+}
+
 fn compute_orphan_plan(repo: &ParsedRepo, compiled: &CompiledGraph) -> Vec<OrphanWirePlan> {
     let mut out = Vec::new();
     for p in compiled.paths.values() {
         if !p.reachable {
             let node = &repo.docs[&p.target];
+            if node.intentionally_unrouted {
+                continue;
+            }
             let router = recommended_router_for(&p.target, repo);
+            let use_router = compiled
+                .paths
+                .get(&router)
+                .is_some_and(|path| path.reachable)
+                || (repo.config.is_declared_subsystem_router(&router)
+                    && declared_router_chain_reaches_root(&router, repo, compiled));
             out.push(OrphanWirePlan {
                 orphan: p.target.clone(),
-                recommended_router: if compiled
-                    .paths
-                    .get(&router)
-                    .is_some_and(|path| path.reachable)
-                {
+                recommended_router: if use_router {
                     router
                 } else {
                     repo.root_doc.clone()
@@ -493,7 +524,11 @@ fn compute_summary(
     let reachable_paths: Vec<&CompiledPath> =
         compiled.paths.values().filter(|p| p.reachable).collect();
     let reachable_docs = reachable_paths.len();
-    let orphan_docs = total_docs.saturating_sub(reachable_docs);
+    let orphan_docs = compiled
+        .paths
+        .values()
+        .filter(|p| !p.reachable && !repo.docs[&p.target].intentionally_unrouted)
+        .count();
 
     let mut path_totals: Vec<usize> = reachable_paths.iter().map(|p| p.tokens.total).collect();
     path_totals.sort_unstable();
@@ -575,6 +610,8 @@ mod tests {
             role,
             explicit_role: Some(role),
             sealed_evidence: false,
+            intentionally_unrouted: false,
+            read_in_full: false,
             metrics: parse_doc_metrics(tokens_text),
             subsystem: "Workspace".to_string(),
         }
@@ -686,5 +723,84 @@ mod tests {
         assert_eq!(reduced.metrics.transitive_edges_removed, 1);
         assert_eq!(reduced.transitive_reduced_edges.len(), 3);
         assert_eq!(reduced.arborescence_edges.len(), 3);
+    }
+
+    #[test]
+    fn section_scoped_transit_through_large_doc_is_not_flagged_as_fat_hub() {
+        let mut big_body = String::from("# Huge Guide\n\n## Intro\n\n");
+        big_body.push_str(&"Background prose explaining lots of history.\n".repeat(120));
+        big_body.push_str("\n## Links\n\nSee [Child](child.md).\n");
+
+        let mut docs = BTreeMap::new();
+        docs.insert(
+            "AGENTS.md".into(),
+            mk_doc(
+                "AGENTS.md",
+                DocRole::Root,
+                "| Task | Read |\n|---|---|\n| Child link | [Big links](big.md#links) |\n",
+            ),
+        );
+        docs.insert("big.md".into(), mk_doc("big.md", DocRole::Guide, &big_body));
+        docs.insert(
+            "child.md".into(),
+            mk_doc("child.md", DocRole::Guide, "# Child\n\nDetails.\n"),
+        );
+
+        let build = |read_mode: crate::guard::ReadMode, anchor: Option<String>| {
+            let edges = vec![
+                DocEdge {
+                    id: 1,
+                    from: "AGENTS.md".into(),
+                    to: "big.md".into(),
+                    kind: EdgeKind::RouteTable,
+                    guard: GuardExpr::task("child_link", "Child link"),
+                    read_mode,
+                    anchor,
+                    line: 3,
+                    context: "Child link".into(),
+                    source_file: None,
+                },
+                DocEdge {
+                    id: 2,
+                    from: "big.md".into(),
+                    to: "child.md".into(),
+                    kind: EdgeKind::CrossRef,
+                    guard: GuardExpr::cross_ref("child", "Child"),
+                    read_mode: crate::guard::ReadMode::Full,
+                    anchor: None,
+                    line: 126,
+                    context: "Child".into(),
+                    source_file: None,
+                },
+            ];
+            let repo = ParsedRepo {
+                repo_root: PathBuf::from("."),
+                root_doc: "AGENTS.md".into(),
+                config: crate::config::RepoConfig::default(),
+                docs: docs.clone(),
+                skills: Vec::new(),
+                edges,
+                dead_links: Vec::new(),
+                dead_anchors: Vec::new(),
+                directive_errors: Vec::new(),
+            };
+            let raw_adj = build_adjacency(&repo.edges, false);
+            let idom = immediate_dominators("AGENTS.md", &raw_adj);
+            let compiled = crate::graph::compile_paths(&repo, &idom, Some(50));
+            reduce_and_plan(&repo, &compiled).expect("reduce ok")
+        };
+
+        let scoped = build(
+            crate::guard::ReadMode::Section("links".into()),
+            Some("links".into()),
+        );
+        assert!(
+            scoped.fat_hub_bypasses.is_empty(),
+            "section-scoped hop should not trigger fat-hub bypass: {:?}",
+            scoped.fat_hub_bypasses
+        );
+
+        let unscoped = build(crate::guard::ReadMode::Full, None);
+        assert_eq!(unscoped.fat_hub_bypasses.len(), 1);
     }
 }

@@ -83,6 +83,26 @@ Grouping section links under an index kept DeepSeek Harness's startup increase t
 
 The heuristic systematically overestimates BPE token counts by ~35–45% on ASCII-heavy Markdown and ~73–79% on CJK/non-ASCII text under `o200k_base` (where `ceil(bytes / 2)` overcharges merged multi-byte tokens). Relative changes stay consistent: across the archived pre-grouping repair snapshots, startup-token deltas agreed within 0.25 percentage points (`+1.12%` estimated vs `+1.03%` `o200k_base` and `+1.04%` `cl100k_base` across 99 roots; `+5.98%` vs `+5.74%` and `+5.80%` across the 50 agent roots).
 
+### Full-skill run across the 100 most-starred repositories
+
+On 2026-12-16, autonomous agents applied the full `jit-doc-tree` workflow (at commit `075c209024eb2e0847125cc29bc2f550c34df3ac`) end-to-end against full local checkouts at the pinned commits of all 100 repositories in `benchmarks/top-repositories.tsv` (65 chose restructure, 35 repair; 47 introduced `AGENTS.md`, mostly where only `README.md` existed). Unsettled maintainer decisions stayed open in place rather than guessing (250 skipped question cards across 83 repos; 17 needed none). Across all 100 repositories, 806 files changed (median 5 per repo) in 296 wall minutes at 8-way concurrency (median 2.2 min, max 10.9 min).
+
+| Measure | Before (unscoped) | After (scoped) |
+| --- | ---: | ---: |
+| `validate` PASS | 1 / 100 | 84 / 100 |
+| `--root` files over 24,000 bytes | 23 | 0 (`debpalash/VoiceStudio` kept a 27.9 KB `CLAUDE.md`) |
+| Median startup bytes | 8,812 | 5,060 |
+| Orphan docs, all repos | 53,957 | 164 |
+| Docs in scope / reachable | 66,129 / 12,172 | 8,159 / 7,995 |
+
+`preserve` passed on 98 of 100 repositories (checking 778,888 scoped statements: 778,322 kept, 335 moved/reworded, 227 dropped, 1 incomplete, and 3 unaccounted in `avelino/awesome-go`; `tensorflow/tensorflow` had 1 false positive). Interpret these aggregate deltas carefully:
+
+- In 53 repositories, step-1 scoping (`exclude_prefixes` for end-user docs, translations, vendored/generated files, and fixtures) removed more than half of the documents before restructuring, so before and after measure different document sets (`torvalds/linux` also resolved to a symlink over plain text/RST rather than Markdown).
+- At commit `075c2090`, `preserve` applied current `exclude_prefixes` to both `--before` and the working tree, `validate` checked byte limits only on `--root`, and route walks were graded by the same agent that wrote the tree rather than an independent fresh session.
+- Of the 16 remaining `validate` failures, the majority came from parser/slugger/URI edge cases (`&nbsp;`/`<sup>` entities, `{#id}` custom IDs, `irc:`/`stun:` schemes, HTML comments, `#L` line anchors, CLI `-flag=val`, rustdoc `::` paths), upstream-missing targets (`AutoGPT`, `996.ICU`, `flutter`, `llama.cpp`, `vscode`), or intentional repo constraints (`ponytail` CI byte-identical startup copies, `deepseek-harness` size/scope needing owner decisions, `dify` local folder READMEs).
+
+Those findings drove the subsequent updates to the Rust CLI and skill workflow (HTML/entity/Fumadocs slugger and URI/link parsing, `exclude_prefixes` globs/negation, `jit-unrouted`/`jit-read-in-full`, multi-file client instruction byte limits, `preserve` `corrected` verb/anchor-scoped moves/multiplicity/link checks/`--before` exclusion visibility, and `fix` subsystem-router and reserved-folder guards).
+
 ### One reorganized monorepo
 
 A private 266-document monorepo used the same heuristic on both revisions of a guided reorganization. Treat these figures as an internal case study.

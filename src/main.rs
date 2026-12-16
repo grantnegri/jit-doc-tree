@@ -7,7 +7,9 @@ use std::process::ExitCode;
 use jit_doc_tree::content::{check_preserved, render_inventory};
 use jit_doc_tree::git_tree::validate_rev_arg;
 use jit_doc_tree::graph::{AGENTS_MD_MAX_BYTES, CODEX_CHAIN_MAX_BYTES};
-use jit_doc_tree::parser::{load_config, read_documents};
+use jit_doc_tree::parser::{
+    load_config, load_config_at_rev, read_documents, read_preserve_before_documents,
+};
 use jit_doc_tree::{
     AnalysisBundle, analyze_repo_at_rev_with_options, analyze_repo_with_options, render,
 };
@@ -343,10 +345,11 @@ fn run_validate(
     let oversized_files: Vec<_> = docs
         .values()
         .filter(|doc| {
-            let path = Path::new(&doc.path);
-            (path.file_name().is_some_and(|name| name == "AGENTS.md")
-                || path.starts_with(".agents/rules"))
-                && doc.metrics.full_bytes > max_startup_bytes
+            jit_doc_tree::parser::is_client_instruction_file(
+                &doc.path,
+                &bundle.repo.root_doc,
+                &bundle.repo.config,
+            ) && doc.metrics.full_bytes > max_startup_bytes
         })
         .collect();
     let oversized_chains: Vec<_> = chains
@@ -506,11 +509,14 @@ fn run() -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     if opts.sub == "preserve" {
-        // One configuration for both sides, so a document excluded now is not reported as lost.
+        let before_rev = opts.before.as_deref().unwrap_or("HEAD");
         let config = load_config(&repo_root, opts.config.as_deref())?;
-        let before = read_documents(
+        let before_config = load_config_at_rev(&repo_root, before_rev, opts.config.as_deref())?;
+        let before_state = read_preserve_before_documents(
             &repo_root,
-            Some(opts.before.as_deref().unwrap_or("HEAD")),
+            before_rev,
+            opts.rev.as_deref(),
+            &before_config,
             &config,
         )?;
         let after = read_documents(&repo_root, opts.rev.as_deref(), &config)?;
@@ -526,12 +532,27 @@ fn run() -> Result<ExitCode, String> {
                 .map_err(|e| format!("failed to read ledger `{}`: {e}", path.display()))?,
             None => String::new(),
         };
-        let (report, ok) = check_preserved(&before, &after, &ledger, |path| {
-            after
-                .get(path)
-                .cloned()
-                .or_else(|| fs::read_to_string(repo_root.join(path)).ok())
+        let (mut report, ok) = check_preserved(&before_state.docs, &after, &ledger, |path| {
+            after.get(path).cloned().or_else(|| {
+                if opts.rev.is_none() {
+                    fs::read_to_string(repo_root.join(path)).ok()
+                } else {
+                    None
+                }
+            })
         })?;
+        if before_state.excluded_still_present > 0 || !before_state.excluded_deleted.is_empty() {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                report,
+                "\nExcluded by current config compared to `{before_rev}`: {} present (statements skipped), {} deleted (still checked above)",
+                before_state.excluded_still_present,
+                before_state.excluded_deleted.len()
+            );
+            for path in &before_state.excluded_deleted {
+                let _ = writeln!(report, "    deleted under exclude_prefixes: {path}");
+            }
+        }
         write_or_print(opts.out.as_deref(), &report)?;
         return Ok(if ok {
             ExitCode::SUCCESS
@@ -722,5 +743,25 @@ mod validate_tests {
         assert_eq!(opts.max_startup_bytes, 16_000);
         assert_eq!(opts.max_instruction_chain_bytes, 28_000);
         assert!(opts.json);
+    }
+
+    #[test]
+    fn validates_all_client_instruction_files_under_startup_byte_limit() {
+        let cfg = jit_doc_tree::config::RepoConfig::default();
+        assert!(jit_doc_tree::parser::is_client_instruction_file(
+            "CLAUDE.md",
+            "AGENTS.md",
+            &cfg
+        ));
+        assert!(jit_doc_tree::parser::is_client_instruction_file(
+            "packages/a/GEMINI.md",
+            "AGENTS.md",
+            &cfg
+        ));
+        assert!(!jit_doc_tree::parser::is_client_instruction_file(
+            "tests/fixtures/CLAUDE.md",
+            "AGENTS.md",
+            &cfg
+        ));
     }
 }

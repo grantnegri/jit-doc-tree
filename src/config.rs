@@ -77,6 +77,9 @@ pub struct RepoConfig {
     pub default_subsystem: String,
     pub default_router: String,
     pub exclude_prefixes: Vec<String>,
+    pub unrouted_files: Vec<String>,
+    pub read_in_full_files: Vec<String>,
+    pub startup_files: Vec<String>,
     pub hub_files: Vec<String>,
     pub evidence_prefixes: Vec<String>,
     pub sealed_prefixes: Vec<String>,
@@ -94,6 +97,9 @@ impl Default for RepoConfig {
             default_subsystem: "Workspace".to_string(),
             default_router: "docs/index.md".to_string(),
             exclude_prefixes: vec!["crates/vendor/".to_string()],
+            unrouted_files: Vec::new(),
+            read_in_full_files: Vec::new(),
+            startup_files: Vec::new(),
             hub_files: Vec::new(),
             evidence_prefixes: Vec::new(),
             sealed_prefixes: Vec::new(),
@@ -106,25 +112,111 @@ impl Default for RepoConfig {
     }
 }
 
+fn match_segment(seg: &str, pat: &str) -> bool {
+    let s: Vec<char> = seg.chars().collect();
+    let p: Vec<char> = pat.chars().collect();
+    let mut si = 0usize;
+    let mut pi = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            si += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            star_si += 1;
+            si = star_si;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn match_glob_segments(path_segs: &[&str], pat_segs: &[&str]) -> bool {
+    if pat_segs.is_empty() {
+        return path_segs.is_empty();
+    }
+    if pat_segs[0] == "**" {
+        if match_glob_segments(path_segs, &pat_segs[1..]) {
+            return true;
+        }
+        return !path_segs.is_empty() && match_glob_segments(&path_segs[1..], pat_segs);
+    }
+    if path_segs.is_empty() {
+        return false;
+    }
+    match_segment(path_segs[0], pat_segs[0]) && match_glob_segments(&path_segs[1..], &pat_segs[1..])
+}
+
+/// Match a normalized repo-relative path against a prefix or glob (`*`, `?`, `**`).
+pub fn matches_scope_pattern(path: &str, pattern: &str) -> bool {
+    let pat = pattern.trim().trim_start_matches("./");
+    if pat.is_empty() {
+        return false;
+    }
+    if pat.contains('*') || pat.contains('?') {
+        let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let pat_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+        return match_glob_segments(&path_segs, &pat_segs);
+    }
+    path.starts_with(pat) || (!pat.ends_with('/') && path == pat.trim_end_matches('/'))
+}
+
+fn eval_rule_list(path: &str, rules: &[String], initial: bool) -> bool {
+    let mut matched = initial;
+    for raw in rules {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(neg) = trimmed.strip_prefix('!') {
+            if matches_scope_pattern(path, neg) {
+                matched = false;
+            }
+        } else if matches_scope_pattern(path, trimmed) {
+            matched = true;
+        }
+    }
+    matched
+}
+
 impl RepoConfig {
     pub fn is_active_doc_path(&self, path: &str) -> bool {
-        !path.starts_with(".worktrees/")
-            && !path.starts_with(".claude/")
-            && !path.contains("/.worktrees/")
-            && !path.starts_with(".local/")
-            && !path.contains("/.local/")
-            && !path.contains("node_modules/")
-            && !path.starts_with("crates/vendor/")
-            && !self
-                .exclude_prefixes
-                .iter()
-                .any(|prefix| !prefix.is_empty() && path.starts_with(prefix))
+        if path.starts_with(".worktrees/")
+            || path.contains("/.worktrees/")
+            || path.starts_with(".local/")
+            || path.contains("/.local/")
+            || path.contains("node_modules/")
+        {
+            return false;
+        }
+        let default_excluded = path.starts_with(".claude/") || path.starts_with("crates/vendor/");
+        !eval_rule_list(path, &self.exclude_prefixes, default_excluded)
+    }
+
+    pub fn is_unrouted(&self, path: &str) -> bool {
+        eval_rule_list(path, &self.unrouted_files, false)
+    }
+
+    pub fn is_read_in_full(&self, path: &str) -> bool {
+        eval_rule_list(path, &self.read_in_full_files, false)
+    }
+
+    pub fn is_explicit_startup(&self, path: &str) -> bool {
+        eval_rule_list(path, &self.startup_files, false)
     }
 
     pub fn is_sealed_evidence(&self, path: &str) -> bool {
-        self.sealed_prefixes
-            .iter()
-            .any(|prefix| !prefix.is_empty() && path.starts_with(prefix))
+        eval_rule_list(path, &self.sealed_prefixes, false)
     }
 
     pub fn classify_subsystem(&self, path: &str) -> String {
@@ -170,7 +262,7 @@ impl RepoConfig {
         {
             return DocRole::Evidence;
         }
-        if !self.has_explicit_config
+        if self.evidence_prefixes.is_empty()
             && (path.starts_with("evidence/")
                 || path.starts_with("docs/evidence/")
                 || path.contains("/evidence/"))
@@ -180,7 +272,7 @@ impl RepoConfig {
         if self.hub_files.iter().any(|hub| hub == path) {
             return DocRole::Hub;
         }
-        if !self.has_explicit_config
+        if self.hub_files.is_empty()
             && (matches!(path, "README.md" | "docs/index.md" | "docs/README.md")
                 || path.ends_with("/docs/README.md")
                 || path.ends_with("/docs/index.md"))
@@ -198,14 +290,19 @@ impl RepoConfig {
         DocRole::Guide
     }
 
+    pub fn is_declared_subsystem_router(&self, path: &str) -> bool {
+        self.subsystems
+            .iter()
+            .any(|rule| rule.router.as_deref() == Some(path))
+    }
+
     pub fn recommended_router_candidates(&self, path: &str, root_doc: &str) -> Vec<String> {
         let mut out = Vec::new();
         for rule in &self.subsystems {
             let matched = rule.file.as_deref() == Some(path)
-                || rule
-                    .prefix
-                    .as_deref()
-                    .is_some_and(|prefix| !prefix.is_empty() && path.starts_with(prefix));
+                || rule.prefix.as_deref().is_some_and(|prefix| {
+                    !prefix.is_empty() && matches_scope_pattern(path, prefix)
+                });
             if matched {
                 if let Some(router) = &rule.router {
                     out.push(router.clone());
@@ -213,7 +310,7 @@ impl RepoConfig {
                 break;
             }
         }
-        if !self.has_explicit_config {
+        if self.subsystems.is_empty() {
             let mut parts = path.split('/');
             match (parts.next(), parts.next(), parts.next()) {
                 (Some("docs"), Some(sub), Some(_)) => {
@@ -229,7 +326,7 @@ impl RepoConfig {
             }
         }
         out.push(self.default_router.clone());
-        if !self.has_explicit_config {
+        if self.subsystems.is_empty() {
             out.push("docs/README.md".to_string());
             out.push("README.md".to_string());
         }
@@ -396,6 +493,9 @@ fn apply_root_kv(
         "default_subsystem" => cfg.default_subsystem = expect_str(line_no, key, val)?,
         "default_router" => cfg.default_router = expect_str(line_no, key, val)?,
         "exclude_prefixes" => cfg.exclude_prefixes = expect_str_list(line_no, key, val)?,
+        "unrouted_files" => cfg.unrouted_files = expect_str_list(line_no, key, val)?,
+        "read_in_full_files" => cfg.read_in_full_files = expect_str_list(line_no, key, val)?,
+        "startup_files" => cfg.startup_files = expect_str_list(line_no, key, val)?,
         "hub_files" => cfg.hub_files = expect_str_list(line_no, key, val)?,
         "evidence_prefixes" => cfg.evidence_prefixes = expect_str_list(line_no, key, val)?,
         "sealed_prefixes" => cfg.sealed_prefixes = expect_str_list(line_no, key, val)?,
@@ -841,5 +941,32 @@ validate_targets = false
         assert!(parse_repo_config("unknown_key = \"x\"\n").is_err());
         assert!(parse_repo_config("[[bogus]]\n").is_err());
         assert!(parse_repo_config("hub_files = [\"a\"\n").is_err());
+    }
+
+    #[test]
+    fn scope_patterns_support_globs_negation_claude_opt_in_and_hub_inference() {
+        let toml = r#"
+exclude_prefixes = ["docs/i18n/**", "!docs/i18n/en/**", "!.claude/CLAUDE.md"]
+unrouted_files = ["**/README.md", "!docs/important/README.md"]
+read_in_full_files = ["docs/SYSTEM.md"]
+startup_files = [".github/copilot-instructions.md"]
+"#;
+        let cfg = parse_repo_config(toml).expect("valid config");
+        assert!(!cfg.is_active_doc_path("docs/i18n/zh/guide.md"));
+        assert!(cfg.is_active_doc_path("docs/i18n/en/guide.md"));
+        assert!(!cfg.is_active_doc_path(".claude/worktrees/x.md"));
+        assert!(cfg.is_active_doc_path(".claude/CLAUDE.md"));
+        assert!(cfg.is_unrouted("src/api/README.md"));
+        assert!(!cfg.is_unrouted("docs/important/README.md"));
+        assert!(cfg.is_read_in_full("docs/SYSTEM.md"));
+        assert!(cfg.is_explicit_startup(".github/copilot-instructions.md"));
+        assert_eq!(
+            cfg.default_role("docs/README.md", "AGENTS.md"),
+            DocRole::Hub
+        );
+        assert_eq!(
+            cfg.default_role("docs/evidence/run1.md", "AGENTS.md"),
+            DocRole::Evidence
+        );
     }
 }

@@ -4,11 +4,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::graph::{CompiledGraph, NodeTreeRole, PathHop, minimum_read_tokens};
+use crate::guard::ReadMode;
 use crate::json_min::json_escape;
-use crate::parser::ParsedRepo;
+use crate::parser::{DocNode, ParsedRepo};
 use crate::reduce::ReductionResult;
 
-fn render_hops(hops: &[PathHop]) -> String {
+fn section_line_span(
+    docs: &BTreeMap<String, DocNode>,
+    path: &str,
+    anchor: &str,
+) -> Option<(usize, usize)> {
+    let range = docs.get(path)?.metrics.section_lines.get(anchor)?;
+    Some((range.start, range.end.saturating_sub(1).max(range.start)))
+}
+
+fn render_hops(hops: &[PathHop], docs: &BTreeMap<String, DocNode>) -> String {
     hops.iter().map(|hop| {
         let source_line = if hop.kind == crate::parser::EdgeKind::Manifest {
             "null".to_string()
@@ -20,8 +30,14 @@ fn render_hops(hops: &[PathHop]) -> String {
             .as_deref()
             .map(|sf| format!(", \"source_file\": {}", json_escape(sf)))
             .unwrap_or_default();
+        let section_lines = match &hop.read_mode {
+            ReadMode::Section(anchor) => section_line_span(docs, &hop.to, anchor)
+                .map(|(start, end)| format!(", \"section_lines\": [{start}, {end}]"))
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
         format!(
-            "{{\"from\": {}, \"to\": {}, \"kind\": {}, \"mode\": {}, \"guard\": {}, \"label\": {}, \"source_line\": {}{source_file}, \"transit_cost\": {}}}",
+            "{{\"from\": {}, \"to\": {}, \"kind\": {}, \"mode\": {}, \"guard\": {}, \"label\": {}, \"source_line\": {}{source_file}{section_lines}, \"transit_cost\": {}}}",
             json_escape(&hop.from),
             json_escape(&hop.to),
             json_escape(hop.kind.as_str()),
@@ -192,10 +208,10 @@ pub fn render_json(
         let alt_paths = p
             .alt_paths
             .iter()
-            .map(|hops| format!("[{}]", render_hops(hops)))
+            .map(|hops| format!("[{}]", render_hops(hops, &repo.docs)))
             .collect::<Vec<_>>()
             .join(", ");
-        let _ = writeln!(s, "      \"hops\": [{}],", render_hops(&p.hops));
+        let _ = writeln!(s, "      \"hops\": [{}],", render_hops(&p.hops, &repo.docs));
         let _ = writeln!(s, "      \"alt_paths\": [{alt_paths}]");
         let _ = writeln!(s, "    }}{comma}");
     }
@@ -279,7 +295,12 @@ pub fn render_json(
         let best = sp
             .best_section
             .as_ref()
-            .map(|(k, v)| format!("{{\"anchor\": {}, \"tokens\": {v}}}", json_escape(k)))
+            .map(|(k, v)| {
+                let lines = section_line_span(&repo.docs, &sp.to, k)
+                    .map(|(start, end)| format!(", \"section_lines\": [{start}, {end}]"))
+                    .unwrap_or_default();
+                format!("{{\"anchor\": {}, \"tokens\": {v}{lines}}}", json_escape(k))
+            })
             .unwrap_or_else(|| "null".into());
         let _ = writeln!(
             s,
@@ -653,4 +674,44 @@ fn escape_mermaid(s: &str) -> String {
         .replace('"', "#quot;")
         .replace('|', "#124;")
         .replace('\n', " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::EdgeKind;
+
+    #[test]
+    fn render_hops_includes_section_lines_when_available() {
+        let content = "# Guide\n\n## Deploy\nRun deploy.\n\n## Rollback\nRun rollback.\n";
+        let metrics = crate::tokens::parse_doc_metrics(content);
+        let mut docs = BTreeMap::new();
+        docs.insert(
+            "docs/OPS.md".to_string(),
+            DocNode {
+                path: "docs/OPS.md".to_string(),
+                role: crate::guard::DocRole::Guide,
+                explicit_role: None,
+                sealed_evidence: false,
+                intentionally_unrouted: false,
+                read_in_full: false,
+                metrics,
+                subsystem: "docs".to_string(),
+            },
+        );
+        let hops = vec![PathHop {
+            from: "AGENTS.md".to_string(),
+            to: "docs/OPS.md".to_string(),
+            edge_id: 1,
+            kind: EdgeKind::RouteTable,
+            guard_formula: "task.rollback".to_string(),
+            guard_label: "rollback".to_string(),
+            read_mode: ReadMode::Section("rollback".to_string()),
+            source_line: 4,
+            source_file: None,
+            transit_cost: 5,
+        }];
+        let rendered = render_hops(&hops, &docs);
+        assert!(rendered.contains("\"section_lines\": [6, 7]"), "{rendered}");
+    }
 }

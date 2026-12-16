@@ -59,6 +59,8 @@ pub struct DocNode {
     pub role: DocRole,
     pub explicit_role: Option<DocRole>,
     pub sealed_evidence: bool,
+    pub intentionally_unrouted: bool,
+    pub read_in_full: bool,
     pub metrics: DocMetrics,
     pub subsystem: String,
 }
@@ -136,7 +138,7 @@ pub fn discover_tracked_markdown_with_config(
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["ls-files", "-z", "--", "*.md"])
+        .args(["ls-files", "-z", "--", ":(icase)*.md"])
         .output()
         .map_err(|e| format!("failed to run git ls-files: {e}"))?;
     if out.status.success() {
@@ -195,7 +197,7 @@ fn walk_markdown_fallback(
         let name = entry.file_name().to_string_lossy().into_owned();
         if matches!(
             name.as_str(),
-            ".git" | ".worktrees" | ".local" | "node_modules" | "target" | ".claude"
+            ".git" | ".worktrees" | ".local" | "node_modules" | "target"
         ) {
             continue;
         }
@@ -205,7 +207,10 @@ fn walk_markdown_fallback(
         if kind.is_dir() {
             walk_markdown_fallback(root, &path, config, out)?;
         } else if kind.is_file()
-            && path.extension().and_then(|s| s.to_str()) == Some("md")
+            && path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
             && let Ok(rel) = path.strip_prefix(root)
         {
             let rel = rel.to_string_lossy().replace('\\', "/");
@@ -264,7 +269,7 @@ pub fn read_documents(
             })
             .collect();
     };
-    let mut tree = GitTree::load(repo_root, rev, is_base_active_doc_path, &[], &[])?;
+    let mut tree = GitTree::load(repo_root, rev, |p| config.is_active_doc_path(p), &[], &[])?;
     let rules: BTreeSet<String> =
         git_paths(repo_root, &["ls-tree", "-r", "-z", "--name-only", rev])
             .into_iter()
@@ -280,6 +285,94 @@ pub fn read_documents(
         .into_iter()
         .map(|path| Ok((path.clone(), tree.read_to_string(&path)?)))
         .collect()
+}
+
+/// Before-revision documents partitioned by current configuration.
+#[derive(Debug, Clone, Default)]
+pub struct PreserveBeforeDocs {
+    pub docs: BTreeMap<String, String>,
+    pub excluded_still_present: usize,
+    pub excluded_deleted: Vec<String>,
+}
+
+/// Read `before_rev` documents for `preserve`: active documents under `current_config`, plus any
+/// documents active under `before_config` that are now excluded by `current_config` AND deleted
+/// at `after_rev` (or in the working tree when `after_rev` is `None`). Untouched newly-excluded
+/// files are counted in `excluded_still_present` so scoping stays transparent.
+pub fn read_preserve_before_documents(
+    repo_root: &Path,
+    before_rev: &str,
+    after_rev: Option<&str>,
+    before_config: &RepoConfig,
+    current_config: &RepoConfig,
+) -> Result<PreserveBeforeDocs, String> {
+    let mut before_tree = GitTree::load(
+        repo_root,
+        before_rev,
+        |p| current_config.is_active_doc_path(p),
+        &[],
+        &[],
+    )?;
+    let before_rules: BTreeSet<String> = git_paths(
+        repo_root,
+        &["ls-tree", "-r", "-z", "--name-only", before_rev],
+    )
+    .into_iter()
+    .filter(|p| p.ends_with(".mdc") && before_config.is_active_doc_path(p))
+    .collect();
+    let mut before_paths = before_tree.tracked_markdown(|p| before_config.is_active_doc_path(p));
+    before_paths.extend(before_rules);
+
+    let mut to_read = Vec::new();
+    let mut newly_excluded = Vec::new();
+    for path in before_paths {
+        if current_config.is_active_doc_path(&path) {
+            to_read.push(path);
+        } else {
+            newly_excluded.push(path);
+        }
+    }
+
+    let mut excluded_still_present = 0usize;
+    let mut excluded_deleted = Vec::new();
+    if !newly_excluded.is_empty() {
+        let after_tree = match after_rev {
+            Some(rev) => Some(GitTree::load(repo_root, rev, |_| false, &[], &[])?),
+            None => None,
+        };
+        for path in newly_excluded {
+            let exists_after = match &after_tree {
+                Some(tree) => tree.target_exists(&path),
+                None => repo_root.join(&path).is_file(),
+            };
+            if exists_after {
+                excluded_still_present += 1;
+            } else {
+                excluded_deleted.push(path.clone());
+                to_read.push(path);
+            }
+        }
+    }
+
+    let extra_to_cache: Vec<&str> = to_read
+        .iter()
+        .filter(|p| p.ends_with(".mdc") || !current_config.is_active_doc_path(p))
+        .map(String::as_str)
+        .collect();
+    if !extra_to_cache.is_empty() {
+        before_tree.ensure_cached_paths(repo_root, &extra_to_cache)?;
+    }
+
+    let mut docs = BTreeMap::new();
+    for path in to_read {
+        let text = before_tree.read_to_string(&path)?;
+        docs.insert(path, text);
+    }
+    Ok(PreserveBeforeDocs {
+        docs,
+        excluded_still_present,
+        excluded_deleted,
+    })
 }
 
 /// NUL-separated paths from a Git listing; none outside a Git repository.
@@ -306,11 +399,71 @@ pub fn load_config(repo_root: &Path, explicit: Option<&Path>) -> Result<RepoConf
     load_config_for_source(explicit, &RepoSource::Worktree(repo_root.to_path_buf()))
 }
 
-/// Files that coding agents load by themselves: a directory's instructions when work starts there, and skills.
-fn is_client_loaded(path: &str) -> bool {
+/// The configuration named on the command line, or the repository's own at `rev`.
+pub fn load_config_at_rev(
+    repo_root: &Path,
+    rev: &str,
+    explicit: Option<&Path>,
+) -> Result<RepoConfig, String> {
+    if let Some(cfg_path) = explicit {
+        let raw = fs::read_to_string(cfg_path)
+            .map_err(|e| format!("failed to read config {}: {e}", cfg_path.display()))?;
+        return parse_repo_config(&raw);
+    }
+    let tree = GitTree::load(repo_root, rev, |_| false, &[], &[DEFAULT_CONFIG_FILE])?;
+    load_config_for_source(None, &RepoSource::GitRev(Box::new(tree)))
+}
+
+fn is_fixture_or_example_path(path: &str) -> bool {
+    path.split('/').any(|seg| {
+        matches!(
+            seg,
+            "tests" | "test" | "fixtures" | "fixture" | "testdata" | "examples" | "templates"
+        )
+    })
+}
+
+fn is_standard_skill_file(path: &str) -> bool {
+    let segs: Vec<&str> = path.split('/').collect();
+    match segs.as_slice() {
+        ["skills", dir, "SKILL.md"] => !dir.is_empty(),
+        [root, "skills", dir, "SKILL.md"]
+            if matches!(*root, ".agents" | ".codex" | ".claude" | ".gemini") =>
+        {
+            !dir.is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// Files inspected by the startup/nested instruction byte-limit check.
+pub fn is_client_instruction_file(path: &str, root_doc: &str, config: &RepoConfig) -> bool {
+    if path == root_doc || config.is_explicit_startup(path) || path.starts_with(".agents/rules/") {
+        return true;
+    }
+    if is_fixture_or_example_path(path) {
+        return false;
+    }
     matches!(
         path.rsplit('/').next(),
-        Some("AGENTS.md" | "CLAUDE.md" | "GEMINI.md" | "SKILL.md")
+        Some("AGENTS.md" | "AGENTS.override.md" | "CLAUDE.md" | "GEMINI.md")
+    )
+}
+
+/// Files that coding agents load by themselves: directory instruction files, explicit startup files, and active skills.
+fn is_client_loaded(path: &str, root_doc: &str, config: &RepoConfig) -> bool {
+    if path == root_doc || config.is_explicit_startup(path) {
+        return true;
+    }
+    if is_fixture_or_example_path(path) {
+        return false;
+    }
+    if is_standard_skill_file(path) {
+        return true;
+    }
+    matches!(
+        path.rsplit('/').next(),
+        Some("AGENTS.md" | "AGENTS.override.md" | "CLAUDE.md" | "GEMINI.md")
     )
 }
 
@@ -325,6 +478,7 @@ fn imports(content: &str) -> impl Iterator<Item = (usize, &str)> {
 
 fn push_client_loads(
     root_doc: &str,
+    config: &RepoConfig,
     docs: &BTreeMap<String, DocNode>,
     contents: &BTreeMap<String, String>,
     edges: &mut Vec<DocEdge>,
@@ -348,7 +502,10 @@ fn push_client_loads(
             source_file: None,
         });
     };
-    for path in docs.keys().filter(|path| is_client_loaded(path)) {
+    for path in docs
+        .keys()
+        .filter(|path| is_client_loaded(path, root_doc, config))
+    {
         add(
             root_doc,
             path,
@@ -535,6 +692,10 @@ fn parse_repo_with_source(
         let explicit_role = extract_explicit_role(&content);
         let role = explicit_role.unwrap_or_else(|| config.default_role(path, root_doc));
         let sealed_evidence = config.is_sealed_evidence(path);
+        let intentionally_unrouted =
+            config.is_unrouted(path) || has_marker_annotation(&content, "jit-unrouted");
+        let read_in_full =
+            config.is_read_in_full(path) || has_marker_annotation(&content, "jit-read-in-full");
         docs.insert(
             path.clone(),
             DocNode {
@@ -542,6 +703,8 @@ fn parse_repo_with_source(
                 role,
                 explicit_role,
                 sealed_evidence,
+                intentionally_unrouted,
+                read_in_full,
                 metrics,
                 subsystem: config.classify_subsystem(path),
             },
@@ -601,6 +764,14 @@ fn parse_repo_with_source(
         let mut current_heading = "top";
         let mut route_table_task = None;
 
+        let resolved_ctx = TargetResolveCtx {
+            repo_root,
+            virtual_repo_root: &virtual_repo_root,
+            abs_input_root: &abs_input_root,
+            repo_source: &repo_source,
+            abs_to_node: &abs_to_node,
+            skill_roots: &skill_roots,
+        };
         for (line_idx, row) in visible.iter().enumerate() {
             let line_no = line_idx + 1;
             let line = row.text.as_str();
@@ -689,6 +860,7 @@ fn parse_repo_with_source(
             // 2. Parse Markdown links on this line (outside inline code).
             let mut line_links = extract_inline_links(line);
             line_links.extend(extract_reference_links(line, &ref_defs));
+            line_links.extend(extract_html_links(line));
             let multiple_destinations = route_table_task.is_some()
                 && line_links
                     .iter()
@@ -709,6 +881,7 @@ fn parse_repo_with_source(
                         continue;
                     };
                     if !anchor.is_empty()
+                        && !is_github_line_anchor(&anchor)
                         && !docs[source].metrics.anchors.iter().any(|a| a == &anchor)
                     {
                         dead_anchors.push(DeadTarget {
@@ -724,15 +897,10 @@ fn parse_repo_with_source(
                 }
 
                 let Some(res) = resolve_edge_target(
-                    repo_root,
-                    &virtual_repo_root,
-                    &abs_input_root,
-                    &repo_source,
+                    &resolved_ctx,
                     source,
                     &node_abs_paths[source],
                     &link.target,
-                    &abs_to_node,
-                    &skill_roots,
                 ) else {
                     continue;
                 };
@@ -740,6 +908,7 @@ fn parse_repo_with_source(
                 if docs.contains_key(&res.rel_path) {
                     if res.rel_path == *source {
                         if let Some(ref anch) = res.anchor
+                            && !is_github_line_anchor(anch)
                             && !docs[source].metrics.anchors.iter().any(|a| a == anch)
                         {
                             dead_anchors.push(DeadTarget {
@@ -754,6 +923,7 @@ fn parse_repo_with_source(
                         continue;
                     }
                     if let Some(ref anch) = res.anchor
+                        && !is_github_line_anchor(anch)
                         && !docs[&res.rel_path]
                             .metrics
                             .anchors
@@ -855,7 +1025,14 @@ fn parse_repo_with_source(
     }
 
     // 4. Files the agent client loads without a link.
-    push_client_loads(root_doc, &docs, &contents, &mut edges, &mut edge_id);
+    push_client_loads(
+        root_doc,
+        &config,
+        &docs,
+        &contents,
+        &mut edges,
+        &mut edge_id,
+    );
 
     skills.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
     edges.sort_by(|a, b| {
@@ -1157,6 +1334,19 @@ fn emit_manifest_rule_edges(
     }
 }
 
+fn has_marker_annotation(content: &str, marker: &str) -> bool {
+    markdown_lines(content)
+        .into_iter()
+        .take(25)
+        .filter_map(|row| row.annotation)
+        .any(|trimmed| {
+            trimmed
+                .strip_prefix("<!--")
+                .and_then(|rest| rest.strip_suffix("-->"))
+                .is_some_and(|inner| inner.trim().eq_ignore_ascii_case(marker))
+        })
+}
+
 fn extract_explicit_role(content: &str) -> Option<DocRole> {
     for row in markdown_lines(content).into_iter().take(25) {
         let Some(trimmed) = row.annotation else {
@@ -1371,12 +1561,12 @@ fn extract_reference_links(line: &str, defs: &BTreeMap<String, String>) -> Vec<R
             && let Some(close1_rel) = line[i + 1..].find(']')
         {
             let close1 = i + 1 + close1_rel;
+            let label = &line[i + 1..close1];
             if close1 + 1 < bytes.len()
                 && bytes[close1 + 1] == b'['
                 && let Some(close2_rel) = line[close1 + 2..].find(']')
             {
                 let close2 = close1 + 2 + close2_rel;
-                let label = &line[i + 1..close1];
                 let id_raw = &line[close1 + 2..close2];
                 let key = if id_raw.is_empty() {
                     label.to_ascii_lowercase()
@@ -1392,8 +1582,67 @@ fn extract_reference_links(line: &str, defs: &BTreeMap<String, String>) -> Vec<R
                 i = close2 + 1;
                 continue;
             }
+            let next_byte = bytes.get(close1 + 1).copied();
+            if !matches!(next_byte, Some(b'(' | b'[' | b':'))
+                && let Some(target) = defs.get(&label.trim().to_ascii_lowercase())
+            {
+                out.push(RawLink {
+                    label: label.to_string(),
+                    target: target.clone(),
+                });
+                i = close1 + 1;
+                continue;
+            }
         }
         i += 1;
+    }
+    out
+}
+
+fn extract_html_links(line: &str) -> Vec<RawLink> {
+    let mut out = Vec::new();
+    let spans = inline_code_spans(line);
+    let lower = line.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<a") {
+        let start = pos + rel;
+        pos = start + 2;
+        if in_spans(start, &spans)
+            || !bytes
+                .get(start + 2)
+                .is_some_and(|b| b.is_ascii_whitespace())
+        {
+            continue;
+        }
+        let Some(gt_rel) = line[start..].find('>') else {
+            break;
+        };
+        let gt = start + gt_rel;
+        let attrs = &line[start + 2..gt];
+        let attrs_lower = &lower[start + 2..gt];
+        if let Some(href_rel) = attrs_lower.find("href=") {
+            let val_raw = attrs[href_rel + 5..].trim_start();
+            let href = if let Some(q) = val_raw.strip_prefix('"') {
+                q.split('"').next().unwrap_or("").trim()
+            } else if let Some(q) = val_raw.strip_prefix('\'') {
+                q.split('\'').next().unwrap_or("").trim()
+            } else {
+                val_raw.split_whitespace().next().unwrap_or("").trim()
+            };
+            if !href.is_empty() {
+                let text = line[gt + 1..]
+                    .split_once('<')
+                    .map(|(t, _)| t.trim())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or(href);
+                out.push(RawLink {
+                    label: text.to_string(),
+                    target: href.to_string(),
+                });
+            }
+        }
+        pos = gt + 1;
     }
     out
 }
@@ -1689,6 +1938,8 @@ fn ingest_skill_dir_entries(
                 role,
                 explicit_role,
                 sealed_evidence: false,
+                intentionally_unrouted: false,
+                read_in_full: false,
                 metrics,
                 subsystem: "Skills".to_string(),
             },
@@ -1731,6 +1982,8 @@ fn ingest_skill_dir_entries(
                     role,
                     explicit_role,
                     sealed_evidence: false,
+                    intentionally_unrouted: false,
+                    read_in_full: false,
                     metrics,
                     subsystem: "Skills".to_string(),
                 },
@@ -2041,18 +2294,45 @@ fn normalize_candidate_in_rev(
 }
 
 #[allow(clippy::too_many_arguments)]
+struct TargetResolveCtx<'a> {
+    repo_root: &'a Path,
+    virtual_repo_root: &'a Path,
+    abs_input_root: &'a Path,
+    repo_source: &'a RepoSource,
+    abs_to_node: &'a BTreeMap<PathBuf, String>,
+    skill_roots: &'a [(PathBuf, String, String)],
+}
+
+fn folder_readme_candidate(
+    normalized_abs: &Path,
+    abs_to_node: &BTreeMap<PathBuf, String>,
+) -> Option<PathBuf> {
+    for name in ["README.md", "README.MD", "readme.md"] {
+        let candidate = normalized_abs.join(name);
+        if abs_to_node.contains_key(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn resolve_edge_target(
-    repo_root: &Path,
-    virtual_repo_root: &Path,
-    abs_input_root: &Path,
-    repo_source: &RepoSource,
+    ctx: &TargetResolveCtx<'_>,
     source_rel: &str,
     source_abs: &Path,
     raw_target: &str,
-    abs_to_node: &BTreeMap<PathBuf, String>,
-    skill_roots: &[(PathBuf, String, String)],
 ) -> Option<ResolvedTarget> {
-    if has_external_scheme(raw_target) || raw_target.contains('<') || raw_target.contains('>') {
+    let repo_root = ctx.repo_root;
+    let virtual_repo_root = ctx.virtual_repo_root;
+    let abs_input_root = ctx.abs_input_root;
+    let repo_source = ctx.repo_source;
+    let abs_to_node = ctx.abs_to_node;
+    let skill_roots = ctx.skill_roots;
+    if has_external_scheme(raw_target)
+        || is_non_file_pseudo_target(raw_target)
+        || raw_target.contains('<')
+        || raw_target.contains('>')
+    {
         return None;
     }
     let (file_part_raw, anchor_part) = match raw_target.split_once('#') {
@@ -2072,7 +2352,26 @@ fn resolve_edge_target(
         RepoSource::GitRev(_) => virtual_repo_root,
     };
     let candidate_abs = if file_part.starts_with('/') {
-        PathBuf::from(&file_part)
+        let abs = PathBuf::from(&file_part);
+        let root_rel = file_part.trim_start_matches('/');
+        let root_joined = base_root.join(root_rel);
+        let norm_abs = match repo_source {
+            RepoSource::Worktree(_) => canonical_or_normalized(&abs),
+            RepoSource::GitRev(tree) => normalize_candidate_in_rev(
+                virtual_repo_root,
+                abs_input_root,
+                &abs,
+                tree,
+                skill_roots,
+            ),
+        };
+        if abs_to_node.contains_key(&norm_abs)
+            || folder_readme_candidate(&norm_abs, abs_to_node).is_some()
+        {
+            abs
+        } else {
+            root_joined
+        }
     } else {
         source_abs.parent().unwrap_or(base_root).join(&file_part)
     };
@@ -2086,15 +2385,13 @@ fn resolve_edge_target(
             skill_roots,
         ),
     };
-    // A link to a folder leads to its README, as on GitHub.
-    let readme_abs = normalized_abs.join("README.md");
     // Documentation sites link to `guide.md` as `guide`.
     let page_abs = normalized_abs
         .file_name()
         .map(|name| normalized_abs.with_file_name(format!("{}.md", name.to_string_lossy())));
     let normalized_abs = if abs_to_node.contains_key(&normalized_abs) {
         normalized_abs
-    } else if abs_to_node.contains_key(&readme_abs) {
+    } else if let Some(readme_abs) = folder_readme_candidate(&normalized_abs, abs_to_node) {
         readme_abs
     } else {
         page_abs
@@ -2111,6 +2408,23 @@ fn resolve_edge_target(
             anchor: anchor_part,
             disk_path,
         });
+    }
+
+    if file_part.starts_with('/') {
+        let root_rel = normalize_rel(file_part.trim_start_matches('/'));
+        if !root_rel.is_empty()
+            && (repo_source.repo_target_exists(&root_rel)
+                || repo_source.repo_target_exists(&format!("{root_rel}.mdx")))
+        {
+            return Some(ResolvedTarget {
+                rel_path: root_rel,
+                anchor: anchor_part,
+                disk_path: match repo_source {
+                    RepoSource::Worktree(_) => Some(normalized_abs),
+                    RepoSource::GitRev(_) => None,
+                },
+            });
+        }
     }
 
     if !skill_roots.is_empty() {
@@ -2135,14 +2449,45 @@ fn resolve_edge_target(
     resolve_local_target(repo_root, source_rel, raw_target)
 }
 
-fn has_external_scheme(target: &str) -> bool {
-    let lower = target.to_ascii_lowercase();
-    lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("mailto:")
-        || lower.starts_with("file://")
-        || lower.starts_with("conversation://")
-        || lower.starts_with("data:")
+pub(crate) fn has_external_scheme(target: &str) -> bool {
+    let before_delim = target
+        .split(['/', '?', '#', ' ', '\t'])
+        .next()
+        .unwrap_or("");
+    let Some((scheme, _)) = before_delim.split_once(':') else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    scheme.len() >= 2
+        && first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+fn is_non_file_pseudo_target(target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.starts_with('-') && trimmed.contains('=') {
+        return true;
+    }
+    let head = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    head.contains("::") && !trimmed.contains('/')
+}
+
+fn is_github_line_anchor(anchor: &str) -> bool {
+    let Some(rest) = anchor.strip_prefix('L') else {
+        return false;
+    };
+    if let Some((start, end)) = rest.split_once('-') {
+        let end_digits = end.strip_prefix('L').unwrap_or(end);
+        !start.is_empty()
+            && start.bytes().all(|b| b.is_ascii_digit())
+            && !end_digits.is_empty()
+            && end_digits.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+    }
 }
 
 fn decode_percent_escapes(value: &str) -> Option<String> {
@@ -2165,7 +2510,11 @@ fn resolve_local_target(
     source_rel: &str,
     raw_target: &str,
 ) -> Option<ResolvedTarget> {
-    if has_external_scheme(raw_target) || raw_target.contains('<') || raw_target.contains('>') {
+    if has_external_scheme(raw_target)
+        || is_non_file_pseudo_target(raw_target)
+        || raw_target.contains('<')
+        || raw_target.contains('>')
+    {
         return None;
     }
     let (file_part_raw, anchor_part) = match raw_target.split_once('#') {
@@ -2343,5 +2692,32 @@ mod tests {
         assert_eq!(target.rel_path, "docs/Player Guide#A.md");
         assert_eq!(target.anchor.as_deref(), Some("café"));
         assert!(resolve_local_target(root, "index.md", "%2E%2E/outside.md").is_none());
+    }
+
+    #[test]
+    fn skips_external_uris_rustdoc_cli_flags_and_github_line_anchors() {
+        let root = Path::new("/repo");
+        for uri in [
+            "irc://irc.libera.chat/ytdl",
+            "stun:stun.l.google.com:19302",
+            "jetbrains://idea",
+        ] {
+            assert!(has_external_scheme(uri), "{uri}");
+            assert!(resolve_local_target(root, "README.md", uri).is_none());
+        }
+        assert!(resolve_local_target(root, "README.md", "crate::module::Item").is_none());
+        assert!(resolve_local_target(root, "README.md", "-march=native").is_none());
+        assert!(is_github_line_anchor("L42"));
+        assert!(is_github_line_anchor("L10-L25"));
+        assert!(!is_github_line_anchor("custom-heading"));
+
+        let refs = collect_reference_definitions(&markdown_lines("[guide]: docs/GUIDE.MD"));
+        let ref_links =
+            extract_reference_links("See [guide] or <a href=\"docs/EXTRA.md\">Extra</a>.", &refs);
+        assert_eq!(ref_links.len(), 1);
+        assert_eq!(ref_links[0].target, "docs/GUIDE.MD");
+        let html_links = extract_html_links("See <a href=\"docs/EXTRA.md#sec\">Extra</a>.");
+        assert_eq!(html_links.len(), 1);
+        assert_eq!(html_links[0].target, "docs/EXTRA.md#sec");
     }
 }

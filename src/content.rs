@@ -2,7 +2,8 @@
 //! earlier statement is still present, or that a ledger says where it went or why it was dropped.
 //!
 //! A statement is one sentence, table row or code line. Two statements are the same when they differ only in case,
-//! spacing, Markdown emphasis or link targets. Nothing here judges meaning: a reworded statement needs a ledger line.
+//! spacing, Markdown emphasis or local relative link targets. Deleting a link, changing an external URL or rewording a
+//! statement requires a ledger line.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -31,8 +32,10 @@ impl Statement {
     }
 }
 
-/// `[label](target)` becomes `label`: a reorganization is expected to change targets.
-fn without_link_targets(text: &str) -> String {
+fn rewrite_links<F>(text: &str, mut on_link: F) -> String
+where
+    F: FnMut(bool, &str, &str, &mut String),
+{
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(mid) = rest.find("](") {
@@ -40,10 +43,14 @@ fn without_link_targets(text: &str) -> String {
             break;
         };
         let before = &rest[..mid];
+        let target_raw = rest[mid + 2..mid + end].trim();
         match before.rfind('[') {
             Some(open) => {
-                out.push_str(before[..open].trim_end_matches('!'));
-                out.push_str(&before[open + 1..]);
+                let prefix = &before[..open];
+                let is_image = prefix.ends_with('!');
+                out.push_str(prefix.trim_end_matches('!'));
+                let label = &before[open + 1..];
+                on_link(is_image, label, target_raw, &mut out);
             }
             None => out.push_str(before),
         }
@@ -53,8 +60,40 @@ fn without_link_targets(text: &str) -> String {
     out
 }
 
+fn clean_link_target(target_raw: &str) -> &str {
+    let first_tok = target_raw.split_whitespace().next().unwrap_or("");
+    first_tok.trim_start_matches('<').trim_end_matches('>')
+}
+
+/// `[label](target)` becomes `label` for visible-word and code-span inspection.
+fn without_link_targets(text: &str) -> String {
+    rewrite_links(text, |_is_image, label, _target, out| {
+        out.push_str(label);
+    })
+}
+
+/// Local link targets normalize to `<link>` so reorganization can repoint relative paths, while
+/// deleting a link or changing an external URL (`https:`, `mailto:`, etc.) changes the statement key.
+fn normalize_links(text: &str) -> String {
+    rewrite_links(text, |is_image, label, target_raw, out| {
+        if is_image {
+            out.push('!');
+        }
+        out.push('[');
+        out.push_str(label);
+        out.push_str("](");
+        let clean = clean_link_target(target_raw);
+        if crate::parser::has_external_scheme(clean) {
+            out.push_str(clean);
+        } else {
+            out.push_str("<link>");
+        }
+        out.push(')');
+    })
+}
+
 fn normalize(text: &str) -> String {
-    let plain: String = without_link_targets(text)
+    let plain: String = normalize_links(text)
         .chars()
         .filter(|c| !matches!(c, '`' | '*'))
         .collect();
@@ -227,7 +266,7 @@ fn code_spans(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The parts of a statement that a rewording must carry over: code spans and anything with a digit in it.
+/// The parts of a statement that a rewording must carry over: code spans, external URLs, and anything with a digit in it.
 fn specifics(statement: &Statement) -> BTreeSet<String> {
     let text = without_link_targets(&statement.text);
     let outside_code: String = text.split('`').step_by(2).collect::<Vec<_>>().join(" ");
@@ -241,6 +280,12 @@ fn specifics(statement: &Statement) -> BTreeSet<String> {
             })
             .filter(|word| word.bytes().any(|b| b.is_ascii_digit())),
     );
+    let _ = rewrite_links(&statement.text, |_, _, target_raw, _| {
+        let clean = clean_link_target(target_raw);
+        if crate::parser::has_external_scheme(clean) {
+            out.insert(clean.to_lowercase());
+        }
+    });
     out
 }
 
@@ -328,11 +373,16 @@ pub fn render_inventory(docs: &BTreeMap<String, String>) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Disposition {
-    Moved(String),
+    Moved {
+        path: String,
+        anchor: Option<String>,
+    },
+    Corrected(String),
     Dropped(String),
 }
 
-/// Ledger lines are `<id> moved <path> [note]` or `<id> dropped <reason>`, with an optional list marker. Other lines are notes.
+/// Ledger lines are `<id> moved <path>[#<anchor>] [note]`, `<id> corrected <reason>`, or `<id> dropped <reason>`,
+/// with an optional list marker. Other lines are notes.
 fn parse_ledger(text: &str) -> Result<BTreeMap<String, Disposition>, String> {
     let mut out = BTreeMap::new();
     for (index, raw) in text.lines().enumerate() {
@@ -345,20 +395,29 @@ fn parse_ledger(text: &str) -> Result<BTreeMap<String, Disposition>, String> {
         let verb = words.next().unwrap_or("");
         let rest = words.next().unwrap_or("").trim().to_string();
         let entry = match verb {
-            "moved" if !rest.is_empty() => Disposition::Moved(
-                rest.split_whitespace()
+            "moved" if !rest.is_empty() => {
+                let target = rest
+                    .split_whitespace()
                     .next()
                     .unwrap_or("")
-                    .trim_matches('`')
-                    .split('#')
-                    .next()
-                    .unwrap_or("")
-                    .to_string(),
-            ),
+                    .trim_matches('`');
+                let (path, anchor) = match target.split_once('#') {
+                    Some((p, a)) => (p.to_string(), (!a.is_empty()).then(|| a.to_lowercase())),
+                    None => (target.to_string(), None),
+                };
+                if path.is_empty() {
+                    return Err(format!(
+                        "ledger line {}: expected `<id> moved <path>[#<anchor>]`, got `{target}`",
+                        index + 1
+                    ));
+                }
+                Disposition::Moved { path, anchor }
+            }
+            "corrected" if !rest.is_empty() => Disposition::Corrected(rest),
             "dropped" if !rest.is_empty() => Disposition::Dropped(rest),
             _ => {
                 return Err(format!(
-                    "ledger line {}: expected `<id> moved <path>` or `<id> dropped <reason>`",
+                    "ledger line {}: expected `<id> moved <path>[#<anchor>]`, `<id> corrected <reason>` or `<id> dropped <reason>`",
                     index + 1
                 ));
             }
@@ -373,6 +432,17 @@ fn parse_ledger(text: &str) -> Result<BTreeMap<String, Disposition>, String> {
     Ok(out)
 }
 
+fn decrement_count<K: Ord>(counts: &mut BTreeMap<K, usize>, key: &K) -> bool {
+    let Some(count) = counts.get_mut(key) else {
+        return false;
+    };
+    if *count == 0 {
+        return false;
+    }
+    *count -= 1;
+    true
+}
+
 /// Account for every statement of `before` in `after`. `read` returns the text of any current repository file.
 /// Returns the report and whether everything is accounted for.
 pub fn check_preserved(
@@ -382,12 +452,39 @@ pub fn check_preserved(
     read: impl Fn(&str) -> Option<String>,
 ) -> Result<(String, bool), String> {
     let ledger = parse_ledger(ledger)?;
-    let now: BTreeSet<String> = all_statements(after).into_iter().map(|s| s.key).collect();
-    let mut seen = BTreeSet::new();
-    let (mut kept, mut moved) = (0, 0);
-    let (mut dropped, mut problems, mut missing) = (Vec::new(), Vec::new(), Vec::new());
-    for statement in all_statements(before) {
-        if !seen.insert(statement.key.clone()) {
+    let before_all = all_statements(before);
+    let after_all = all_statements(after);
+    let mut after_by_doc: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut after_any: BTreeMap<String, usize> = BTreeMap::new();
+    for statement in &after_all {
+        *after_by_doc
+            .entry((statement.doc.clone(), statement.key.clone()))
+            .or_default() += 1;
+        *after_any.entry(statement.key.clone()).or_default() += 1;
+    }
+
+    let mut matched = vec![false; before_all.len()];
+    let mut kept = 0usize;
+    for (idx, statement) in before_all.iter().enumerate() {
+        let doc_key = (statement.doc.clone(), statement.key.clone());
+        if decrement_count(&mut after_by_doc, &doc_key) {
+            let _ = decrement_count(&mut after_any, &statement.key);
+            matched[idx] = true;
+            kept += 1;
+        }
+    }
+    for (idx, statement) in before_all.iter().enumerate() {
+        if !matched[idx] && decrement_count(&mut after_any, &statement.key) {
+            matched[idx] = true;
+            kept += 1;
+        }
+    }
+
+    let mut moved = 0usize;
+    let (mut corrected, mut dropped, mut problems, mut missing) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (idx, statement) in before_all.iter().enumerate() {
+        if matched[idx] {
             continue;
         }
         let shown = format!(
@@ -397,31 +494,48 @@ pub fn check_preserved(
             statement.line,
             statement.text
         );
-        if now.contains(&statement.key) {
-            kept += 1;
-            continue;
-        }
         match ledger.get(&statement.id()) {
             None => missing.push(shown),
+            Some(Disposition::Corrected(reason)) => {
+                corrected.push(format!("{shown}\n        corrected: {reason}"))
+            }
             Some(Disposition::Dropped(reason)) => {
                 dropped.push(format!("{shown}\n        reason: {reason}"))
             }
-            Some(Disposition::Moved(path)) => match read(path) {
+            Some(Disposition::Moved { path, anchor }) => match read(path) {
                 None => problems.push(format!(
                     "{shown}\n        moved to {path}, which does not exist"
                 )),
                 Some(text) => {
-                    let text = text.to_lowercase();
-                    let lost: Vec<_> = specifics(&statement)
+                    let target_label = match anchor {
+                        Some(a) => format!("{path}#{a}"),
+                        None => path.clone(),
+                    };
+                    let haystack = if let Some(anchor) = anchor {
+                        let metrics = crate::tokens::parse_doc_metrics(&text);
+                        let Some(range) = metrics.section_lines.get(anchor) else {
+                            problems.push(format!(
+                                "{shown}\n        moved to {path}#{anchor}, which has no `#{anchor}` section"
+                            ));
+                            continue;
+                        };
+                        let lines: Vec<&str> = text.lines().collect();
+                        let start = range.start.saturating_sub(1).min(lines.len());
+                        let end = range.end.saturating_sub(1).min(lines.len());
+                        lines[start..end].join("\n").to_lowercase()
+                    } else {
+                        text.to_lowercase()
+                    };
+                    let lost: Vec<_> = specifics(statement)
                         .into_iter()
-                        .filter(|part| !text.contains(part.as_str()))
+                        .filter(|part| !haystack.contains(part.as_str()))
                         .map(|part| format!("`{part}`"))
                         .collect();
                     if lost.is_empty() {
                         moved += 1;
                     } else {
                         problems.push(format!(
-                            "{shown}\n        moved to {path}, which lacks {}",
+                            "{shown}\n        moved to {target_label}, which lacks {}",
                             lost.join(", ")
                         ));
                     }
@@ -431,22 +545,24 @@ pub fn check_preserved(
     }
     let ok = missing.is_empty() && problems.is_empty();
     let mut out = format!(
-        "preserve: {} (statements={}, kept={kept}, moved={moved}, dropped={}, incomplete={}, unaccounted={})\n",
+        "preserve: {} (statements={}, kept={kept}, moved={moved}, corrected={}, dropped={}, incomplete={}, unaccounted={})\n",
         if ok { "PASS" } else { "FAIL" },
-        seen.len(),
+        before_all.len(),
+        corrected.len(),
         dropped.len(),
         problems.len(),
         missing.len()
     );
     for (title, rows) in [
         (
-            "Unaccounted: restore it, or add `<id> moved <path>` or `<id> dropped <reason>` to the ledger",
+            "Unaccounted: restore it, or add `<id> moved <path>[#<anchor>]`, `<id> corrected <reason>`, or `<id> dropped <reason>` to the ledger",
             missing,
         ),
         (
-            "Incomplete move: the new text lost a name, command or number",
+            "Incomplete move: the new text lost a name, command, URL or number (or target section is missing)",
             problems,
         ),
+        ("Corrected against code/source", corrected),
         ("Dropped: confirm each reason with the owner", dropped),
     ] {
         if !rows.is_empty() {
@@ -513,7 +629,7 @@ mod tests {
             "old.md",
             "Wait 30 minutes, then run `make go`.\nOld SSH steps.\n",
         )]);
-        let after = docs(&[("new.md", "Run `make go` after the wait.\n")]);
+        let after = docs(&[("new.md", "# Go\n\nRun `make go` after the wait.\n")]);
         let read = |path: &str| after.get(path).cloned();
         let all = all_statements(&before);
         let (_, ok) = check_preserved(&before, &after, "", read).unwrap();
@@ -525,11 +641,125 @@ mod tests {
         );
         let (report, ok) = check_preserved(&before, &after, &ledger, read).unwrap();
         assert!(!ok && report.contains("lacks `30`"), "{report}");
-        let after = docs(&[("new.md", "Run `make go` once 30 minutes have passed.\n")]);
+        let after = docs(&[(
+            "new.md",
+            "# Go\n\nRun `make go` once 30 minutes have passed.\n",
+        )]);
         let (report, ok) =
             check_preserved(&before, &after, &ledger, |p| after.get(p).cloned()).unwrap();
         assert!(
             ok && report.contains("reason: replaced in March"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn corrected_verb_accounts_for_statement_separately_from_dropped() {
+        let before = docs(&[("old.md", "Run `npm run old-check` before push.\n")]);
+        let after = docs(&[("new.md", "Run `cargo test` before push.\n")]);
+        let id = all_statements(&before)[0].id();
+        let ledger = format!("- {id} corrected package.json defines cargo test\n");
+        let (report, ok) =
+            check_preserved(&before, &after, &ledger, |p| after.get(p).cloned()).unwrap();
+        assert!(ok, "{report}");
+        assert!(report.contains("corrected=1, dropped=0"), "{report}");
+        assert!(report.contains("Corrected against code/source"), "{report}");
+        assert!(
+            !report.contains("Dropped: confirm each reason with the owner"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn moved_with_anchor_checks_only_that_section_and_rejects_missing_anchor() {
+        let before = docs(&[("old.md", "Wait 30 minutes, then run `make go`.\n")]);
+        let id = all_statements(&before)[0].id();
+        let after = docs(&[(
+            "new.md",
+            "# Doc\n\n## Other\n\nUnrelated.\n\n## Go\n\nRun `make go` after 30 minutes.\n",
+        )]);
+        let read = |p: &str| after.get(p).cloned();
+
+        let wrong_section = format!("- {id} moved new.md#other\n");
+        let (report, ok) = check_preserved(&before, &after, &wrong_section, read).unwrap();
+        assert!(
+            !ok && report.contains("moved to new.md#other, which lacks"),
+            "{report}"
+        );
+
+        let missing_section = format!("- {id} moved new.md#missing\n");
+        let (report, ok) = check_preserved(&before, &after, &missing_section, read).unwrap();
+        assert!(
+            !ok && report.contains("has no `#missing` section"),
+            "{report}"
+        );
+
+        let right_section = format!("- {id} moved new.md#go\n");
+        let (report, ok) = check_preserved(&before, &after, &right_section, read).unwrap();
+        assert!(ok && report.contains("moved=1"), "{report}");
+    }
+
+    #[test]
+    fn deleting_one_duplicate_copy_is_not_absorbed_as_kept_and_counts_match_inventory() {
+        let before = docs(&[("a.md", "Same rule.\n"), ("b.md", "Same rule.\n")]);
+        let after = docs(&[("b.md", "Same rule.\n")]);
+        let inv = render_inventory(&before);
+        assert!(
+            inv.contains("inventory: 2 statements in 2 documents"),
+            "{inv}"
+        );
+
+        let (report, ok) = check_preserved(&before, &after, "", |_| None).unwrap();
+        assert!(!ok, "{report}");
+        assert!(
+            report.contains(
+                "statements=2, kept=1, moved=0, corrected=0, dropped=0, incomplete=0, unaccounted=1"
+            ),
+            "{report}"
+        );
+        assert!(report.contains("a.md:1 Same rule."), "{report}");
+    }
+
+    #[test]
+    fn deleting_a_link_or_changing_an_external_url_is_caught_while_relinking_local_passes() {
+        let before = docs(&[
+            ("a.md", "See [rules](old.md) before push.\n"),
+            ("b.md", "Read [spec](https://a.example/v1) for 2 checks.\n"),
+        ]);
+
+        // Deleting a link `[rules](old.md)` -> `rules` must fail.
+        let no_link_after = docs(&[
+            ("a.md", "See rules before push.\n"),
+            ("b.md", "Read [spec](https://a.example/v1) for 2 checks.\n"),
+        ]);
+        let (report, ok) = check_preserved(&before, &no_link_after, "", |_| None).unwrap();
+        assert!(!ok && report.contains("a.md:1"), "{report}");
+
+        // Changing an external URL must fail.
+        let changed_url_after = docs(&[
+            ("a.md", "See [rules](new/rules.md) before push.\n"),
+            ("b.md", "Read [spec](https://a.example/v2) for 2 checks.\n"),
+        ]);
+        let (report, ok) = check_preserved(&before, &changed_url_after, "", |_| None).unwrap();
+        assert!(!ok && report.contains("b.md:1"), "{report}");
+
+        // `moved` rewording that drops the external URL must fail as incomplete.
+        let b_id = all_statements(&before)
+            .into_iter()
+            .find(|s| s.doc == "b.md")
+            .unwrap()
+            .id();
+        let moved_dropped_url = docs(&[
+            ("a.md", "See [rules](new/rules.md) before push.\n"),
+            ("b.md", "Follow 2 checks in the specification.\n"),
+        ]);
+        let ledger = format!("- {b_id} moved b.md\n");
+        let (report, ok) = check_preserved(&before, &moved_dropped_url, &ledger, |p| {
+            moved_dropped_url.get(p).cloned()
+        })
+        .unwrap();
+        assert!(
+            !ok && report.contains("lacks `https://a.example/v1`"),
             "{report}"
         );
     }

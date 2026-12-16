@@ -680,3 +680,60 @@ fn rev_rejects_leading_dash_option_injection_empty_and_invalid_revisions() {
     ]);
     assert_eq!(eq_injection.status.code(), Some(2));
 }
+
+#[test]
+fn preserve_reports_newly_excluded_files_and_catches_deletions_behind_exclude_prefixes() {
+    let tmp = TempDir::new("preserve-before-config");
+    let repo = tmp.path.clone();
+    init_git_repo(&repo);
+    write_file(&repo, "AGENTS.md", "# Start\n");
+    write_file(
+        &repo,
+        "i18n/zh/guide.md",
+        "# Chinese guide\n\nKeep translation rule.\n",
+    );
+    write_file(
+        &repo,
+        "legacy/old.md",
+        "# Legacy\n\nOld deployment step 9.\n",
+    );
+    let before = commit_all(&repo, "before");
+
+    // Step 1 adds exclude_prefixes for untouched `i18n/` and untouched `legacy/`: both still exist,
+    // so `preserve` passes while reporting how many present docs were excluded.
+    write_file(
+        &repo,
+        ".jit-doc-tree.toml",
+        "exclude_prefixes = [\"i18n/\", \"legacy/\"]\n",
+    );
+    let repo_str = repo.to_str().unwrap();
+    let pass_out = run_cli(&["preserve", "--repo", repo_str, "--before", &before]);
+    let pass_stdout = String::from_utf8_lossy(&pass_out.stdout);
+    assert!(
+        pass_out.status.success(),
+        "expected preserve PASS when excluded files remain on disk, got:\n{pass_stdout}\n{}",
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    assert!(
+        pass_stdout.contains("2 present (statements skipped), 0 deleted"),
+        "{pass_stdout}"
+    );
+
+    // Deleting `legacy/old.md` after adding it to `exclude_prefixes` must still be caught by `preserve`.
+    fs::remove_file(repo.join("legacy/old.md")).unwrap();
+    let fail_out = run_cli(&["preserve", "--repo", repo_str, "--before", &before]);
+    let fail_stdout = String::from_utf8_lossy(&fail_out.stdout);
+    assert_eq!(fail_out.status.code(), Some(1), "{fail_stdout}");
+    assert!(
+        fail_stdout.contains("Old deployment step 9"),
+        "{fail_stdout}"
+    );
+    assert!(
+        fail_stdout.contains("1 present (statements skipped), 1 deleted (still checked above)"),
+        "{fail_stdout}"
+    );
+    assert!(
+        fail_stdout.contains("deleted under exclude_prefixes: legacy/old.md"),
+        "{fail_stdout}"
+    );
+}

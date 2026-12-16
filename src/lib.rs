@@ -134,6 +134,9 @@ mod tests {
         write("docs/claude.md", "# Claude only\n");
         write("src/AGENTS.md", "# Source rules\n");
         write("skills/x/SKILL.md", "# X\n");
+        write("tests/fixtures/AGENTS.md", "# Fixture rules\n");
+        write("packages/app/nested/SKILL.md", "# Not a root skill\n");
+        write("sub/README.md", "<!-- jit-unrouted -->\n# Folder index\n");
         write("docs/lost.md", "# Nobody links here\n");
         std::os::unix::fs::symlink("gone.md\n", dir.join("README.md")).unwrap();
         track_fixture(&dir);
@@ -145,7 +148,14 @@ mod tests {
             .iter()
             .map(|p| p.orphan.as_str())
             .collect();
-        assert_eq!(orphans, ["docs/lost.md"]);
+        assert_eq!(
+            orphans,
+            [
+                "docs/lost.md",
+                "packages/app/nested/SKILL.md",
+                "tests/fixtures/AGENTS.md"
+            ]
+        );
         assert!(bundle.reduced.strict_sccs.is_empty());
     }
 
