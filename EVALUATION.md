@@ -14,6 +14,19 @@ The task is to find the rollback command. Both Git revisions contain the same li
 
 To measure live agent behavior, run the same question in two fresh sessions on the paired revisions with identical model and tool settings. Record the file reads and line ranges actually returned, their bytes, and whether the final answer contains the exact rollback command. Report full-file reopens and alternate routes when they occur. Keep model token usage separate from both file bytes and estimated route tokens.
 
+### Live agent check
+
+Four fresh read-only sessions (`read_file` plus shell `grep`) tested two paired variants of the rollback question: the 9-line `ops.md` fixture above (`97` bytes) and a 911-line variant (`87,970` bytes) with `## Rollback` at lines `909–911`.
+
+| Variant | Returned file reads (line ranges) | File bytes | Alternate route | Model tokens (in / cached / out) |
+| --- | --- | ---: | --- | --- |
+| 9-line, before | `AGENTS.md` L1–5, `ops.md` L3–6 & L7–9, `rollback.md` L1–3 | 234 | `grep -n '^#' ops.md` after `#deploy` miss | 40,286 / 149,799 / 1,880 |
+| 9-line, after | `AGENTS.md` L1–6, `ops.md` L7–9, `rollback.md` L1–3 | 253 | `grep -n '^#' ops.md` to locate `#rollback` | 37,132 / 117,347 / 1,449 |
+| 911-line, before | `AGENTS.md` L1–5, `ops.md` L1–8 & L909–911, `rollback.md` L1–3 | 382 | `grep -n '^#' ops.md` (38 headings) | 40,097 / 143,553 / 1,916 |
+| 911-line, after | `AGENTS.md` L1–6, `ops.md` L909–911, `rollback.md` L1–3 | 253 | `grep -n '^#' ops.md` to locate `#rollback` | 37,096 / 118,843 / 1,437 |
+
+All four sessions returned `deployctl rollback --previous`. Shell heading search (`grep`) let the unrepaired sessions locate `## Rollback` without reopening the full 88 KB file, at the cost of one dead-end `#deploy` read, one extra turn (`7` vs `6`), and more cached/output model tokens.
+
 ## Results
 
 The December 2026 public study contains 101 runs across 100 distinct repositories. It combines 99 automated repairs with two separate agent-led rebuilds. Next.js appears in both groups. These runs used local copies of public repositories.
@@ -55,6 +68,20 @@ END {printf "%d paired documents; preferred %.0f -> %.0f; minimum %.0f -> %.0f\n
 ```
 
 Grouping section links under an index kept DeepSeek Harness's startup increase to 48 tokens (5,475 to 5,523). A 48-token startup row also opened 18 more documents in Ollama. In morluto/rea, some preferred routes now read the changelog in full, while the mean minimum read cost fell 3.9%. The JSON report gives both the preferred route's `tokens` and the cheapest satisfiable route's `minimum_read_tokens`.
+
+### Token estimator error
+
+`estimate_tokens` was compared against `tiktoken` (`o200k_base` and `cl100k_base`) on the exact source Markdown blobs of all 99 benchmark repositories (`62,980` files; `62,902` non-empty) and the `3` root-tree docs of `jit-doc-tree`. Signed error is `(estimated - actual) / actual`.
+
+| Cohort (docs) | `o200k_base` corpus / median (IQR) | `o200k_base` p95 \|err\| | `cl100k_base` corpus / median (IQR) | `cl100k_base` p95 \|err\| |
+| --- | --- | ---: | --- | ---: |
+| All 99 repos (62,980) | +44.9% / +44.1% (+33.2% to +55.6%) | 81.3% | +33.1% / +41.2% (+31.9% to +51.1%) | 65.7% |
+| ASCII ≥95% (54,228) | +35.3% / +41.8% (+32.1% to +51.5%) | 65.0% | +35.3% / +42.1% (+32.4% to +52.3%) | 66.2% |
+| Non-ASCII <95% (8,752) | +78.9% / +72.9% (+57.5% to +85.9%) | 168.0% | +27.5% / +37.5% (+28.1% to +43.5%) | 55.8% |
+| Root docs (99) | +37.6% / +42.4% (+36.1% to +49.5%) | 58.6% | +36.4% / +41.5% (+34.8% to +48.7%) | 53.3% |
+| `jit-doc-tree` (3) | +39.5% / +38.4% (9,010 vs 6,458) | 41.3% | +40.1% / +37.5% (9,010 vs 6,432) | 42.2% |
+
+The heuristic systematically overestimates BPE token counts by ~35–45% on ASCII-heavy Markdown and ~73–79% on CJK/non-ASCII text under `o200k_base` (where `ceil(bytes / 2)` overcharges merged multi-byte tokens). Relative changes stay consistent: across the archived pre-grouping repair snapshots, startup-token deltas agreed within 0.25 percentage points (`+1.12%` estimated vs `+1.03%` `o200k_base` and `+1.04%` `cl100k_base` across 99 roots; `+5.98%` vs `+5.74%` and `+5.80%` across the 50 agent roots).
 
 ### One reorganized monorepo
 
