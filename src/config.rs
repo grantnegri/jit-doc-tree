@@ -79,6 +79,7 @@ pub struct RepoConfig {
     pub exclude_prefixes: Vec<String>,
     pub unrouted_files: Vec<String>,
     pub read_in_full_files: Vec<String>,
+    pub read_only_files: Vec<String>,
     pub startup_files: Vec<String>,
     pub hub_files: Vec<String>,
     pub evidence_prefixes: Vec<String>,
@@ -99,6 +100,7 @@ impl Default for RepoConfig {
             exclude_prefixes: vec!["crates/vendor/".to_string()],
             unrouted_files: Vec::new(),
             read_in_full_files: Vec::new(),
+            read_only_files: Vec::new(),
             startup_files: Vec::new(),
             hub_files: Vec::new(),
             evidence_prefixes: Vec::new(),
@@ -165,7 +167,11 @@ pub fn matches_scope_pattern(path: &str, pattern: &str) -> bool {
     }
     if pat.contains('*') || pat.contains('?') {
         let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        let pat_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+        let mut pat_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+        // A trailing slash names a folder, as it does without a glob.
+        if pat.ends_with('/') {
+            pat_segs.extend(["**", "*"]);
+        }
         return match_glob_segments(&path_segs, &pat_segs);
     }
     path.starts_with(pat) || (!pat.ends_with('/') && path == pat.trim_end_matches('/'))
@@ -209,6 +215,11 @@ impl RepoConfig {
 
     pub fn is_read_in_full(&self, path: &str) -> bool {
         eval_rule_list(path, &self.read_in_full_files, false)
+    }
+
+    /// Generated, upstream or published files that `fix` must not write.
+    pub fn is_read_only(&self, path: &str) -> bool {
+        eval_rule_list(path, &self.read_only_files, false)
     }
 
     pub fn is_explicit_startup(&self, path: &str) -> bool {
@@ -497,6 +508,7 @@ fn apply_root_kv(
         "exclude_prefixes" => cfg.exclude_prefixes = expect_str_list(line_no, key, val)?,
         "unrouted_files" => cfg.unrouted_files = expect_str_list(line_no, key, val)?,
         "read_in_full_files" => cfg.read_in_full_files = expect_str_list(line_no, key, val)?,
+        "read_only_files" => cfg.read_only_files = expect_str_list(line_no, key, val)?,
         "startup_files" => cfg.startup_files = expect_str_list(line_no, key, val)?,
         "hub_files" => cfg.hub_files = expect_str_list(line_no, key, val)?,
         "evidence_prefixes" => cfg.evidence_prefixes = expect_str_list(line_no, key, val)?,

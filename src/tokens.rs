@@ -250,9 +250,48 @@ fn strip_custom_heading_id(heading: &str) -> (&str, Option<String>) {
     (trimmed, None)
 }
 
+/// Drop `_emphasis_` markers and keep underscores inside words.
+fn strip_underscore_emphasis(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut drop = vec![false; chars.len()];
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '_' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && chars[i] == '_' {
+            i += 1;
+        }
+        let before = start.checked_sub(1).map(|p| chars[p]);
+        let after = chars.get(i).copied();
+        let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        let space = |c: Option<char>| c.is_none_or(char::is_whitespace);
+        if !word(after) && !space(before) {
+            if let Some(at) = open.iter().rposition(|&(_, len)| len == i - start) {
+                let (from, len) = open[at];
+                open.truncate(at);
+                drop[from..from + len].fill(true);
+                drop[start..i].fill(true);
+                continue;
+            }
+        }
+        if !word(before) && !space(after) {
+            open.push((start, i - start));
+        }
+    }
+    chars
+        .into_iter()
+        .zip(drop)
+        .filter_map(|(c, gone)| (!gone).then_some(c))
+        .collect()
+}
+
 fn strip_md_links_and_stars(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let chars: Vec<char> = s.chars().collect();
+    let chars: Vec<char> = strip_underscore_emphasis(s).chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
         if chars[i] == '[' {
@@ -464,6 +503,21 @@ pub struct MarkdownLine {
     pub annotation: Option<String>,
 }
 
+fn comment_closes_in_paragraph(line: &str, following: &[&str]) -> bool {
+    parse_atx_heading(line).is_none()
+        && following
+            .iter()
+            .take_while(|next| {
+                let next = next.trim_start();
+                !next.is_empty()
+                    && !next.starts_with(['|', '>'])
+                    && !is_bullet_line(next)
+                    && parse_atx_heading(next).is_none()
+                    && fence_marker(next).is_none()
+            })
+            .any(|next| next.contains("-->"))
+}
+
 pub fn markdown_lines(content: &str) -> Vec<MarkdownLine> {
     let raw_lines: Vec<&str> = content.lines().collect();
     let mut fence = None;
@@ -524,6 +578,14 @@ pub fn markdown_lines(content: &str) -> Vec<MarkdownLine> {
                     break;
                 };
                 text.push_str(&line[pos..start]);
+                // Mid-text, a comment must close in its own paragraph; otherwise GitHub shows `<!--` as text.
+                if !line[..start].trim().is_empty()
+                    && !line[start + 4..].contains("-->")
+                    && !comment_closes_in_paragraph(line, &raw_lines[idx + 1..])
+                {
+                    text.push_str(&line[start..]);
+                    break;
+                }
                 if let Some(end) = line[start + 4..].find("-->") {
                     let end = start + 4 + end + 3;
                     if line[..start].trim().is_empty() && line[end..].trim().is_empty() {
@@ -655,10 +717,7 @@ fn is_routing_line_at(visible: &[MarkdownLine], idx: usize) -> bool {
     {
         return true;
     }
-    if idx > 0 && is_wrapped_bullet_continuation(&visible[idx - 1].text, cur) {
-        return true;
-    }
-    false
+    idx > 0 && is_wrapped_bullet_continuation(&visible[idx - 1].text, cur)
 }
 
 pub fn parse_doc_metrics(content: &str) -> DocMetrics {

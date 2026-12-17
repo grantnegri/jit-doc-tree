@@ -211,8 +211,7 @@ pub fn reduce_and_plan(
             }
         }
         for &u in topo.iter().rev() {
-            for idx in 0..dag_out_edge_idx[u].len() {
-                let v = dag_out_edge_idx[u][idx].0;
+            for &(v, _) in &dag_out_edge_idx[u] {
                 if u != v {
                     or_bitset_rows(&mut reach, u, v);
                 }
@@ -295,8 +294,7 @@ pub fn reduce_and_plan(
         row[i >> 6] |= 1u64 << (i & 63);
     }
     for &u in dag_topo.iter().rev() {
-        for idx in 0..dag_out_edge_idx[u].len() {
-            let v = dag_out_edge_idx[u][idx].0;
+        for &(v, _) in &dag_out_edge_idx[u] {
             if u != v {
                 or_bitset_rows(&mut reach, u, v);
             }
@@ -323,10 +321,8 @@ pub fn reduce_and_plan(
             for k in (0..outs.len() - 1).rev() {
                 let w = outs[k + 1].0;
                 let (head, tail) = suffix_or.split_at_mut(k + 1);
-                for ((dst, &prev), &src) in head[k]
-                    .iter_mut()
-                    .zip(tail[0].iter())
-                    .zip(reach[w].iter())
+                for ((dst, &prev), &src) in
+                    head[k].iter_mut().zip(tail[0].iter()).zip(reach[w].iter())
                 {
                     *dst = prev | src;
                 }
@@ -503,20 +499,60 @@ pub fn recommended_router_for(path: &str, repo: &ParsedRepo) -> String {
         .unwrap_or_else(|| repo.root_doc.clone())
 }
 
+/// The recommended router when a reader can get to it, else the root: a row in an orphan routes nobody.
+fn reachable_router_for(path: &str, repo: &ParsedRepo, compiled: &CompiledGraph) -> String {
+    let router = recommended_router_for(path, repo);
+    let usable = compiled.paths.get(&router).is_some_and(|p| p.reachable)
+        || (repo.config.is_declared_subsystem_router(&router)
+            && declared_router_chain_reaches_root(&router, repo, compiled));
+    if usable {
+        router
+    } else {
+        repo.root_doc.clone()
+    }
+}
+
 fn compute_fat_hub_bypasses(repo: &ParsedRepo, compiled: &CompiledGraph) -> Vec<FatHubBypass> {
+    let is_fat = |doc: &str, cost: usize| {
+        let node = &repo.docs[doc];
+        !node.read_in_full
+            && !matches!(node.role, DocRole::Root | DocRole::Hub)
+            && cost > compiled.fat_hub_threshold
+    };
+    // Documents a reader gets to, and reads whole, without passing a fat hub.
+    let cheap: HashSet<&str> = compiled
+        .paths
+        .values()
+        .filter(|p| p.reachable && !is_fat(&p.target, transit_cost(&repo.docs[&p.target])))
+        .filter(|p| {
+            p.hops.iter().all(|hop| {
+                !is_fat(
+                    &hop.to,
+                    target_read_cost(&repo.docs[&hop.to], &hop.read_mode),
+                )
+            })
+        })
+        .map(|p| p.target.as_str())
+        .collect();
+    let has_cheap_route: HashSet<&str> = repo
+        .edges
+        .iter()
+        .filter(|e| cheap.contains(e.from.as_str()) && repo.docs[&e.from].role != DocRole::Evidence)
+        .map(|e| e.to.as_str())
+        .collect();
     let mut children_by_hub: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     for p in compiled.paths.values() {
-        if !p.reachable {
+        if !p.reachable
+            || repo.docs[&p.target].intentionally_unrouted
+            || has_cheap_route.contains(p.target.as_str())
+        {
             continue;
         }
         // Check every intermediate hop strictly between root and target, weighted by read scope.
         for hop in p.hops.iter().take(p.hops.len().saturating_sub(1)) {
             let hub_node = &repo.docs[&hop.to];
             let hop_cost = target_read_cost(hub_node, &hop.read_mode);
-            if !hub_node.read_in_full
-                && !matches!(hub_node.role, DocRole::Root | DocRole::Hub)
-                && hop_cost > compiled.fat_hub_threshold
-            {
+            if is_fat(&hop.to, hop_cost) {
                 let child_map = children_by_hub.entry(hop.to.clone()).or_default();
                 let entry = child_map.entry(p.target.clone()).or_insert(0);
                 *entry = (*entry).max(hop_cost);
@@ -527,7 +563,7 @@ fn compute_fat_hub_bypasses(repo: &ParsedRepo, compiled: &CompiledGraph) -> Vec<
     let mut out = Vec::new();
     for (hub, child_costs) in children_by_hub {
         let hub_node = &repo.docs[&hub];
-        let router = recommended_router_for(&hub, repo);
+        let router = reachable_router_for(&hub, repo, compiled);
         let router_tokens = repo
             .docs
             .get(&router)
@@ -645,20 +681,9 @@ fn compute_orphan_plan(repo: &ParsedRepo, compiled: &CompiledGraph) -> Vec<Orpha
             if node.intentionally_unrouted {
                 continue;
             }
-            let router = recommended_router_for(&p.target, repo);
-            let use_router = compiled
-                .paths
-                .get(&router)
-                .is_some_and(|path| path.reachable)
-                || (repo.config.is_declared_subsystem_router(&router)
-                    && declared_router_chain_reaches_root(&router, repo, compiled));
             out.push(OrphanWirePlan {
                 orphan: p.target.clone(),
-                recommended_router: if use_router {
-                    router
-                } else {
-                    repo.root_doc.clone()
-                },
+                recommended_router: reachable_router_for(&p.target, repo, compiled),
                 subsystem: node.subsystem.clone(),
                 full_tokens: node.metrics.full_tokens,
             });
@@ -873,6 +898,8 @@ mod tests {
             dead_links: Vec::new(),
             dead_anchors: Vec::new(),
             directive_errors: Vec::new(),
+            notes: Vec::new(),
+            code_mentions: BTreeMap::new(),
         };
         let raw_adj = build_adjacency(&repo.edges, false);
         let idom = immediate_dominators("AGENTS.md", &raw_adj);
@@ -944,6 +971,8 @@ mod tests {
                 dead_links: Vec::new(),
                 dead_anchors: Vec::new(),
                 directive_errors: Vec::new(),
+                notes: Vec::new(),
+                code_mentions: BTreeMap::new(),
             };
             let raw_adj = build_adjacency(&repo.edges, false);
             let idom = immediate_dominators("AGENTS.md", &raw_adj);
@@ -1075,6 +1104,8 @@ mod tests {
             dead_links: Vec::new(),
             dead_anchors: Vec::new(),
             directive_errors: Vec::new(),
+            notes: Vec::new(),
+            code_mentions: BTreeMap::new(),
         };
 
         let start = Instant::now();
@@ -1099,7 +1130,10 @@ mod tests {
     #[test]
     fn recommended_router_for_skips_intentionally_unrouted_candidates() {
         let mut docs = BTreeMap::new();
-        docs.insert("AGENTS.md".into(), mk_doc("AGENTS.md", DocRole::Root, "# Root\n"));
+        docs.insert(
+            "AGENTS.md".into(),
+            mk_doc("AGENTS.md", DocRole::Root, "# Root\n"),
+        );
         let mut unrouted = mk_doc("docs/README.md", DocRole::Hub, "# Index\n");
         unrouted.intentionally_unrouted = true;
         docs.insert("docs/README.md".into(), unrouted);
@@ -1117,6 +1151,8 @@ mod tests {
             dead_links: Vec::new(),
             dead_anchors: Vec::new(),
             directive_errors: Vec::new(),
+            notes: Vec::new(),
+            code_mentions: BTreeMap::new(),
         };
         assert_eq!(recommended_router_for("docs/orphan.md", &repo), "AGENTS.md");
     }

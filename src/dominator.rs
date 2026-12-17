@@ -40,7 +40,10 @@ pub fn tarjan_sccs(
     let mut call_stack: Vec<(usize, usize)> = Vec::new();
     let mut sccs: Vec<Vec<String>> = Vec::new();
 
-    for start in nodes.iter().filter_map(|name| idx_of.get(name.as_str()).copied()) {
+    for start in nodes
+        .iter()
+        .filter_map(|name| idx_of.get(name.as_str()).copied())
+    {
         if indices[start].is_some() {
             continue;
         }
@@ -249,7 +252,9 @@ mod tests {
             let cur = format!("node_{i:05}");
             nodes.insert(cur.clone());
             if i + 1 < n {
-                adj.entry(cur).or_default().insert(format!("node_{:05}", i + 1));
+                adj.entry(cur)
+                    .or_default()
+                    .insert(format!("node_{:05}", i + 1));
             }
         }
         let sccs = tarjan_sccs(&nodes, &adj);

@@ -21,7 +21,7 @@ base=$(git rev-parse HEAD)
 scripts/jit-doc-tree inventory --repo . --out "$audit/inventory.txt"
 ```
 
-The inventory gives every sentence, table row and code line an ID, then lists what several documents repeat or name. Read all of it when the scoped corpus is manageable (up to a few thousand statements). When tens of thousands of statements remain in scope, read every startup and instruction file line by line, inspect the complete `repeated word for word` and `named in more than one document` sections, and sample representative domain guides. It includes Cursor rules (`.mdc`). Compare the files that different agent clients load, such as `AGENTS.md`, `CLAUDE.md` and Cursor rules, line by line: each client sees only its own, so nobody notices when they disagree.
+The inventory gives every sentence, table row and code line an ID, then lists what several documents repeat or name. Read all of it when you can do so in the working session. When you cannot, read every startup and instruction file line by line, inspect the complete `repeated word for word` and `named in more than one document` sections, and sample representative domain guides. It includes Cursor rules (`.mdc`). Compare the files that different agent clients load, such as `AGENTS.md`, `CLAUDE.md` and Cursor rules, line by line: each client sees only its own, so nobody notices when they disagree.
 
 ## 2. Find out what is true
 

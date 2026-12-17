@@ -6,7 +6,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use crate::config::{DEFAULT_CONFIG_FILE, ManifestRule, RepoConfig, parse_repo_config};
+use crate::config::{
+    DEFAULT_CONFIG_FILE, ManifestRule, RepoConfig, matches_scope_pattern, parse_repo_config,
+};
 use crate::git_tree::GitTree;
 use crate::guard::{DocRole, GuardExpr, ReadMode, guard_slug, parse_guard_dsl};
 use crate::json_min::parse_json;
@@ -118,6 +120,10 @@ pub struct ParsedRepo {
     pub dead_links: Vec<DeadTarget>,
     pub dead_anchors: Vec<DeadTarget>,
     pub directive_errors: Vec<ParseErrorNote>,
+    /// Findings to review that do not fail `validate`.
+    pub notes: Vec<String>,
+    /// Documents named in a code span, with the first place that names each.
+    pub code_mentions: BTreeMap<String, (String, usize)>,
 }
 
 pub fn discover_tracked_markdown(repo_root: &Path) -> Result<BTreeSet<String>, String> {
@@ -301,6 +307,15 @@ impl RepoSource {
         }
     }
 
+    fn is_in_uninitialized_submodule(&self, rel_path: &str) -> bool {
+        match self {
+            Self::Worktree {
+                uninit_submodules, ..
+            } => path_in_prefix_list(rel_path, uninit_submodules),
+            Self::GitRev(_) => false,
+        }
+    }
+
     fn read_optional_file(&self, rel_path: &str) -> Option<String> {
         match self {
             Self::Worktree { root, .. } => fs::read_to_string(root.join(rel_path)).ok(),
@@ -309,7 +324,9 @@ impl RepoSource {
     }
 }
 
-fn deduplicate_symlink_aliases<K: Ord>(entries: Vec<(String, String, K, bool)>) -> BTreeMap<String, String> {
+fn deduplicate_symlink_aliases<K: Ord>(
+    entries: Vec<(String, String, K, bool)>,
+) -> BTreeMap<String, String> {
     let mut groups: BTreeMap<K, Vec<(String, bool)>> = BTreeMap::new();
     let mut texts: BTreeMap<String, String> = BTreeMap::new();
     for (path, text, key, is_sym) in entries {
@@ -350,7 +367,10 @@ pub fn read_documents(
                 .filter(|p| is_rule(p)),
         );
         let mut entries = Vec::new();
-        for path in paths.into_iter().filter(|path| repo_root.join(path).is_file()) {
+        for path in paths
+            .into_iter()
+            .filter(|path| repo_root.join(path).is_file())
+        {
             let abs = repo_root.join(&path);
             let text = fs::read(&abs)
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
@@ -416,9 +436,14 @@ pub fn read_preserve_before_documents(
         &["ls-tree", "-r", "-z", "--name-only", before_rev],
     )
     .into_iter()
-    .filter(|p| p.ends_with(".mdc") && before_config.is_active_doc_path(p))
+    .filter(|p| {
+        p.ends_with(".mdc")
+            && (before_config.is_active_doc_path(p) || current_config.is_active_doc_path(p))
+    })
     .collect();
-    let mut before_paths = before_tree.tracked_markdown(|p| before_config.is_active_doc_path(p));
+    let in_either =
+        |p: &str| before_config.is_active_doc_path(p) || current_config.is_active_doc_path(p);
+    let mut before_paths = before_tree.tracked_markdown(in_either);
     before_paths.extend(before_rules);
 
     let mut to_read = Vec::new();
@@ -497,6 +522,39 @@ fn git_paths(repo_root: &Path, args: &[&str]) -> Vec<String> {
 }
 
 /// The configuration named on the command line, or the repository's own.
+/// What the configuration and the inventory leave out without saying so.
+pub fn scope_notes(repo_root: &Path, rev: Option<&str>, config: &RepoConfig) -> Vec<String> {
+    let files = match rev {
+        Some(rev) => git_paths(repo_root, &["ls-tree", "-r", "-z", "--name-only", rev]),
+        None => git_paths(repo_root, &["ls-files", "-z"]),
+    };
+    let mut notes = Vec::new();
+    if files.is_empty() {
+        return notes;
+    }
+    for (key, patterns) in [
+        ("exclude_prefixes", &config.exclude_prefixes),
+        ("unrouted_files", &config.unrouted_files),
+        ("read_in_full_files", &config.read_in_full_files),
+        ("read_only_files", &config.read_only_files),
+        ("startup_files", &config.startup_files),
+        ("sealed_prefixes", &config.sealed_prefixes),
+    ] {
+        // Built-in defaults are not the owner's mistake.
+        for pattern in patterns.iter().filter(|_| config.has_explicit_config) {
+            let bare = pattern.trim().trim_start_matches('!');
+            if !files.iter().any(|file| matches_scope_pattern(file, bare)) {
+                notes.push(format!("{key}: `{pattern}` matches no tracked file"));
+            }
+        }
+    }
+    let mdx = files.iter().filter(|file| file.ends_with(".mdx")).count();
+    if mdx > 0 {
+        notes.push(format!("{mdx} .mdx files are not analyzed"));
+    }
+    notes
+}
+
 pub fn load_config(repo_root: &Path, explicit: Option<&Path>) -> Result<RepoConfig, String> {
     load_config_for_source(
         explicit,
@@ -566,7 +624,7 @@ pub fn is_client_instruction_file(path: &str, root_doc: &str, config: &RepoConfi
     }
     matches!(
         path.rsplit('/').next(),
-        Some("AGENTS.md" | "AGENTS.override.md" | "CLAUDE.md" | "GEMINI.md")
+        Some("AGENTS.md" | "AGENTS.override.md" | "CLAUDE.md" | "GEMINI.md" | "QWEN.md")
     )
 }
 
@@ -583,25 +641,50 @@ fn is_client_loaded(path: &str, root_doc: &str, config: &RepoConfig) -> bool {
     }
     matches!(
         path.rsplit('/').next(),
-        Some("AGENTS.md" | "AGENTS.override.md" | "CLAUDE.md" | "GEMINI.md")
+        Some("AGENTS.md" | "AGENTS.override.md" | "CLAUDE.md" | "GEMINI.md" | "QWEN.md")
     )
 }
 
-/// `@path` lines, which Claude Code and Gemini replace with the named file. Returns (line, path as written).
-fn imports(content: &str) -> Vec<(usize, String)> {
-    markdown_lines(content)
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, row)| {
-            let line = row.text.trim().trim_start_matches("- ");
-            let path = line.strip_prefix('@')?;
-            (path.ends_with(".md") && !path.contains(char::is_whitespace))
-                .then(|| (index + 1, path.to_string()))
-        })
-        .collect()
+struct Import {
+    line: usize,
+    path: String,
+    /// Alone on its line or explicitly relative, so a missing file is a defect and not a mention.
+    certain: bool,
 }
 
+/// `@path` references outside code, which Claude Code and Gemini replace with the named file.
+fn imports(content: &str) -> Vec<Import> {
+    let mut out = Vec::new();
+    for (index, row) in markdown_lines(content).into_iter().enumerate() {
+        let text = row.text.as_str();
+        let spans = inline_code_spans(text);
+        for (at, _) in text.match_indices('@') {
+            let opens = text[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| c.is_whitespace() || c == '(');
+            if !opens || in_spans(at, &spans) {
+                continue;
+            }
+            let word = text[at + 1..].split_whitespace().next().unwrap_or("");
+            let path = word.trim_end_matches(['.', ',', ';', ':', ')', '"', '\'']);
+            if !path.ends_with(".md") || path.starts_with(['~', '/']) {
+                continue;
+            }
+            let alone = text.trim().trim_start_matches("- ") == format!("@{path}");
+            out.push(Import {
+                line: index + 1,
+                path: path.to_string(),
+                certain: alone || path.starts_with("./") || path.starts_with("../"),
+            });
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn push_client_loads(
+    repo_root: &Path,
     root_doc: &str,
     config: &RepoConfig,
     repo_source: &RepoSource,
@@ -639,26 +722,29 @@ fn push_client_loads(
             1,
             format!("{path} is loaded by the agent client"),
         );
-        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
-        for (line, raw_target) in contents
+        for import in contents
             .get(path)
             .into_iter()
             .flat_map(|text| imports(text))
         {
-            if raw_target.starts_with('~') {
-                continue;
-            }
-            let target = normalize_rel(&format!("{folder}/{raw_target}"));
-            let target = target.trim_start_matches('/');
-            if docs.contains_key(target) {
-                add(path, target, line, format!("import of {target}"));
-            } else if !repo_source.repo_target_exists(target) {
+            let target =
+                resolve_local_target(repo_root, path, &import.path).map(|target| target.rel_path);
+            let (resolved, reason) = match target {
+                Some(target) if docs.contains_key(&target) => {
+                    add(path, &target, import.line, format!("import of {target}"));
+                    continue;
+                }
+                Some(target) if repo_source.repo_target_exists(&target) => continue,
+                Some(target) => (target, "Imported file does not exist"),
+                None => (import.path.clone(), "Import leaves the repository"),
+            };
+            if import.certain {
                 dead_links.push(DeadTarget {
                     from: path.clone(),
-                    line,
-                    raw_target: format!("@{raw_target}"),
-                    resolved: target.to_string(),
-                    reason: "Imported file does not exist".to_string(),
+                    line: import.line,
+                    raw_target: format!("@{}", import.path),
+                    resolved,
+                    reason: reason.to_string(),
                     sealed_source: docs[path].sealed_evidence,
                 });
             }
@@ -882,6 +968,9 @@ fn parse_repo_with_source(
     let mut dead_links = Vec::new();
     let mut dead_anchors = Vec::new();
     let mut directive_errors = Vec::new();
+    let mut notes = Vec::new();
+    let mut code_mentions = BTreeMap::new();
+    let mut unverified_links = 0usize;
     let mut edge_id = 0usize;
 
     let skill_roots = collect_skill_roots_for_source(
@@ -926,6 +1015,7 @@ fn parse_repo_with_source(
             .collect();
         let mut current_heading = "top";
         let mut route_table_task = None;
+        let mut unrecognized_table = None;
 
         let resolved_ctx = TargetResolveCtx {
             repo_root,
@@ -941,10 +1031,31 @@ fn parse_repo_with_source(
             let trimmed = line.trim_start();
             if !trimmed.contains('|') {
                 route_table_task = None;
+                unrecognized_table = None;
             } else if is_table_separator(trimmed) {
-                route_table_task = line_idx
+                let header = line_idx
                     .checked_sub(1)
-                    .and_then(|previous| route_task_column(&visible[previous].text));
+                    .map_or("", |i| visible[i].text.trim());
+                route_table_task = route_columns(header).map(|(task, _)| task);
+                unrecognized_table = (matches!(docs[source].role, DocRole::Root | DocRole::Hub)
+                    && is_unrecognized_route_header(header))
+                .then_some(header);
+            }
+            for (start, end) in inline_code_spans(line) {
+                let named = line[start..end].trim_matches(['`', ' ']);
+                if !named.ends_with(".md") || named.contains(char::is_whitespace) {
+                    continue;
+                }
+                let beside = resolve_local_target(repo_root, source, named).map(|t| t.rel_path);
+                if let Some(doc) = beside
+                    .into_iter()
+                    .chain([normalize_rel(named)])
+                    .find(|path| path != source && docs.contains_key(path))
+                {
+                    code_mentions
+                        .entry(doc)
+                        .or_insert_with(|| (source.clone(), line_no));
+                }
             }
             if let Some(heading) = headings.get(&line_no) {
                 current_heading = heading;
@@ -1042,7 +1153,9 @@ fn parse_repo_with_source(
                 line_idx
                     .checked_sub(1)
                     .map(|prev_idx| visible[prev_idx].text.trim_start())
-                    .filter(|prev| (prev.starts_with("- ") || prev.starts_with("* ")) && !prev.contains("]("))
+                    .filter(|prev| {
+                        (prev.starts_with("- ") || prev.starts_with("* ")) && !prev.contains("](")
+                    })
             } else {
                 None
             };
@@ -1124,6 +1237,11 @@ fn parse_repo_with_source(
                         });
                         continue;
                     }
+                    if let Some(header) = unrecognized_table.take() {
+                        notes.push(format!(
+                            "{source}:{line_no}: the table `{header}` links to guides, but no header names a question, so its rows count as prose links; title that column `Task`, `Question` or `When ...` if it routes"
+                        ));
+                    }
                     let (kind, guard, ctx_label) = if let Some(task_column) = route_table_task {
                         let label = link.label.trim();
                         let task = table_cells(trimmed)
@@ -1179,6 +1297,9 @@ fn parse_repo_with_source(
                                 || repo_source.repo_target_exists(&format!("{}.mdx", res.rel_path))
                         }
                     };
+                    if target_exists && repo_source.is_in_uninitialized_submodule(&res.rel_path) {
+                        unverified_links += 1;
+                    }
                     if !target_exists {
                         dead_links.push(DeadTarget {
                             from: source.clone(),
@@ -1210,6 +1331,7 @@ fn parse_repo_with_source(
 
     // 4. Files the agent client loads without a link.
     push_client_loads(
+        repo_root,
         root_doc,
         &config,
         &repo_source,
@@ -1219,6 +1341,23 @@ fn parse_repo_with_source(
         &mut dead_links,
         &mut edge_id,
     );
+
+    if unverified_links > 0 {
+        notes.push(format!(
+            "{unverified_links} links into uninitialized submodules were not checked; run `git submodule update --init` to check them"
+        ));
+    }
+    for edge in &edges {
+        if let Some(anchor) = &edge.anchor
+            && !is_github_line_anchor(anchor)
+            && !docs[&edge.to].metrics.anchors.contains(anchor)
+        {
+            notes.push(format!(
+                "{}:{}: `{}#{anchor}` matches its heading only when case is ignored; some renderers do not",
+                edge.from, edge.line, edge.to
+            ));
+        }
+    }
 
     skills.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
     edges.sort_by(|a, b| {
@@ -1242,6 +1381,8 @@ fn parse_repo_with_source(
         dead_links,
         dead_anchors,
         directive_errors,
+        notes,
+        code_mentions,
     })
 }
 
@@ -2772,7 +2913,8 @@ pub(crate) fn is_table_separator(line: &str) -> bool {
         })
 }
 
-pub(crate) const DESTINATION_HEADERS: &[&str] = &[
+/// Headers of a column that names something to read.
+const READING_HEADERS: &[&str] = &[
     "read",
     "read first",
     "read next",
@@ -2782,6 +2924,14 @@ pub(crate) const DESTINATION_HEADERS: &[&str] = &[
     "doc",
     "destination",
     "staff entry",
+    "local docs",
+    "skill",
+    "skills",
+    "target",
+];
+
+/// Headers that also title plain inventories such as `| Path | Purpose |`.
+const LOCATION_HEADERS: &[&str] = &[
     "path",
     "file",
     "link",
@@ -2789,41 +2939,76 @@ pub(crate) const DESTINATION_HEADERS: &[&str] = &[
     "entry",
     "reference",
     "where",
-    "local docs",
-    "skill",
-    "skills",
-    "target",
 ];
 
-pub(crate) fn route_task_column(header: &str) -> Option<usize> {
+fn header_cells(header: &str) -> Vec<String> {
+    table_cells(header)
+        .map(|cell| {
+            strip_md_links_and_code(cell)
+                .to_ascii_lowercase()
+                .trim_end_matches(['.', '…', ':', '?'])
+                .trim()
+                .to_string()
+        })
+        .collect()
+}
+
+/// A header that asks what the reader is doing, so its cells can choose a destination.
+fn is_question_header(cell: &str) -> bool {
+    matches!(
+        cell,
+        "task" | "question" | "for" | "topic" | "when" | "use for" | "read when" | "use when"
+    ) || ["when ", "read when ", "use when ", "if you", "your change"]
+        .iter()
+        .any(|lead| cell.starts_with(lead))
+}
+
+fn is_reading_header(cell: &str) -> bool {
+    !is_question_header(cell)
+        && (READING_HEADERS.contains(&cell)
+            || cell.split_whitespace().next_back().is_some_and(|word| {
+                matches!(
+                    word,
+                    "reading" | "guide" | "guides" | "docs" | "documentation"
+                )
+            }))
+}
+
+/// A header that describes the row. It routes only beside a column that names something to read.
+fn is_description_header(cell: &str) -> bool {
+    matches!(cell, "purpose" | "directory" | "area" | "domain" | "scope")
+}
+
+/// The question and destination columns of a route table's header.
+pub(crate) fn route_columns(header: &str) -> Option<(usize, usize)> {
     if !header.contains('|') {
         return None;
     }
-    let columns: Vec<_> = table_cells(header)
-        .map(|cell| strip_md_links_and_code(cell).to_ascii_lowercase())
-        .collect();
-    let has_destination = columns
-        .iter()
-        .any(|cell| DESTINATION_HEADERS.contains(&cell.as_str()));
-    if !has_destination {
-        return None;
+    let cells = header_cells(header);
+    let reading = cells.iter().position(|cell| is_reading_header(cell));
+    if let Some(task) = cells.iter().position(|cell| is_question_header(cell)) {
+        let location = || {
+            cells
+                .iter()
+                .position(|c| LOCATION_HEADERS.contains(&c.as_str()))
+        };
+        return Some((task, reading.or_else(location)?));
     }
-    columns.iter().position(|cell| {
-        matches!(
-            cell.as_str(),
-            "task"
-                | "question"
-                | "for"
-                | "purpose"
-                | "topic"
-                | "when"
-                | "use for"
-                | "directory"
-                | "area"
-                | "domain"
-                | "scope"
-        )
-    })
+    Some((
+        cells.iter().position(|cell| is_description_header(cell))?,
+        reading?,
+    ))
+}
+
+/// A table that names destinations under a question header the parser does not know.
+fn is_unrecognized_route_header(header: &str) -> bool {
+    let cells = header_cells(header);
+    cells
+        .iter()
+        .any(|c| is_reading_header(c) || LOCATION_HEADERS.contains(&c.as_str()))
+        && !cells
+            .iter()
+            .any(|c| is_question_header(c) || is_description_header(c))
 }
 
 fn clean_routing_label(line: &str, fallback: &str) -> String {
@@ -2940,11 +3125,12 @@ mod tests {
     }
 
     #[test]
-    fn parser_supports_expanded_headers_qwen_omp_skills_wrapped_bullets_case_anchors_and_tests_docs() {
-        assert_ne!(route_task_column("| Directory | Local docs |"), None);
-        assert_ne!(route_task_column("| Area | Skill |"), None);
-        assert_ne!(route_task_column("| Domain | Target |"), None);
-        assert_ne!(route_task_column("| Scope | Guide |"), None);
+    fn parser_supports_expanded_headers_qwen_omp_skills_wrapped_bullets_case_anchors_and_tests_docs()
+     {
+        assert_ne!(route_columns("| Directory | Local docs |"), None);
+        assert_ne!(route_columns("| Area | Skill |"), None);
+        assert_ne!(route_columns("| Domain | Target |"), None);
+        assert_ne!(route_columns("| Scope | Guide |"), None);
 
         assert!(is_standard_skill_file(".qwen/skills/foo/SKILL.md"));
         assert!(is_standard_skill_file(".omp/skills/bar/SKILL.md"));
@@ -2983,10 +3169,9 @@ mod tests {
         let parsed = parse_repo(&root, "AGENTS.md").unwrap();
         assert!(parsed.dead_anchors.is_empty(), "{:?}", parsed.dead_anchors);
         assert!(
-            parsed
-                .edges
-                .iter()
-                .any(|e| e.from == "AGENTS.md" && e.to == "docs/auth.md" && e.kind == EdgeKind::RouteList),
+            parsed.edges.iter().any(|e| e.from == "AGENTS.md"
+                && e.to == "docs/auth.md"
+                && e.kind == EdgeKind::RouteList),
             "{:?}",
             parsed.edges
         );

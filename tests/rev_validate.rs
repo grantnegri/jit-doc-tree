@@ -510,18 +510,17 @@ fn rev_catches_broken_commit_even_when_working_tree_fixes_it_on_disk() {
     ]);
     assert_eq!(rev_broken.status.code(), Some(1));
     let stdout = String::from_utf8_lossy(&rev_broken.stdout);
-    let stderr = String::from_utf8_lossy(&rev_broken.stderr);
     assert!(stdout.starts_with("validate: FAIL"), "stdout={stdout}");
-    assert!(stderr.contains("src/missing.rs"), "stderr={stderr}");
-    assert!(stderr.contains("scripts/missing.py"), "stderr={stderr}");
-    assert!(stderr.contains("docs/missing.md"), "stderr={stderr}");
+    assert!(stdout.contains("src/missing.rs"), "stdout={stdout}");
+    assert!(stdout.contains("scripts/missing.py"), "stdout={stdout}");
+    assert!(stdout.contains("docs/missing.md"), "stdout={stdout}");
     assert!(
-        stderr.contains("docs/guide.md#absent-section"),
-        "stderr={stderr}"
+        stdout.contains("docs/guide.md#absent-section"),
+        "stdout={stdout}"
     );
     assert!(
-        stderr.contains("research/docs/missing_evidence.md"),
-        "stderr={stderr}"
+        stdout.contains("research/docs/missing_evidence.md"),
+        "stdout={stdout}"
     );
 }
 
@@ -715,7 +714,8 @@ fn preserve_reports_newly_excluded_files_and_catches_deletions_behind_exclude_pr
         String::from_utf8_lossy(&pass_out.stderr)
     );
     assert!(
-        pass_stdout.contains("2 present (statements skipped), 0 deleted"),
+        pass_stdout
+            .contains("2 files still present (their statements were not checked), 0 deleted"),
         "{pass_stdout}"
     );
 
@@ -729,7 +729,7 @@ fn preserve_reports_newly_excluded_files_and_catches_deletions_behind_exclude_pr
         "{fail_stdout}"
     );
     assert!(
-        fail_stdout.contains("1 present (statements skipped), 1 deleted (still checked above)"),
+        fail_stdout.contains("1 files still present (their statements were not checked), 1 deleted files (checked above)"),
         "{fail_stdout}"
     );
     assert!(

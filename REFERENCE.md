@@ -109,14 +109,14 @@ jit-doc-tree fix --repo . --root AGENTS.md --apply   # write them; rolls back if
 
 | Subcommand | Purpose | Default `--format` |
 | --- | --- | --- |
-| `validate` | Gate reachability, scope visibility, links, anchors, directives, SCC cycles, and instruction byte budgets (exits `0` on pass, `1` on findings, `2` on usage error) | Human summary (or `--json`) |
+| `validate` | Gate reachability, scope visibility, links, anchors, directives, SCC cycles, and instruction byte budgets (exits `0` on pass, `1` on findings, `2` on usage error). Findings follow the summary on stdout, or go to stderr with `--json`. `Note:` lines name things to review that do not fail the check: an unrecognized route-table header, an anchor that matches only when case is ignored, a config pattern that matches no tracked file, links into uninitialized submodules, and unanalyzed `.mdx` files | Human summary (or `--json`) |
 | `compile` | Compile representative scoped routes, guard predicates, and cumulative transit token costs per document | `json` (`markdown` supported) |
 | `reduce` | Compute DAG transitive reduction, immediate dominators, fat-hub candidates, and `orphan_plan` | `json` (`markdown` supported) |
 | `graph` | Render the documentation routing graph for visualization | `mermaid` (`dot`, `json` supported) |
 | `report` | Print Markdown summary and optionally write full JSON (`--out-json`) and Mermaid (`--out-mermaid`) artifacts | `markdown` |
 | `inventory` | List every sentence, table row and code line of the Markdown files and Cursor rules (`.mdc`) with a stable ID, then what several documents repeat word for word or name in code spans | Plain text |
-| `preserve` | Compare the documents with `--before REV` (default `HEAD`): exits `1` until each earlier statement copy is present (tracking multiplicity, link presence and external URLs) or listed in `--ledger` as `<id> moved <path>[#<anchor>]`, `<id> corrected <reason>` or `<id> dropped <reason>`. Moved checks keep code spans, external URLs and numbers inside `<path>` (or its `#<anchor>` section), and files deleted behind new `exclude_prefixes` are still checked | Plain text |
-| `fix` | Draft (and with `--apply`, write) route rows into declared `[[subsystem]]` routers or existing route tables while skipping reserved scanned folders (`agents/`, `skills/`, `.changeset/`, etc.) and refusing VitePress `layout: home` pages; `--apply` rolls back if orphans, dead links, cycles or byte limits get worse | Plain text |
+| `preserve` | Compare the documents with `--before REV` (default `HEAD`): exits `1` until each earlier statement copy is present (tracking multiplicity, link presence and external URLs) or listed in `--ledger` as `<id> moved <path>[#<anchor>]`, `<id> corrected <reason>` or `<id> dropped <reason>`. Moved checks keep code spans, external URLs and numbers inside `<path>` (or its `#<anchor>` section), and files deleted behind new `exclude_prefixes` are still checked. `relinked` lists statements whose words stayed but whose local link now names something else; `left_startup` lists rules kept word for word that agents no longer load at startup. Neither fails the check | Plain text |
+| `fix` | Draft (and with `--apply`, write) route rows into declared `[[subsystem]]` routers or existing route tables while skipping reserved scanned folders (`agents/`, `skills/`, `.changeset/`, etc.) and refusing VitePress `layout: home` pages. It does not write to `read_only_files`, to a file whose opening comment says it is generated, or inside a tool's `BEGIN`/`END` block, and it creates no index in a Git-ignored folder or one that Mintlify, Fumadocs, Docusaurus, MkDocs or VitePress publishes; `--apply` rolls back if orphans, dead links, cycles or byte limits get worse | Plain text |
 
 ### Options
 
@@ -212,6 +212,8 @@ exclude_prefixes = ["vendor/", "docs/i18n/**", "!docs/i18n/en/**", "!.claude/CLA
 # Exempt local folder READMEs from orphan checks, or keep guides read in full without fat-hub bypasses
 unrouted_files = ["**/README.md", "!docs/README.md"]
 read_in_full_files = ["docs/SYSTEM.md"]
+# Upstream or generated files that `fix` must not edit, or folders where it must not add an index
+read_only_files = ["packages/upstream/"]
 startup_files = [".github/copilot-instructions.md"]
 
 # Mark domain routers as hubs without needing HTML comments in each file

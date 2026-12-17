@@ -324,7 +324,8 @@ fn specifics(statement: &Statement) -> BTreeMap<String, String> {
     for (key, display) in code_span_pairs(&text) {
         out.entry(key).or_insert(display);
     }
-    for raw_word in outside_code.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '|' | '"'))
+    for raw_word in
+        outside_code.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '|' | '"'))
     {
         let word = raw_word.trim_matches(|c: char| !c.is_alphanumeric());
         if word.bytes().any(|b| b.is_ascii_digit()) {
@@ -489,22 +490,69 @@ fn take_unused_index<K: Ord>(
     index_map: &mut BTreeMap<K, VecDeque<usize>>,
     key: &K,
     used: &mut [bool],
-) -> bool {
-    let Some(queue) = index_map.get_mut(key) else {
-        return false;
-    };
+) -> Option<usize> {
+    let queue = index_map.get_mut(key)?;
     while let Some(idx) = queue.pop_front() {
         if !used[idx] {
             used[idx] = true;
-            return true;
+            return Some(idx);
         }
     }
-    false
+    None
+}
+
+/// The repository paths and anchors a statement's local links name.
+fn local_targets(statement: &Statement) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let _ = rewrite_links(&statement.text, |is_image, _, target_raw, _| {
+        let target = clean_link_target(target_raw);
+        if is_image || target.is_empty() || crate::parser::has_external_scheme(target) {
+            return;
+        }
+        if target.starts_with('#') {
+            out.insert(target.to_string());
+            return;
+        }
+        let mut parts: Vec<&str> = if target.starts_with('/') {
+            Vec::new()
+        } else {
+            statement
+                .doc
+                .split('/')
+                .rev()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect()
+        };
+        for part in target.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                part => parts.push(part),
+            }
+        }
+        out.insert(parts.join("/"));
+    });
+    out
+}
+
+/// A link that follows its document to a new folder keeps its file name and anchor.
+fn followed_a_move(old: &str, new: &str, after: &BTreeMap<String, String>) -> bool {
+    let path = old.split('#').next().unwrap_or(old);
+    path.ends_with(".md")
+        && !after.contains_key(path)
+        && old.rsplit('/').next() == new.rsplit('/').next()
 }
 
 /// Account for every statement of `before` in `after`. `read` returns the text of any current repository file.
 /// Returns the report and whether everything is accounted for.
+/// `is_startup` names the files agents load without a link; it reports rules that left them.
 pub fn check_preserved(
+    is_startup: impl Fn(&str) -> bool,
     before: &BTreeMap<String, String>,
     after: &BTreeMap<String, String>,
     ledger: &str,
@@ -527,19 +575,14 @@ pub fn check_preserved(
     }
 
     let mut after_used = vec![false; after_all.len()];
-    let mut matched = vec![false; before_all.len()];
-    let mut kept = 0usize;
+    let mut matched: Vec<Option<usize>> = vec![None; before_all.len()];
     for (idx, statement) in before_all.iter().enumerate() {
         let doc_key = (statement.doc.clone(), statement.key.clone());
-        if take_unused_index(&mut after_by_doc, &doc_key, &mut after_used) {
-            matched[idx] = true;
-            kept += 1;
-        }
+        matched[idx] = take_unused_index(&mut after_by_doc, &doc_key, &mut after_used);
     }
     for (idx, statement) in before_all.iter().enumerate() {
-        if !matched[idx] && take_unused_index(&mut after_any, &statement.key, &mut after_used) {
-            matched[idx] = true;
-            kept += 1;
+        if matched[idx].is_none() {
+            matched[idx] = take_unused_index(&mut after_any, &statement.key, &mut after_used);
         }
     }
     let mut after_unwrapped: BTreeMap<String, VecDeque<usize>> = BTreeMap::new();
@@ -552,12 +595,39 @@ pub fn check_preserved(
         }
     }
     for (idx, statement) in before_all.iter().enumerate() {
-        if !matched[idx]
-            && !statement.text.contains("](")
-            && take_unused_index(&mut after_unwrapped, &statement.key, &mut after_used)
-        {
-            matched[idx] = true;
-            kept += 1;
+        if matched[idx].is_none() && !statement.text.contains("](") {
+            matched[idx] = take_unused_index(&mut after_unwrapped, &statement.key, &mut after_used);
+        }
+    }
+    let kept = matched.iter().flatten().count();
+    let startup_keys: BTreeSet<&str> = after_all
+        .iter()
+        .filter(|s| is_startup(&s.doc))
+        .map(|s| s.key.as_str())
+        .collect();
+    let (mut relinked, mut left_startup) = (Vec::new(), Vec::new());
+    for (old, new) in before_all
+        .iter()
+        .zip(&matched)
+        .filter_map(|(old, to)| to.map(|to| (old, &after_all[to])))
+    {
+        let place = format!("{}:{} -> {}:{}", old.doc, old.line, new.doc, new.line);
+        let (was, now) = (local_targets(old), local_targets(new));
+        let gone: Vec<_> = was
+            .difference(&now)
+            .filter(|w| !now.iter().any(|n| followed_a_move(w, n, after)))
+            .cloned()
+            .collect();
+        if !gone.is_empty() {
+            let added: Vec<_> = now.difference(&was).cloned().collect();
+            relinked.push(format!(
+                "{place} `{}` -> `{}`",
+                gone.join("`, `"),
+                added.join("`, `")
+            ));
+        }
+        if !old.code && is_startup(&old.doc) && !startup_keys.contains(old.key.as_str()) {
+            left_startup.push(format!("{place} {}", old.text));
         }
     }
 
@@ -565,7 +635,7 @@ pub fn check_preserved(
     let (mut corrected, mut dropped, mut problems, mut missing) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (idx, statement) in before_all.iter().enumerate() {
-        if matched[idx] {
+        if matched[idx].is_some() {
             continue;
         }
         let shown = format!(
@@ -631,13 +701,15 @@ pub fn check_preserved(
     }
     let ok = missing.is_empty() && problems.is_empty();
     let mut out = format!(
-        "preserve: {} (statements={}, kept={kept}, moved={moved}, corrected={}, dropped={}, incomplete={}, unaccounted={})\n",
+        "preserve: {} (statements={}, kept={kept}, moved={moved}, corrected={}, dropped={}, incomplete={}, unaccounted={}, relinked={}, left_startup={})\n",
         if ok { "PASS" } else { "FAIL" },
         before_all.len(),
         corrected.len(),
         dropped.len(),
         problems.len(),
-        missing.len()
+        missing.len(),
+        relinked.len(),
+        left_startup.len()
     );
     for (title, rows) in [
         (
@@ -650,6 +722,14 @@ pub fn check_preserved(
         ),
         ("Corrected against code/source", corrected),
         ("Dropped: confirm each reason with the owner", dropped),
+        (
+            "Relinked: same words, different target; check that each new target still supports them",
+            relinked,
+        ),
+        (
+            "Left startup: kept word for word, but agents no longer load it without a route",
+            left_startup,
+        ),
     ] {
         if !rows.is_empty() {
             let _ = write!(out, "\n{title}\n");
@@ -705,7 +785,7 @@ mod tests {
             "new/b.md",
             "- never push on Friday, see [rules](../c.md#x)\n",
         )]);
-        let (report, ok) = check_preserved(&before, &after, "", |_| None).unwrap();
+        let (report, ok) = check_preserved(|_| false, &before, &after, "", |_| None).unwrap();
         assert!(ok, "{report}");
     }
 
@@ -718,21 +798,27 @@ mod tests {
         let after = docs(&[("new.md", "# Go\n\nRun `make go` after the wait.\n")]);
         let read = |path: &str| after.get(path).cloned();
         let all = all_statements(&before);
-        let (_, ok) = check_preserved(&before, &after, "", read).unwrap();
+        let (_, ok) = check_preserved(|_| false, &before, &after, "", read).unwrap();
         assert!(!ok);
         let ledger = format!(
             "# Notes\n- {} moved new.md#go\n- {} dropped replaced in March\n",
             all[0].id(),
             all[1].id()
         );
-        let (report, ok) = check_preserved(&before, &after, &ledger, read).unwrap();
+        let (report, ok) = check_preserved(|_| false, &before, &after, &ledger, read).unwrap();
         assert!(!ok && report.contains("lacks `30`"), "{report}");
         let after = docs(&[(
             "new.md",
             "# Go\n\nRun `make go` once 30 minutes have passed.\n",
         )]);
-        let (report, ok) =
-            check_preserved(&before, &after, &ledger, |p| after.get(p).cloned()).unwrap();
+        let (report, ok) = check_preserved(
+            |_| false,
+            &before,
+            &after,
+            &ledger,
+            |p| after.get(p).cloned(),
+        )
+        .unwrap();
         assert!(
             ok && report.contains("reason: replaced in March"),
             "{report}"
@@ -745,8 +831,14 @@ mod tests {
         let after = docs(&[("new.md", "Run `cargo test` before push.\n")]);
         let id = all_statements(&before)[0].id();
         let ledger = format!("- {id} corrected package.json defines cargo test\n");
-        let (report, ok) =
-            check_preserved(&before, &after, &ledger, |p| after.get(p).cloned()).unwrap();
+        let (report, ok) = check_preserved(
+            |_| false,
+            &before,
+            &after,
+            &ledger,
+            |p| after.get(p).cloned(),
+        )
+        .unwrap();
         assert!(ok, "{report}");
         assert!(report.contains("corrected=1, dropped=0"), "{report}");
         assert!(report.contains("Corrected against code/source"), "{report}");
@@ -767,21 +859,24 @@ mod tests {
         let read = |p: &str| after.get(p).cloned();
 
         let wrong_section = format!("- {id} moved new.md#other\n");
-        let (report, ok) = check_preserved(&before, &after, &wrong_section, read).unwrap();
+        let (report, ok) =
+            check_preserved(|_| false, &before, &after, &wrong_section, read).unwrap();
         assert!(
             !ok && report.contains("moved to new.md#other, which lacks"),
             "{report}"
         );
 
         let missing_section = format!("- {id} moved new.md#missing\n");
-        let (report, ok) = check_preserved(&before, &after, &missing_section, read).unwrap();
+        let (report, ok) =
+            check_preserved(|_| false, &before, &after, &missing_section, read).unwrap();
         assert!(
             !ok && report.contains("has no `#missing` section"),
             "{report}"
         );
 
         let right_section = format!("- {id} moved new.md#go\n");
-        let (report, ok) = check_preserved(&before, &after, &right_section, read).unwrap();
+        let (report, ok) =
+            check_preserved(|_| false, &before, &after, &right_section, read).unwrap();
         assert!(ok && report.contains("moved=1"), "{report}");
     }
 
@@ -795,7 +890,7 @@ mod tests {
             "{inv}"
         );
 
-        let (report, ok) = check_preserved(&before, &after, "", |_| None).unwrap();
+        let (report, ok) = check_preserved(|_| false, &before, &after, "", |_| None).unwrap();
         assert!(!ok, "{report}");
         assert!(
             report.contains(
@@ -818,7 +913,8 @@ mod tests {
             ("a.md", "See rules before push.\n"),
             ("b.md", "Read [spec](https://a.example/v1) for 2 checks.\n"),
         ]);
-        let (report, ok) = check_preserved(&before, &no_link_after, "", |_| None).unwrap();
+        let (report, ok) =
+            check_preserved(|_| false, &before, &no_link_after, "", |_| None).unwrap();
         assert!(!ok && report.contains("a.md:1"), "{report}");
 
         // Changing an external URL must fail.
@@ -826,7 +922,8 @@ mod tests {
             ("a.md", "See [rules](new/rules.md) before push.\n"),
             ("b.md", "Read [spec](https://a.example/v2) for 2 checks.\n"),
         ]);
-        let (report, ok) = check_preserved(&before, &changed_url_after, "", |_| None).unwrap();
+        let (report, ok) =
+            check_preserved(|_| false, &before, &changed_url_after, "", |_| None).unwrap();
         assert!(!ok && report.contains("b.md:1"), "{report}");
 
         // `moved` rewording that drops the external URL must fail as incomplete.
@@ -840,9 +937,13 @@ mod tests {
             ("b.md", "Follow 2 checks in the specification.\n"),
         ]);
         let ledger = format!("- {b_id} moved b.md\n");
-        let (report, ok) = check_preserved(&before, &moved_dropped_url, &ledger, |p| {
-            moved_dropped_url.get(p).cloned()
-        })
+        let (report, ok) = check_preserved(
+            |_| false,
+            &before,
+            &moved_dropped_url,
+            &ledger,
+            |p| moved_dropped_url.get(p).cloned(),
+        )
         .unwrap();
         assert!(
             !ok && report.contains("lacks `https://a.example/v1`"),
@@ -869,7 +970,9 @@ mod tests {
 
     #[test]
     fn sentences_keep_abbreviations_and_preserve_handles_wrapped_code_and_added_local_links() {
-        let split = sentences("Use tools (e.g. Cargo or pytest, i.e. fast checks, etc.) before push. Next sentence.");
+        let split = sentences(
+            "Use tools (e.g. Cargo or pytest, i.e. fast checks, etc.) before push. Next sentence.",
+        );
         assert_eq!(split.len(), 2, "{split:?}");
 
         let before = docs(&[
@@ -885,7 +988,10 @@ mod tests {
                 "Run [cargo test --release](docs/TEST.md) before pushing.\nReorganized to [docs/AUTH.md](docs/AUTH.md).\n",
             ),
             ("a.md", "Keep existing [link](new.md) intact.\n"),
-            ("docs/AUTH.md", "# Auth\n\nCheck `AUTH_TOKEN`\nspec with `AUTH_SECRET`\nheader.\n"),
+            (
+                "docs/AUTH.md",
+                "# Auth\n\nCheck `AUTH_TOKEN`\nspec with `AUTH_SECRET`\nheader.\n",
+            ),
         ]);
         // Only the moved statement needs a ledger line; adding the local link wrapper around
         // `cargo test --release` matches automatically without dropping deletion checks.
@@ -895,7 +1001,14 @@ mod tests {
             .unwrap()
             .id();
         let ledger = format!("- {id_auth} moved docs/AUTH.md#auth\n");
-        let (report, ok) = check_preserved(&before, &after, &ledger, |p| after.get(p).cloned()).unwrap();
+        let (report, ok) = check_preserved(
+            |_| false,
+            &before,
+            &after,
+            &ledger,
+            |p| after.get(p).cloned(),
+        )
+        .unwrap();
         assert!(ok, "{report}");
 
         // Wrapped multi-line code span preserves `cargo test\n--all` when split across lines in target.
@@ -907,6 +1020,7 @@ mod tests {
         )]);
         let wrapped_ledger = format!("- {wrapped_stmt_id} moved docs/ci.md#ci\n");
         let (wrapped_report, wrapped_ok) = check_preserved(
+            |_| false,
             &wrapped_before,
             &wrapped_after,
             &wrapped_ledger,
@@ -918,6 +1032,7 @@ mod tests {
         // Missing mixed-case code span reports original casing in `lacks`.
         let missing_after = docs(&[("docs/ci.md", "# CI\n\nUnrelated text.\n")]);
         let (missing_report, missing_ok) = check_preserved(
+            |_| false,
             &docs(&[("b.md", "Set `AUTH_TOKEN` first.\n")]),
             &missing_after,
             &format!(
@@ -928,6 +1043,9 @@ mod tests {
         )
         .unwrap();
         assert!(!missing_ok);
-        assert!(missing_report.contains("lacks `AUTH_TOKEN`"), "{missing_report}");
+        assert!(
+            missing_report.contains("lacks `AUTH_TOKEN`"),
+            "{missing_report}"
+        );
     }
 }

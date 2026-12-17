@@ -334,7 +334,17 @@ fn run_validate(
     max_chain_bytes: usize,
     as_json: bool,
     out_path: Option<&Path>,
+    scope_notes: &[String],
 ) -> Result<ExitCode, String> {
+    let notes: Vec<&String> = scope_notes.iter().chain(&bundle.repo.notes).collect();
+    // JSON output keeps stdout parseable.
+    let say = |line: String| {
+        if as_json {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    };
     let m = &bundle.reduced.metrics;
     let docs = &bundle.repo.docs;
     let chains = instruction_chains(
@@ -349,7 +359,8 @@ fn run_validate(
                 &doc.path,
                 &bundle.repo.root_doc,
                 &bundle.repo.config,
-            ) && doc.metrics.full_bytes > max_startup_bytes
+            ) && !doc.is_symlink_alias
+                && doc.metrics.full_bytes > max_startup_bytes
         })
         .collect();
     let oversized_chains: Vec<_> = chains
@@ -395,7 +406,7 @@ fn run_validate(
             .map(|s| s.frontmatter_tokens)
             .sum();
         let payload = format!(
-            "{{\n  \"ok\": {ok},\n  \"reachable_docs\": {},\n  \"total_docs\": {},\n  \"strict_jit_reachable_docs\": {},\n  \"orphan_docs\": {},\n  \"active_dead_links\": {},\n  \"active_dead_anchors\": {},\n  \"sealed_dead_links\": {},\n  \"sealed_dead_anchors\": {},\n  \"strict_jit_sccs\": {},\n  \"unsatisfiable_paths\": {},\n  \"directive_errors\": {},\n  \"startup_bytes\": {},\n  \"max_startup_bytes\": {max_startup_bytes},\n  \"max_repo_instruction_chain_bytes\": {max_chain},\n  \"max_instruction_chain_bytes\": {max_chain_bytes},\n  \"oversized_files\": [{}],\n  \"oversized_chains\": [{}],\n  \"skill_count\": {total_skills},\n  \"script_backed_skills\": {script_backed},\n  \"skill_frontmatter_tokens\": {frontmatter_tokens}\n}}\n",
+            "{{\n  \"ok\": {ok},\n  \"reachable_docs\": {},\n  \"total_docs\": {},\n  \"strict_jit_reachable_docs\": {},\n  \"orphan_docs\": {},\n  \"active_dead_links\": {},\n  \"active_dead_anchors\": {},\n  \"sealed_dead_links\": {},\n  \"sealed_dead_anchors\": {},\n  \"strict_jit_sccs\": {},\n  \"unsatisfiable_paths\": {},\n  \"directive_errors\": {},\n  \"startup_bytes\": {},\n  \"max_startup_bytes\": {max_startup_bytes},\n  \"max_repo_instruction_chain_bytes\": {max_chain},\n  \"max_instruction_chain_bytes\": {max_chain_bytes},\n  \"oversized_files\": [{}],\n  \"oversized_chains\": [{}],\n  \"skill_count\": {total_skills},\n  \"script_backed_skills\": {script_backed},\n  \"skill_frontmatter_tokens\": {frontmatter_tokens},\n  \"notes\": [{}]\n}}\n",
             m.reachable_docs,
             m.total_docs,
             m.strict_jit_reachable_docs,
@@ -410,6 +421,11 @@ fn run_validate(
             m.startup_bytes,
             oversized_files_json.join(","),
             oversized_chains_json.join(","),
+            notes
+                .iter()
+                .map(|note| json_escape_str(note))
+                .collect::<Vec<_>>()
+                .join(","),
         );
         write_or_print(out_path, &payload)?;
     } else {
@@ -453,41 +469,55 @@ fn run_validate(
     }
 
     for doc in oversized_files {
-        eprintln!(
+        say(format!(
             "Instruction file exceeds {max_startup_bytes} bytes: {} ({} bytes)",
             doc.path, doc.metrics.full_bytes
-        );
+        ));
     }
     for (dir, bytes) in oversized_chains {
-        eprintln!(
+        say(format!(
             "Instruction chain to ./{} exceeds {max_chain_bytes} bytes ({bytes} bytes)",
             dir.display()
-        );
+        ));
     }
 
     if m.orphan_docs > 0 {
-        eprintln!("Orphan documents ({}):", m.orphan_docs);
+        say(format!("Orphan documents ({}):", m.orphan_docs));
         for o in &bundle.reduced.orphan_plan {
-            eprintln!("  - {} -> suggest `{}`", o.orphan, o.recommended_router);
+            let hint = match bundle.repo.code_mentions.get(&o.orphan) {
+                Some((doc, line)) => format!(" (named in code at {doc}:{line}, not linked)"),
+                None => String::new(),
+            };
+            say(format!(
+                "  - {} -> suggest `{}`{hint}",
+                o.orphan, o.recommended_router
+            ));
         }
     }
     for d in bundle.repo.dead_links.iter().filter(|d| !d.sealed_source) {
-        eprintln!(
+        say(format!(
             "Active dead link: {}:{} `{}` -> `{}`",
             d.from, d.line, d.raw_target, d.resolved
-        );
+        ));
     }
     for d in bundle.repo.dead_anchors.iter().filter(|d| !d.sealed_source) {
-        eprintln!(
+        say(format!(
             "Active dead anchor: {}:{} `{}` -> `{}`",
             d.from, d.line, d.raw_target, d.resolved
-        );
+        ));
     }
     for scc in &bundle.reduced.strict_sccs {
-        eprintln!("Strict JIT cycle (SCC): {}", scc.join(" <-> "));
+        say(format!("Strict JIT cycle (SCC): {}", scc.join(" <-> ")));
     }
     for err in &bundle.repo.directive_errors {
-        eprintln!("Directive error: {}:{} {}", err.path, err.line, err.message);
+        say(format!(
+            "Directive error: {}:{} {}",
+            err.path, err.line, err.message
+        ));
+    }
+
+    for note in notes {
+        say(format!("Note: {note}"));
     }
 
     if ok {
@@ -532,20 +562,26 @@ fn run() -> Result<ExitCode, String> {
                 .map_err(|e| format!("failed to read ledger `{}`: {e}", path.display()))?,
             None => String::new(),
         };
-        let (mut report, ok) = check_preserved(&before_state.docs, &after, &ledger, |path| {
-            after.get(path).cloned().or_else(|| {
-                if opts.rev.is_none() {
-                    fs::read_to_string(repo_root.join(path)).ok()
-                } else {
-                    None
-                }
-            })
-        })?;
+        let (mut report, ok) = check_preserved(
+            |path| jit_doc_tree::parser::is_client_instruction_file(path, &opts.root_doc, &config),
+            &before_state.docs,
+            &after,
+            &ledger,
+            |path| {
+                after.get(path).cloned().or_else(|| {
+                    if opts.rev.is_none() {
+                        fs::read_to_string(repo_root.join(path)).ok()
+                    } else {
+                        None
+                    }
+                })
+            },
+        )?;
         if before_state.excluded_still_present > 0 || !before_state.excluded_deleted.is_empty() {
             use std::fmt::Write as _;
             let _ = writeln!(
                 report,
-                "\nExcluded by current config compared to `{before_rev}`: {} present (statements skipped), {} deleted (still checked above)",
+                "\nExcluded by current config compared to `{before_rev}`: {} files still present (their statements were not checked), {} deleted files (checked above)",
                 before_state.excluded_still_present,
                 before_state.excluded_deleted.len()
             );
@@ -648,6 +684,11 @@ fn run() -> Result<ExitCode, String> {
                 opts.max_instruction_chain_bytes,
                 as_json,
                 opts.out.as_deref(),
+                &jit_doc_tree::parser::scope_notes(
+                    &repo_root,
+                    opts.rev.as_deref(),
+                    &bundle.repo.config,
+                ),
             )
         }
         "compile" | "reduce" => {
