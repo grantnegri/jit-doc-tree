@@ -600,10 +600,11 @@ pub fn check_preserved(
         }
     }
     let kept = matched.iter().flatten().count();
-    let startup_keys: BTreeSet<&str> = after_all
+    // A rule still loaded at startup keeps its place when its words became a local link.
+    let startup_keys: BTreeSet<String> = after_all
         .iter()
         .filter(|s| is_startup(&s.doc))
-        .map(|s| s.key.as_str())
+        .flat_map(|s| [s.key.clone(), normalize_for_plain_local_links(&s.text)])
         .collect();
     let (mut relinked, mut left_startup) = (Vec::new(), Vec::new());
     for (old, new) in before_all
@@ -626,7 +627,11 @@ pub fn check_preserved(
                 added.join("`, `")
             ));
         }
-        if !old.code && is_startup(&old.doc) && !startup_keys.contains(old.key.as_str()) {
+        if !old.code
+            && is_startup(&old.doc)
+            && !is_startup(&new.doc)
+            && !startup_keys.contains(&old.key)
+        {
             left_startup.push(format!("{place} {}", old.text));
         }
     }

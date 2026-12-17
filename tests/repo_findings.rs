@@ -367,3 +367,108 @@ fn preserve_checks_opted_in_files_and_reports_relinks_and_startup_losses() {
     assert!(out.contains("`old.md#a` -> `new.md#b`"), "{out}");
     assert!(out.contains("rules.md:3 Never push to main."), "{out}");
 }
+
+#[test]
+fn a_partial_config_reports_no_built_in_exclusion_and_skips_excluded_mdx() {
+    let out = Repo::new(&[
+        ("AGENTS.md", "# A\n"),
+        ("c.md", "# C\n"),
+        ("third_party/x.mdx", "# X\n"),
+        ("crates/vendor/y.mdx", "# Y\n"),
+        (
+            ".jit-doc-tree.toml",
+            "unrouted_files = [\"c.md\"]\nexclude_prefixes = [\"third_party/\"]\n",
+        ),
+    ])
+    .validate();
+    assert!(!out.contains("crates/vendor"), "{out}");
+    assert!(!out.contains(".mdx files are not analyzed"), "{out}");
+    let out = Repo::new(&[
+        ("AGENTS.md", "# A\n"),
+        ("c.md", "# C\n"),
+        (".jit-doc-tree.toml", "unrouted_files = [\"c.md\"]\n"),
+    ])
+    .validate();
+    assert!(!out.contains("matches no tracked file"), "{out}");
+}
+
+#[test]
+fn fix_ignores_tool_delimiters_in_fences_and_prose() {
+    let fenced = "# A\n\nExample:\n\n```html\n<!-- BEGIN:tool -->\n```\n";
+    let repo = Repo::new(&[("AGENTS.md", fenced), ("orphan.md", "# O\n")]);
+    let out = text(&repo.run(&["fix", "--apply"]));
+    assert!(
+        out.contains("applied") && !out.contains("rolled back"),
+        "{out}"
+    );
+    assert!(repo.read("AGENTS.md").contains("(orphan.md)"), "{out}");
+    assert!(repo.validate().contains("orphans=0,"), "{out}");
+
+    let prose = "# A\n\n<!-- Begin routing table -->\n\n| Task | Read |\n| --- | --- |\n| t | [T](t.md) |\n";
+    let repo = Repo::new(&[
+        ("AGENTS.md", prose),
+        ("t.md", "# T\n"),
+        ("orphan.md", "# O\n"),
+    ]);
+    repo.run(&["fix", "--apply"]);
+    let fixed = repo.read("AGENTS.md");
+    assert!(fixed.contains("(orphan.md)"), "{fixed}");
+    assert!(!fixed.contains("## More routes"), "{fixed}");
+}
+
+#[test]
+fn comments_inside_quotes_and_list_items_hide_their_links() {
+    let root = "# A\n\n> <!--\n> [Dead](dead.md)\n> -->\n\n- <!--\n\n  [Dead](dead2.md)\n  -->\n";
+    let out = Repo::new(&[("AGENTS.md", root)]).validate();
+    assert!(out.contains("active_dead_links=0,"), "{out}");
+}
+
+#[test]
+fn a_case_only_anchor_routes_the_section_it_names() {
+    let out = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[c](g.md#Mixed-Case)\n"),
+        (
+            "g.md",
+            "# G\n\n## Mixed Case\n\n[child](child.md)\n\n## Other\n",
+        ),
+        ("child.md", "# C\n"),
+    ])
+    .validate();
+    assert!(out.contains("`g.md#Mixed-Case` matches"), "{out}");
+    assert!(out.contains("orphans=0,"), "{out}");
+}
+
+#[test]
+fn preserve_does_not_report_a_startup_rule_linked_in_place() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\nNever push to main.\n"),
+        ("push.md", "# P\n"),
+    ]);
+    repo.git(&["commit", "-qm", "before"]);
+    repo.write("AGENTS.md", "# A\n\nNever [push](push.md) to main.\n");
+    repo.git(&["add", "-A", "--force"]);
+    let out = text(&repo.run(&["preserve", "--before", "HEAD"]));
+    assert!(out.contains("left_startup=0)"), "{out}");
+    assert!(!out.contains("Left startup"), "{out}");
+}
+
+#[test]
+fn a_cheap_route_must_be_readable_through_the_scope_that_reaches_it() {
+    let padding = "word ".repeat(9000);
+    let fat = format!("# Fat\n\n{padding}\n\n[a](a.md) [b](b.md)\n");
+    let repo = Repo::new(&[
+        (
+            "AGENTS.md",
+            "# A\n\n| Task | Read |\n| --- | --- |\n| everything | [Fat](fat.md) |\n| intro | [Small](small.md#intro) |\n",
+        ),
+        ("fat.md", &fat),
+        (
+            "small.md",
+            "# Small\n\n## Intro\n\nHello.\n\n## Other\n\nAlso [b](b.md).\n",
+        ),
+        ("a.md", "# A\n"),
+        ("b.md", "# B\n"),
+    ]);
+    let out = text(&repo.run(&["fix"]));
+    assert!(out.contains("2 routes drafted"), "{out}");
+}

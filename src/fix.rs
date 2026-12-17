@@ -10,7 +10,7 @@ use crate::config::RepoConfig;
 use crate::graph::AGENTS_MD_MAX_BYTES;
 use crate::guard::ReadMode;
 use crate::parser::{EdgeKind, is_table_separator, route_columns, table_cells};
-use crate::tokens::{estimate_tokens, strip_md_links_and_code};
+use crate::tokens::{estimate_tokens, fence_marker, strip_md_links_and_code};
 use crate::{AnalysisBundle, analyze_repo_with_options};
 
 /// Not `index.md` or `README.md`: documentation sites and package registries publish those names.
@@ -796,11 +796,32 @@ fn build_row(header: &str, insertion: &RouteInsertion) -> String {
 }
 
 /// Lines a tool owns between its `BEGIN`/`END` (or `name:start`/`name:end`) comments, and where an unclosed block starts.
+/// Delimiters inside code fences are examples. A prose `<!-- Begin … -->` closed by an `End` comment is managed, but an
+/// unclosed one is prose; only a structured opener (`BEGIN:`, `START:`, `:begin`, `:start`) owns text to the end.
 fn managed_lines(lines: &[&str]) -> (Vec<bool>, Option<usize>) {
     let mut managed = vec![false; lines.len()];
     let mut open = None;
+    let mut structured = false;
+    let mut fence: Option<(char, usize)> = None;
     for (index, line) in lines.iter().enumerate() {
-        if let Some(comment) = line.trim().strip_prefix("<!--") {
+        let trimmed = line.trim();
+        if let Some((marker, width)) = fence {
+            if let Some((c, n)) = fence_marker(trimmed)
+                && c == marker
+                && n >= width
+                && trimmed[n..].trim().is_empty()
+            {
+                fence = None;
+            }
+            managed[index] = open.is_some();
+            continue;
+        }
+        if let Some(opened) = fence_marker(trimmed) {
+            fence = Some(opened);
+            managed[index] = open.is_some();
+            continue;
+        }
+        if let Some(comment) = trimmed.strip_prefix("<!--") {
             let comment = comment.trim_start().to_ascii_lowercase();
             let leads = |word: &str| {
                 comment
@@ -812,14 +833,22 @@ fn managed_lines(lines: &[&str]) -> (Vec<bool>, Option<usize>) {
                 open = None;
                 continue;
             }
-            let starts = leads("begin") || comment.starts_with("start:");
-            if open.is_none()
-                && (starts || comment.contains(":start") || comment.contains(":begin"))
-            {
+            let marked = comment.starts_with("begin:")
+                || comment.starts_with("start:")
+                || comment.contains(":start")
+                || comment.contains(":begin");
+            if open.is_none() && (marked || leads("begin")) {
                 open = Some(index);
+                structured = marked;
             }
         }
         managed[index] = open.is_some();
+    }
+    if let Some(start) = open
+        && !structured
+    {
+        managed[start..].fill(false);
+        open = None;
     }
     (managed, open)
 }

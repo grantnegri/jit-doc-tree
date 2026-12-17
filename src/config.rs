@@ -97,7 +97,7 @@ impl Default for RepoConfig {
             has_explicit_config: false,
             default_subsystem: "Workspace".to_string(),
             default_router: "docs/index.md".to_string(),
-            exclude_prefixes: vec!["crates/vendor/".to_string()],
+            exclude_prefixes: Vec::new(),
             unrouted_files: Vec::new(),
             read_in_full_files: Vec::new(),
             read_only_files: Vec::new(),

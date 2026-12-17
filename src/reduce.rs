@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::dominator::{immediate_dominators, tarjan_sccs};
-use crate::graph::{CompiledGraph, CompiledPath, target_read_cost, transit_cost};
-use crate::guard::DocRole;
+use crate::graph::{CompiledGraph, CompiledPath, exposes_edge, target_read_cost, transit_cost};
+use crate::guard::{DocRole, ReadMode};
 use crate::parser::{DocEdge, ParsedRepo};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -519,8 +519,9 @@ fn compute_fat_hub_bypasses(repo: &ParsedRepo, compiled: &CompiledGraph) -> Vec<
             && !matches!(node.role, DocRole::Root | DocRole::Hub)
             && cost > compiled.fat_hub_threshold
     };
-    // Documents a reader gets to, and reads whole, without passing a fat hub.
-    let cheap: HashSet<&str> = compiled
+    // Documents a reader gets to, and reads whole, without passing a fat hub, with the scope they are read in.
+    static WHOLE: ReadMode = ReadMode::Full;
+    let cheap: HashMap<&str, &ReadMode> = compiled
         .paths
         .values()
         .filter(|p| p.reachable && !is_fat(&p.target, transit_cost(&repo.docs[&p.target])))
@@ -532,12 +533,23 @@ fn compute_fat_hub_bypasses(repo: &ParsedRepo, compiled: &CompiledGraph) -> Vec<
                 )
             })
         })
-        .map(|p| p.target.as_str())
+        .map(|p| {
+            (
+                p.target.as_str(),
+                p.hops.last().map_or(&WHOLE, |hop| &hop.read_mode),
+            )
+        })
         .collect();
+    // A link counts only where the scope that reaches its document shows it.
     let has_cheap_route: HashSet<&str> = repo
         .edges
         .iter()
-        .filter(|e| cheap.contains(e.from.as_str()) && repo.docs[&e.from].role != DocRole::Evidence)
+        .filter(|e| repo.docs[&e.from].role != DocRole::Evidence)
+        .filter(|e| {
+            cheap
+                .get(e.from.as_str())
+                .is_some_and(|mode| exposes_edge(&repo.docs[&e.from], mode, e))
+        })
         .map(|e| e.to.as_str())
         .collect();
     let mut children_by_hub: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();

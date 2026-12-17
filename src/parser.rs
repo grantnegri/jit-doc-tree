@@ -548,7 +548,10 @@ pub fn scope_notes(repo_root: &Path, rev: Option<&str>, config: &RepoConfig) -> 
             }
         }
     }
-    let mdx = files.iter().filter(|file| file.ends_with(".mdx")).count();
+    let mdx = files
+        .iter()
+        .filter(|file| file.ends_with(".mdx") && config.is_active_doc_path(file))
+        .count();
     if mdx > 0 {
         notes.push(format!("{mdx} .mdx files are not analyzed"));
     }
@@ -969,6 +972,7 @@ fn parse_repo_with_source(
     let mut dead_anchors = Vec::new();
     let mut directive_errors = Vec::new();
     let mut notes = Vec::new();
+    let mut case_only_anchor_notes = Vec::new();
     let mut code_mentions = BTreeMap::new();
     let mut unverified_links = 0usize;
     let mut edge_id = 0usize;
@@ -1085,15 +1089,17 @@ fn parse_repo_with_source(
                                     });
                                 } else {
                                     edge_id += 1;
+                                    let anchor = res.anchor.clone().map(|anch| {
+                                        canonical_anchor(
+                                            &docs[&res.rel_path].metrics.anchors,
+                                            anch,
+                                            &mut case_only_anchor_notes,
+                                            (source, line_no, &res.rel_path),
+                                        )
+                                    });
                                     let read_mode = match dir.mode.as_deref() {
                                         Some("head9") => ReadMode::Head9,
-                                        Some("section") => res
-                                            .anchor
-                                            .clone()
-                                            .map(ReadMode::Section)
-                                            .unwrap_or(ReadMode::Full),
-                                        _ => res
-                                            .anchor
+                                        _ => anchor
                                             .clone()
                                             .map(ReadMode::Section)
                                             .unwrap_or(ReadMode::Full),
@@ -1105,7 +1111,7 @@ fn parse_repo_with_source(
                                         kind: EdgeKind::JitDirective,
                                         guard: dir.guard,
                                         read_mode,
-                                        anchor: res.anchor,
+                                        anchor,
                                         line: line_no,
                                         context: "jit-directive".to_string(),
                                         source_file: None,
@@ -1271,8 +1277,16 @@ fn parse_repo_with_source(
                         )
                     };
 
-                    let read_mode = match res.anchor {
-                        Some(ref anch) => ReadMode::Section(anch.clone()),
+                    let anchor = res.anchor.map(|anch| {
+                        canonical_anchor(
+                            &docs[&res.rel_path].metrics.anchors,
+                            anch,
+                            &mut case_only_anchor_notes,
+                            (source, line_no, &res.rel_path),
+                        )
+                    });
+                    let read_mode = match &anchor {
+                        Some(anch) => ReadMode::Section(anch.clone()),
                         None => ReadMode::Full,
                     };
                     edge_id += 1;
@@ -1283,7 +1297,7 @@ fn parse_repo_with_source(
                         kind,
                         guard,
                         read_mode,
-                        anchor: res.anchor,
+                        anchor,
                         line: line_no,
                         context: ctx_label,
                         source_file: None,
@@ -1347,17 +1361,7 @@ fn parse_repo_with_source(
             "{unverified_links} links into uninitialized submodules were not checked; run `git submodule update --init` to check them"
         ));
     }
-    for edge in &edges {
-        if let Some(anchor) = &edge.anchor
-            && !is_github_line_anchor(anchor)
-            && !docs[&edge.to].metrics.anchors.contains(anchor)
-        {
-            notes.push(format!(
-                "{}:{}: `{}#{anchor}` matches its heading only when case is ignored; some renderers do not",
-                edge.from, edge.line, edge.to
-            ));
-        }
-    }
+    notes.extend(case_only_anchor_notes);
 
     skills.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
     edges.sort_by(|a, b| {
@@ -2802,6 +2806,28 @@ fn is_non_file_pseudo_target(target: &str) -> bool {
     }
     let head = trimmed.split(['/', '?', '#']).next().unwrap_or("");
     head.contains("::") && !trimmed.contains('/')
+}
+
+/// The heading slug an anchor names. A match that differs only in case adds a note for the link at
+/// `(from, line, to)`; line anchors and unknown anchors pass through.
+fn canonical_anchor(
+    anchors: &[String],
+    anchor: String,
+    notes: &mut Vec<String>,
+    (from, line, to): (&str, usize, &str),
+) -> String {
+    if anchors.contains(&anchor) {
+        return anchor;
+    }
+    match anchors.iter().find(|a| a.eq_ignore_ascii_case(&anchor)) {
+        Some(found) => {
+            notes.push(format!(
+                "{from}:{line}: `{to}#{anchor}` matches its heading only when case is ignored; some renderers do not"
+            ));
+            found.clone()
+        }
+        None => anchor,
+    }
 }
 
 fn is_github_line_anchor(anchor: &str) -> bool {

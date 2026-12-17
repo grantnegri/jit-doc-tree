@@ -81,7 +81,7 @@ pub struct CompiledGraph {
     pub strict_jit_reachable: BTreeSet<String>,
 }
 
-fn exposes_edge(node: &DocNode, mode: &ReadMode, edge: &DocEdge) -> bool {
+pub(crate) fn exposes_edge(node: &DocNode, mode: &ReadMode, edge: &DocEdge) -> bool {
     match mode {
         ReadMode::Full => true,
         // Manifest routes come from structured files, not Markdown source lines.

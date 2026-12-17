@@ -503,6 +503,33 @@ pub struct MarkdownLine {
     pub annotation: Option<String>,
 }
 
+/// Whether `prefix` holds only blockquote and list markers, so a comment after it opens its own HTML block.
+fn only_container_markers(prefix: &str) -> bool {
+    let mut rest = prefix.trim_start();
+    loop {
+        if rest.is_empty() {
+            return true;
+        }
+        if let Some(after) = rest.strip_prefix('>') {
+            rest = after.trim_start();
+            continue;
+        }
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let marker = if digits > 0 && digits <= 9 && rest[digits..].starts_with(['.', ')']) {
+            digits + 1
+        } else if rest.starts_with(['-', '*', '+']) {
+            1
+        } else {
+            return false;
+        };
+        let after = &rest[marker..];
+        if !after.is_empty() && !after.starts_with([' ', '\t']) {
+            return false;
+        }
+        rest = after.trim_start();
+    }
+}
+
 fn comment_closes_in_paragraph(line: &str, following: &[&str]) -> bool {
     parse_atx_heading(line).is_none()
         && following
@@ -579,7 +606,7 @@ pub fn markdown_lines(content: &str) -> Vec<MarkdownLine> {
                 };
                 text.push_str(&line[pos..start]);
                 // Mid-text, a comment must close in its own paragraph; otherwise GitHub shows `<!--` as text.
-                if !line[..start].trim().is_empty()
+                if !only_container_markers(&line[..start])
                     && !line[start + 4..].contains("-->")
                     && !comment_closes_in_paragraph(line, &raw_lines[idx + 1..])
                 {
