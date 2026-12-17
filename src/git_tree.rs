@@ -270,10 +270,12 @@ impl GitTree {
         let mut set = BTreeSet::new();
         for path in self.blobs.keys().chain(self.symlinks.keys()) {
             // A symlink whose target is not in the tree is not a document.
-            let readable = self
-                .resolve_repo_path(path)
-                .is_some_and(|target| self.blobs.contains_key(&target));
-            if is_markdown_path(path) && is_active_doc(path) && readable {
+            if is_markdown_path(path)
+                && is_active_doc(path)
+                && self
+                    .resolve_repo_path(path)
+                    .is_some_and(|target| self.blobs.contains_key(&target))
+            {
                 set.insert(path.clone());
             }
         }

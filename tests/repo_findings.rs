@@ -143,7 +143,7 @@ fn natural_question_headers_route_and_unknown_ones_are_reported() {
     ])
     .validate();
     assert!(
-        out.contains("Note: AGENTS.md:5: the table `| Situation | Read |`"),
+        out.contains("Note: AGENTS.md:3: the table `| Situation | Read |`"),
         "{out}"
     );
 }
@@ -243,12 +243,24 @@ fn an_orphan_named_in_code_says_where() {
     );
 }
 
+/// `fix --apply` in the folder-mirror batch mode, which the command line reaches through its explicit flag.
+fn batch_fix(repo: &Repo) -> String {
+    let options = jit_doc_tree::fix::FixOptions {
+        folder_indexes: true,
+        ..Default::default()
+    };
+    let outcome =
+        jit_doc_tree::fix::run_fix_with(&repo.0, "AGENTS.md", None, &[], None, true, &options)
+            .unwrap();
+    jit_doc_tree::fix::render_outcome(&outcome).stdout
+}
+
 #[test]
 #[allow(clippy::type_complexity)]
 fn fix_creates_an_index_only_where_it_may() {
     let root = ("AGENTS.md", "# A\n");
     let plain = with_many(&[root], "notes");
-    plain.run(&["fix", "--apply"]);
+    batch_fix(&plain);
     assert!(
         exists(&plain, "notes/DOC-INDEX.md"),
         "the fixture does want an index"
@@ -272,7 +284,7 @@ fn fix_creates_an_index_only_where_it_may() {
         let mut files = vec![root];
         files.extend(extra);
         let repo = with_many(&files, folder);
-        let out = text(&repo.run(&["fix", "--apply"]));
+        let out = batch_fix(&repo);
         assert!(out.contains("applied"), "{case}: {out}");
         assert!(
             !exists(&repo, &format!("{folder}/DOC-INDEX.md")),
@@ -329,7 +341,7 @@ fn a_bypass_is_not_drafted_for_unrouted_or_already_cheap_documents() {
         ("c.md", "# C\n"),
         (".jit-doc-tree.toml", "unrouted_files = [\"c.md\"]\n"),
     ]);
-    let out = text(&repo.run(&["fix"]));
+    let out = text(&repo.run(&["fix", "--fat-hub-bypasses"]));
     assert!(
         out.contains("a.md") && out.contains("1 routes drafted"),
         "{out}"
@@ -360,12 +372,16 @@ fn preserve_checks_opted_in_files_and_reports_relinks_and_startup_losses() {
     );
     repo.git(&["add", "-A", "--force"]);
     let out = text(&repo.run(&["preserve", "--before", "HEAD"]));
+    // The rule moved to a guide that the startup file links to, so it is counted and not listed.
     assert!(
-        out.contains("unaccounted=1, relinked=1, left_startup=1)"),
+        out.contains(
+            "unaccounted=1, relinked=1, deduped=0, left_startup_routed=1, left_startup=0)"
+        ),
         "{out}"
     );
     assert!(out.contains("`old.md#a` -> `new.md#b`"), "{out}");
-    assert!(out.contains("rules.md:3 Never push to main."), "{out}");
+    assert!(out.contains("Left startup, still routed: 1"), "{out}");
+    assert!(!out.contains("rules.md:3 Never push to main."), "{out}");
 }
 
 #[test]
@@ -469,6 +485,6 @@ fn a_cheap_route_must_be_readable_through_the_scope_that_reaches_it() {
         ("a.md", "# A\n"),
         ("b.md", "# B\n"),
     ]);
-    let out = text(&repo.run(&["fix"]));
+    let out = text(&repo.run(&["fix", "--fat-hub-bypasses"]));
     assert!(out.contains("2 routes drafted"), "{out}");
 }

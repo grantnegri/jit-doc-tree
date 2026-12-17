@@ -65,7 +65,8 @@ pub struct DocNode {
     pub read_in_full: bool,
     pub metrics: DocMetrics,
     pub subsystem: String,
-    pub is_symlink_alias: bool,
+    /// Other tracked names of this file: symlinks to it, read as the same document.
+    pub aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,8 +123,8 @@ pub struct ParsedRepo {
     pub directive_errors: Vec<ParseErrorNote>,
     /// Findings to review that do not fail `validate`.
     pub notes: Vec<String>,
-    /// Documents named in a code span, with the first place that names each.
-    pub code_mentions: BTreeMap<String, (String, usize)>,
+    /// Documents named in a code span, with every place that names each, in reading order.
+    pub code_mentions: BTreeMap<String, Vec<(String, usize)>>,
 }
 
 pub fn discover_tracked_markdown(repo_root: &Path) -> Result<BTreeSet<String>, String> {
@@ -324,40 +325,60 @@ impl RepoSource {
     }
 }
 
-fn deduplicate_symlink_aliases<K: Ord>(
-    entries: Vec<(String, String, K, bool)>,
-) -> BTreeMap<String, String> {
+/// Which tracked file stands for several names of one file: `root_doc` when it is one of them, else a real file
+/// before a symlink, then by path.
+fn alias_owner<'a>(group: &'a [(String, bool)], root_doc: Option<&str>) -> &'a str {
+    group
+        .iter()
+        .min_by(|a, b| {
+            (Some(a.0.as_str()) != root_doc, a.1, &a.0).cmp(&(
+                Some(b.0.as_str()) != root_doc,
+                b.1,
+                &b.0,
+            ))
+        })
+        .map_or("", |(path, _)| path.as_str())
+}
+
+/// Document texts by path, and each name left out of them with the document that stands for it.
+pub type DocumentTexts = (BTreeMap<String, String>, BTreeMap<String, String>);
+
+/// The documents with every other name of a file removed, and each removed name with the document that stands for it.
+fn deduplicate_symlink_aliases<K: Ord>(entries: Vec<(String, String, K, bool)>) -> DocumentTexts {
     let mut groups: BTreeMap<K, Vec<(String, bool)>> = BTreeMap::new();
     let mut texts: BTreeMap<String, String> = BTreeMap::new();
     for (path, text, key, is_sym) in entries {
         groups.entry(key).or_default().push((path.clone(), is_sym));
         texts.insert(path, text);
     }
-    let mut skipped = BTreeSet::new();
-    for mut group in groups.into_values() {
-        if group.len() <= 1 {
-            continue;
-        }
-        group.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        for (path, is_sym) in group.into_iter().skip(1) {
-            if is_sym {
-                skipped.insert(path);
-            }
+    let mut aliases = BTreeMap::new();
+    for group in groups.into_values().filter(|group| group.len() > 1) {
+        let owner = alias_owner(&group, None).to_string();
+        for (path, _) in group.into_iter().filter(|(path, _)| *path != owner) {
+            aliases.insert(path, owner.clone());
         }
     }
-    texts
-        .into_iter()
-        .filter(|(path, _)| !skipped.contains(path))
-        .collect()
+    texts.retain(|path, _| !aliases.contains_key(path));
+    (texts, aliases)
 }
 
 /// The text of every active document and Cursor rule, at `rev` or in the working tree. A tracked file deleted from the
-/// working tree is not a document there.
+/// working tree is not a document there, and a symlink to another document is not a second one.
 pub fn read_documents(
     repo_root: &Path,
     rev: Option<&str>,
     config: &RepoConfig,
 ) -> Result<BTreeMap<String, String>, String> {
+    read_documents_with_aliases(repo_root, rev, config).map(|(docs, _)| docs)
+}
+
+/// `read_documents`, and each symlink it leaves out with the document that stands for it. A file replaced by a
+/// symlink to another document reads as that document's text.
+pub fn read_documents_with_aliases(
+    repo_root: &Path,
+    rev: Option<&str>,
+    config: &RepoConfig,
+) -> Result<DocumentTexts, String> {
     let is_rule = |path: &str| path.ends_with(".mdc") && config.is_active_doc_path(path);
     let Some(rev) = rev else {
         let mut paths = discover_tracked_markdown_with_config(repo_root, config)?;
@@ -496,7 +517,7 @@ pub fn read_preserve_before_documents(
         entries.push((path, text, canon, is_sym));
     }
     Ok(PreserveBeforeDocs {
-        docs: deduplicate_symlink_aliases(entries),
+        docs: deduplicate_symlink_aliases(entries).0,
         excluded_still_present,
         excluded_deleted,
     })
@@ -547,6 +568,23 @@ pub fn scope_notes(repo_root: &Path, rev: Option<&str>, config: &RepoConfig) -> 
                 notes.push(format!("{key}: `{pattern}` matches no tracked file"));
             }
         }
+    }
+    let rules = files
+        .iter()
+        .filter(|file| config.is_active_doc_path(file))
+        .fold((0usize, 0usize), |(mdc, cursorrules), file| {
+            (
+                mdc + usize::from(file.ends_with(".mdc")),
+                cursorrules + usize::from(file.ends_with(".cursorrules")),
+            )
+        });
+    if rules.0 + rules.1 > 0 {
+        notes.push(format!(
+            "{} Cursor rule files are not checked by validate ({} .mdc, which inventory and preserve read; {} .cursorrules, which no command reads)",
+            rules.0 + rules.1,
+            rules.0,
+            rules.1
+        ));
     }
     let mdx = files
         .iter()
@@ -648,6 +686,33 @@ fn is_client_loaded(path: &str, root_doc: &str, config: &RepoConfig) -> bool {
     )
 }
 
+/// What the route to a file says when the client loads it by itself, not because a document links to it.
+const CLIENT_LOAD_CONTEXT: &str = " is loaded by the agent client";
+
+/// The documents, and the other names of each, that a link route from the startup file reaches. A nested instruction
+/// file that only its folder's tasks load is not reached by that alone.
+pub fn link_routed_docs(repo: &ParsedRepo) -> BTreeSet<String> {
+    let mut reached = BTreeSet::from([repo.root_doc.clone()]);
+    let mut queue = vec![repo.root_doc.as_str()];
+    while let Some(from) = queue.pop() {
+        for edge in repo.edges.iter().filter(|edge| {
+            edge.from == from
+                && !(edge.kind == EdgeKind::Startup && edge.context.ends_with(CLIENT_LOAD_CONTEXT))
+        }) {
+            if reached.insert(edge.to.clone()) {
+                queue.push(edge.to.as_str());
+            }
+        }
+    }
+    let aliases: Vec<String> = reached
+        .iter()
+        .filter_map(|path| repo.docs.get(path))
+        .flat_map(|doc| doc.aliases.iter().cloned())
+        .collect();
+    reached.extend(aliases);
+    reached
+}
+
 struct Import {
     line: usize,
     path: String,
@@ -715,16 +780,15 @@ fn push_client_loads(
             source_file: None,
         });
     };
-    for path in docs
-        .keys()
-        .filter(|path| is_client_loaded(path, root_doc, config))
-    {
-        add(
-            root_doc,
-            path,
-            1,
-            format!("{path} is loaded by the agent client"),
-        );
+    let loaded = docs.iter().filter(|(path, doc)| {
+        is_client_loaded(path, root_doc, config)
+            || doc
+                .aliases
+                .iter()
+                .any(|alias| is_client_loaded(alias, root_doc, config))
+    });
+    for path in loaded.map(|(path, _)| path) {
+        add(root_doc, path, 1, format!("{path}{CLIENT_LOAD_CONTEXT}"));
         for import in contents
             .get(path)
             .into_iter()
@@ -938,7 +1002,7 @@ fn parse_repo_with_source(
                 read_in_full,
                 metrics,
                 subsystem: config.classify_subsystem(path),
-                is_symlink_alias: false,
+                aliases: Vec::new(),
             },
         );
         contents.insert(path.clone(), content);
@@ -949,19 +1013,28 @@ fn parse_repo_with_source(
             .push((path.clone(), is_sym));
         node_abs_paths.insert(path.clone(), canon);
     }
-    for mut group in paths_by_canon.into_values() {
-        if group.len() <= 1 {
-            continue;
+    let mut notes = Vec::new();
+    // A symlink to another document is that document under a second name: it is not a node of its own, and a link
+    // to it, or a client loading it, reaches the file it names.
+    for group in paths_by_canon.into_values().filter(|group| group.len() > 1) {
+        let owner = alias_owner(&group, Some(root_doc)).to_string();
+        if let Some(canon_abs) = node_abs_paths.get(&owner).cloned() {
+            abs_to_node.insert(canon_abs, owner.clone());
         }
-        group.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        if let Some((canonical_owner, _)) = group.first() {
-            if let Some(canon_abs) = node_abs_paths.get(canonical_owner).cloned() {
-                abs_to_node.insert(canon_abs, canonical_owner.clone());
-            }
-        }
-        for (alias_path, is_sym) in group.into_iter().skip(1) {
-            if is_sym && let Some(node) = docs.get_mut(&alias_path) {
-                node.is_symlink_alias = true;
+        for (alias_path, is_sym) in group.into_iter().filter(|(path, _)| *path != owner) {
+            docs.remove(&alias_path);
+            contents.remove(&alias_path);
+            node_abs_paths.remove(&alias_path);
+            let (link, file) = if is_sym {
+                (&alias_path, &owner)
+            } else {
+                (&owner, &alias_path)
+            };
+            notes.push(format!(
+                "{link} is a symlink to {file}: one document, counted and checked once as {owner}"
+            ));
+            if let Some(node) = docs.get_mut(&owner) {
+                node.aliases.push(alias_path);
             }
         }
     }
@@ -971,10 +1044,11 @@ fn parse_repo_with_source(
     let mut dead_links = Vec::new();
     let mut dead_anchors = Vec::new();
     let mut directive_errors = Vec::new();
-    let mut notes = Vec::new();
     let mut case_only_anchor_notes = Vec::new();
     let mut code_mentions = BTreeMap::new();
     let mut unverified_links = 0usize;
+    // Links from startup and hub files into a folder the inventory leaves out by default, by file and folder.
+    let mut excluded_links: BTreeMap<(String, &'static str), BTreeSet<String>> = BTreeMap::new();
     let mut edge_id = 0usize;
 
     let skill_roots = collect_skill_roots_for_source(
@@ -1042,8 +1116,9 @@ fn parse_repo_with_source(
                     .map_or("", |i| visible[i].text.trim());
                 route_table_task = route_columns(header).map(|(task, _)| task);
                 unrecognized_table = (matches!(docs[source].role, DocRole::Root | DocRole::Hub)
-                    && is_unrecognized_route_header(header))
-                .then_some(header);
+                    && header.contains('|')
+                    && route_columns(header).is_none())
+                .then_some((line_idx, header));
             }
             for (start, end) in inline_code_spans(line) {
                 let named = line[start..end].trim_matches(['`', ' ']);
@@ -1056,9 +1131,13 @@ fn parse_repo_with_source(
                     .chain([normalize_rel(named)])
                     .find(|path| path != source && docs.contains_key(path))
                 {
+                    if let Some((header_line, header)) = unrecognized_table.take() {
+                        notes.push(unrecognized_table_note(source, header_line, header));
+                    }
                     code_mentions
                         .entry(doc)
-                        .or_insert_with(|| (source.clone(), line_no));
+                        .or_insert_with(Vec::new)
+                        .push((source.clone(), line_no));
                 }
             }
             if let Some(heading) = headings.get(&line_no) {
@@ -1243,10 +1322,8 @@ fn parse_repo_with_source(
                         });
                         continue;
                     }
-                    if let Some(header) = unrecognized_table.take() {
-                        notes.push(format!(
-                            "{source}:{line_no}: the table `{header}` links to guides, but no header names a question, so its rows count as prose links; title that column `Task`, `Question` or `When ...` if it routes"
-                        ));
+                    if let Some((header_line, header)) = unrecognized_table.take() {
+                        notes.push(unrecognized_table_note(source, header_line, header));
                     }
                     let (kind, guard, ctx_label) = if let Some(task_column) = route_table_task {
                         let label = link.label.trim();
@@ -1314,6 +1391,18 @@ fn parse_repo_with_source(
                     if target_exists && repo_source.is_in_uninitialized_submodule(&res.rel_path) {
                         unverified_links += 1;
                     }
+                    if target_exists
+                        && res.rel_path.ends_with(".md")
+                        && !config.is_active_doc_path(&res.rel_path)
+                        && let Some(folder) = RepoConfig::default_excluded_folder(&res.rel_path)
+                        && (matches!(docs[source].role, DocRole::Root | DocRole::Hub)
+                            || is_client_loaded(source, root_doc, &config))
+                    {
+                        excluded_links
+                            .entry((source.clone(), folder))
+                            .or_default()
+                            .insert(res.rel_path.clone());
+                    }
                     if !target_exists {
                         dead_links.push(DeadTarget {
                             from: source.clone(),
@@ -1359,6 +1448,14 @@ fn parse_repo_with_source(
     if unverified_links > 0 {
         notes.push(format!(
             "{unverified_links} links into uninitialized submodules were not checked; run `git submodule update --init` to check them"
+        ));
+    }
+    for ((source, folder), docs_linked) in excluded_links {
+        let count = docs_linked.len();
+        notes.push(format!(
+            "{source} links to {count} document{} under `{folder}`, which is left out by default, so {} not checked or routed; list `!{folder}**` in `exclude_prefixes` to include them",
+            if count == 1 { "" } else { "s" },
+            if count == 1 { "it is" } else { "they are" },
         ));
     }
     notes.extend(case_only_anchor_notes);
@@ -1801,6 +1898,10 @@ fn collect_reference_definitions(lines: &[MarkdownLine]) -> BTreeMap<String, Str
             && let Some(close) = after_open.find("]:")
         {
             let id = after_open[..close].trim().to_ascii_lowercase();
+            // `[^id]: text` defines a footnote, whose text is not a link destination.
+            if id.starts_with('^') {
+                continue;
+            }
             let target = after_open[close + 2..]
                 .split_whitespace()
                 .next()
@@ -2273,7 +2374,7 @@ fn ingest_skill_dir_entries(
                 read_in_full: false,
                 metrics,
                 subsystem: "Skills".to_string(),
-                is_symlink_alias: false,
+                aliases: Vec::new(),
             },
         );
         contents.insert(vpath.clone(), content);
@@ -2318,7 +2419,7 @@ fn ingest_skill_dir_entries(
                     read_in_full: false,
                     metrics,
                     subsystem: "Skills".to_string(),
-                    is_symlink_alias: false,
+                    aliases: Vec::new(),
                 },
             );
             contents.insert(vpath.clone(), content);
@@ -3026,15 +3127,12 @@ pub(crate) fn route_columns(header: &str) -> Option<(usize, usize)> {
     ))
 }
 
-/// A table that names destinations under a question header the parser does not know.
-fn is_unrecognized_route_header(header: &str) -> bool {
-    let cells = header_cells(header);
-    cells
-        .iter()
-        .any(|c| is_reading_header(c) || LOCATION_HEADERS.contains(&c.as_str()))
-        && !cells
-            .iter()
-            .any(|c| is_question_header(c) || is_description_header(c))
+/// The note for a table in a startup or hub file that names documents but is not read as routes.
+fn unrecognized_table_note(source: &str, header_line: usize, header: &str) -> String {
+    format!(
+        "{source}:{header_line}: the table `{}` names documents, but its header is not read as routes, so its rows count as prose links (not strict_jit); give it a question column (`Task`, `Question`, `When ...`) beside a reading column (`Read`, `Guide`, `Docs`) if it routes",
+        header.trim()
+    )
 }
 
 fn clean_routing_label(line: &str, fallback: &str) -> String {
@@ -3191,6 +3289,17 @@ mod tests {
         .unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink("AGENTS.md", root.join("CLAUDE.md")).unwrap();
+        // Track the files in a repository of its own: a temp dir inside another checkout would
+        // otherwise list nothing, since the enclosing repository does not track these files.
+        for args in [&["init", "-q"][..], &["add", "-A"][..]] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        }
 
         let parsed = parse_repo(&root, "AGENTS.md").unwrap();
         assert!(parsed.dead_anchors.is_empty(), "{:?}", parsed.dead_anchors);
@@ -3219,8 +3328,8 @@ mod tests {
         );
         #[cfg(unix)]
         {
-            assert!(parsed.docs["CLAUDE.md"].is_symlink_alias);
-            assert!(!parsed.docs["AGENTS.md"].is_symlink_alias);
+            assert!(!parsed.docs.contains_key("CLAUDE.md"));
+            assert_eq!(parsed.docs["AGENTS.md"].aliases, ["CLAUDE.md"]);
             let docs_map = read_documents(&root, None, &RepoConfig::default()).unwrap();
             assert!(docs_map.contains_key("AGENTS.md"));
             assert!(!docs_map.contains_key("CLAUDE.md"));

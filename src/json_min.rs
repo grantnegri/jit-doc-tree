@@ -139,13 +139,16 @@ fn parse_string(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
             }
             continue;
         }
-        let s = std::str::from_utf8(&bytes[*pos..]).map_err(|_| "Invalid UTF-8".to_string())?;
-        let ch = s
-            .chars()
-            .next()
-            .ok_or_else(|| "EOF in string".to_string())?;
-        out.push(ch);
-        *pos += ch.len_utf8();
+        // Copy the whole run up to the next quote or backslash. Both are ASCII, so the
+        // run ends on a character boundary and each byte is validated once.
+        let run = bytes[*pos..]
+            .iter()
+            .position(|&b| b == b'"' || b == b'\\')
+            .map_or(bytes.len(), |n| *pos + n);
+        out.push_str(
+            std::str::from_utf8(&bytes[*pos..run]).map_err(|_| "Invalid UTF-8".to_string())?,
+        );
+        *pos = run;
     }
     Err("Unterminated JSON string".to_string())
 }
@@ -241,4 +244,45 @@ pub fn json_escape(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn string(input: &str) -> Result<String, String> {
+        match parse_json(input)? {
+            JsonValue::Str(s) => Ok(s),
+            other => Err(format!("not a string: {other:?}")),
+        }
+    }
+
+    #[test]
+    fn strings_keep_multibyte_text_and_escapes() {
+        assert_eq!(string(r#""héllo — 世界 🎾""#).unwrap(), "héllo — 世界 🎾");
+        assert_eq!(
+            string(r#""a\"b\\c\/d\n\t\u00e9é\u0041""#).unwrap(),
+            "a\"b\\c/d\n\t\u{e9}\u{e9}A"
+        );
+        assert_eq!(string("\"raw\nnewline\"").unwrap(), "raw\nnewline");
+        assert_eq!(string(r#""""#).unwrap(), "");
+    }
+
+    #[test]
+    fn string_errors_name_the_same_defect() {
+        assert_eq!(string(r#""世界"#).unwrap_err(), "Unterminated JSON string");
+        assert_eq!(string(r#""a\"#).unwrap_err(), "Unterminated escape");
+        assert_eq!(string(r#""\q""#).unwrap_err(), "Unknown escape \\q");
+        assert_eq!(
+            string(r#""\u12zz""#).unwrap_err(),
+            "Invalid hex in \\u escape"
+        );
+        assert_eq!(string(r#""\u12"#).unwrap_err(), "Truncated \\u escape");
+    }
+
+    #[test]
+    fn long_strings_parse_in_linear_time() {
+        let body = "é".repeat(2_000_000);
+        assert_eq!(string(&format!("\"{body}\"")).unwrap(), body);
+    }
 }

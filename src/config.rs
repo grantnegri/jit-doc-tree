@@ -205,8 +205,18 @@ impl RepoConfig {
         {
             return false;
         }
-        let default_excluded = path.starts_with(".claude/") || path.starts_with("crates/vendor/");
-        !eval_rule_list(path, &self.exclude_prefixes, default_excluded)
+        !eval_rule_list(
+            path,
+            &self.exclude_prefixes,
+            Self::default_excluded_folder(path).is_some(),
+        )
+    }
+
+    /// The folder that the inventory leaves out unless the configuration opts it in.
+    pub fn default_excluded_folder(path: &str) -> Option<&'static str> {
+        [".claude/", "crates/vendor/"]
+            .into_iter()
+            .find(|folder| path.starts_with(folder))
     }
 
     pub fn is_unrouted(&self, path: &str) -> bool {

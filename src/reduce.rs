@@ -40,6 +40,8 @@ pub struct SummaryMetrics {
     pub reachable_docs: usize,
     pub strict_jit_reachable_docs: usize,
     pub orphan_docs: usize,
+    /// Documents marked as intentionally unrouted that no route reaches; `total_docs` includes them.
+    pub unrouted_docs: usize,
     pub raw_edges: usize,
     pub dag_edges: usize,
     pub transitive_reduced_edges: usize,
@@ -575,7 +577,9 @@ fn compute_fat_hub_bypasses(repo: &ParsedRepo, compiled: &CompiledGraph) -> Vec<
     let mut out = Vec::new();
     for (hub, child_costs) in children_by_hub {
         let hub_node = &repo.docs[&hub];
-        let router = reachable_router_for(&hub, repo, compiled);
+        let children: Vec<&str> = child_costs.keys().map(String::as_str).collect();
+        let router = crate::fix::bypass_router(repo, compiled, &hub, &children)
+            .unwrap_or_else(|| reachable_router_for(&hub, repo, compiled));
         let router_tokens = repo
             .docs
             .get(&router)
@@ -686,22 +690,28 @@ fn declared_router_chain_reaches_root(
 }
 
 fn compute_orphan_plan(repo: &ParsedRepo, compiled: &CompiledGraph) -> Vec<OrphanWirePlan> {
-    let mut out = Vec::new();
-    for p in compiled.paths.values() {
-        if !p.reachable {
+    let orphans: Vec<&CompiledPath> = compiled
+        .paths
+        .values()
+        .filter(|p| !p.reachable && !repo.docs[&p.target].intentionally_unrouted)
+        .collect();
+    let names: Vec<&str> = orphans.iter().map(|p| p.target.as_str()).collect();
+    let owners = crate::fix::owners_for(repo, compiled, &names);
+    orphans
+        .into_iter()
+        .map(|p| {
             let node = &repo.docs[&p.target];
-            if node.intentionally_unrouted {
-                continue;
-            }
-            out.push(OrphanWirePlan {
+            OrphanWirePlan {
                 orphan: p.target.clone(),
-                recommended_router: reachable_router_for(&p.target, repo, compiled),
+                recommended_router: owners[&p.target].file().map_or_else(
+                    || reachable_router_for(&p.target, repo, compiled),
+                    str::to_string,
+                ),
                 subsystem: node.subsystem.clone(),
                 full_tokens: node.metrics.full_tokens,
-            });
-        }
-    }
-    out
+            }
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -721,11 +731,11 @@ fn compute_summary(
     let reachable_paths: Vec<&CompiledPath> =
         compiled.paths.values().filter(|p| p.reachable).collect();
     let reachable_docs = reachable_paths.len();
-    let orphan_docs = compiled
-        .paths
-        .values()
-        .filter(|p| !p.reachable && !repo.docs[&p.target].intentionally_unrouted)
+    let unreached = || compiled.paths.values().filter(|p| !p.reachable);
+    let orphan_docs = unreached()
+        .filter(|p| !repo.docs[&p.target].intentionally_unrouted)
         .count();
+    let unrouted_docs = unreached().count() - orphan_docs;
 
     let mut path_totals: Vec<usize> = reachable_paths.iter().map(|p| p.tokens.total).collect();
     path_totals.sort_unstable();
@@ -767,6 +777,7 @@ fn compute_summary(
         reachable_docs,
         strict_jit_reachable_docs: compiled.strict_jit_reachable.len(),
         orphan_docs,
+        unrouted_docs,
         raw_edges: repo.edges.len(),
         dag_edges,
         transitive_reduced_edges,
@@ -811,7 +822,7 @@ mod tests {
             read_in_full: false,
             metrics: parse_doc_metrics(tokens_text),
             subsystem: "Workspace".to_string(),
-            is_symlink_alias: false,
+            aliases: Vec::new(),
         }
     }
 

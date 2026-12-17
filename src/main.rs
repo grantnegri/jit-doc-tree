@@ -4,11 +4,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use jit_doc_tree::content::{check_preserved, render_inventory};
+use jit_doc_tree::content::{Startup, check_preserved, render_inventory};
 use jit_doc_tree::git_tree::validate_rev_arg;
 use jit_doc_tree::graph::{AGENTS_MD_MAX_BYTES, CODEX_CHAIN_MAX_BYTES};
 use jit_doc_tree::parser::{
-    load_config, load_config_at_rev, read_documents, read_preserve_before_documents,
+    link_routed_docs, load_config, load_config_at_rev, parse_repo_at_rev_with_options,
+    parse_repo_with_options, read_documents, read_documents_with_aliases,
+    read_preserve_before_documents,
 };
 use jit_doc_tree::{
     AnalysisBundle, analyze_repo_at_rev_with_options, analyze_repo_with_options, render,
@@ -34,7 +36,7 @@ USAGE:
 
 SUBCOMMANDS:
     validate   Check active routes, anchors, directives, strict cycles and instruction byte limits
-    fix        Wire orphans and bypass fat hubs by adding routes to the recommended router (dry run unless --apply)
+    fix        Wire orphans and bypass fat hubs from the file that owns them (dry run unless --apply)
     compile    Show representative scoped routes, constraints, and token costs by destination (JSON or Markdown)
     reduce     Compute a document-level graph projection and identify fat-hub bypasses
     graph      Render Mermaid, DOT, or JSON graph
@@ -52,8 +54,11 @@ OPTIONS:
     --max-instruction-chain-bytes <N>   Maximum root-to-leaf AGENTS.md chain byte ceiling [default: 32768]
     --json                              (validate) Emit structured JSON validation summary
     --before <REV>                      (preserve) Revision that holds the original documents [default: HEAD]
-    --ledger <PATH>                     (preserve) Lines of `<id> moved <path>` or `<id> dropped <reason>`
+    --ledger <PATH>                     (preserve) Lines of `<id> moved <path>[#<anchor>]`, `<id> corrected <reason>`, or `<id> dropped <reason>`
     --apply                             (fix) Write the drafted routes; rolls back if checks get worse
+    --all-names                         (inventory) List every name that several documents put in code spans
+    --folder-indexes                    (fix) Build DOC-INDEX.md folder indexes for orphans that no existing file owns
+    --fat-hub-bypasses                  (fix) Draft a row that bypasses each fat hub (reported as a note otherwise)
     --format <FMT>                      Output format: json | mermaid | dot | markdown [default varies by subcommand]
     --collapse-leaves                   Group terminal leaves by subsystem under each router in Mermaid output
     --include-skills                    Include workspace .agents/skills and global ~/.codex/skills in validation/graph
@@ -76,6 +81,9 @@ struct CliOpts {
     max_instruction_chain_bytes: usize,
     json: bool,
     apply: bool,
+    all_names: bool,
+    folder_indexes: bool,
+    fat_hub_bypasses: bool,
     before: Option<String>,
     ledger: Option<PathBuf>,
     format: Option<String>,
@@ -114,6 +122,9 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<Cli
         max_instruction_chain_bytes: CODEX_CHAIN_MAX_BYTES,
         json: false,
         apply: false,
+        all_names: false,
+        folder_indexes: false,
+        fat_hub_bypasses: false,
         before: None,
         ledger: None,
         format: None,
@@ -191,6 +202,9 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<Cli
             }
             "--json" => opts.json = true,
             "--apply" => opts.apply = true,
+            "--all-names" => opts.all_names = true,
+            "--folder-indexes" => opts.folder_indexes = true,
+            "--fat-hub-bypasses" => opts.fat_hub_bypasses = true,
             "--before" => {
                 i += 1;
                 let rev = rest.get(i).ok_or("missing --before value")?;
@@ -282,6 +296,16 @@ fn write_or_print(path: Option<&Path>, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The folder whose tasks load an instruction file by themselves: `""` for every task, or the folder of a nested
+/// `AGENTS.md`, which loads only where the agent works under it.
+fn startup_folder(path: &str, root_doc: &str, config: &jit_doc_tree::config::RepoConfig) -> String {
+    if path == root_doc || config.is_explicit_startup(path) || path.starts_with(".agents/rules/") {
+        return String::new();
+    }
+    path.rsplit_once('/')
+        .map_or_else(String::new, |(folder, _)| folder.to_string())
+}
+
 fn instruction_chains<'a>(
     files: impl Iterator<Item = (&'a Path, usize)>,
 ) -> BTreeMap<&'a Path, usize> {
@@ -330,6 +354,7 @@ fn json_escape_str(s: &str) -> String {
 
 fn run_validate(
     bundle: &AnalysisBundle,
+    drafted: &[(String, usize)],
     max_startup_bytes: usize,
     max_chain_bytes: usize,
     as_json: bool,
@@ -347,20 +372,23 @@ fn run_validate(
     };
     let m = &bundle.reduced.metrics;
     let docs = &bundle.repo.docs;
-    let chains = instruction_chains(
-        docs.values()
-            .map(|doc| (Path::new(&doc.path), doc.metrics.full_bytes)),
-    );
+    let chains = instruction_chains(docs.values().flat_map(|doc| {
+        std::iter::once(&doc.path)
+            .chain(&doc.aliases)
+            .map(|path| (Path::new(path.as_str()), doc.metrics.full_bytes))
+    }));
     let max_chain = chains.values().copied().max().unwrap_or(0);
     let oversized_files: Vec<_> = docs
         .values()
         .filter(|doc| {
-            jit_doc_tree::parser::is_client_instruction_file(
-                &doc.path,
-                &bundle.repo.root_doc,
-                &bundle.repo.config,
-            ) && !doc.is_symlink_alias
-                && doc.metrics.full_bytes > max_startup_bytes
+            doc.metrics.full_bytes > max_startup_bytes
+                && std::iter::once(&doc.path).chain(&doc.aliases).any(|path| {
+                    jit_doc_tree::parser::is_client_instruction_file(
+                        path,
+                        &bundle.repo.root_doc,
+                        &bundle.repo.config,
+                    )
+                })
         })
         .collect();
     let oversized_chains: Vec<_> = chains
@@ -373,6 +401,7 @@ fn run_validate(
         && m.strict_jit_sccs == 0
         && m.unsatisfiable_paths == 0
         && bundle.repo.directive_errors.is_empty()
+        && drafted.is_empty()
         && m.startup_bytes <= max_startup_bytes
         && oversized_files.is_empty()
         && oversized_chains.is_empty();
@@ -406,11 +435,12 @@ fn run_validate(
             .map(|s| s.frontmatter_tokens)
             .sum();
         let payload = format!(
-            "{{\n  \"ok\": {ok},\n  \"reachable_docs\": {},\n  \"total_docs\": {},\n  \"strict_jit_reachable_docs\": {},\n  \"orphan_docs\": {},\n  \"active_dead_links\": {},\n  \"active_dead_anchors\": {},\n  \"sealed_dead_links\": {},\n  \"sealed_dead_anchors\": {},\n  \"strict_jit_sccs\": {},\n  \"unsatisfiable_paths\": {},\n  \"directive_errors\": {},\n  \"startup_bytes\": {},\n  \"max_startup_bytes\": {max_startup_bytes},\n  \"max_repo_instruction_chain_bytes\": {max_chain},\n  \"max_instruction_chain_bytes\": {max_chain_bytes},\n  \"oversized_files\": [{}],\n  \"oversized_chains\": [{}],\n  \"skill_count\": {total_skills},\n  \"script_backed_skills\": {script_backed},\n  \"skill_frontmatter_tokens\": {frontmatter_tokens},\n  \"notes\": [{}]\n}}\n",
+            "{{\n  \"ok\": {ok},\n  \"reachable_docs\": {},\n  \"total_docs\": {},\n  \"strict_jit_reachable_docs\": {},\n  \"orphan_docs\": {},\n  \"unrouted_docs\": {},\n  \"active_dead_links\": {},\n  \"active_dead_anchors\": {},\n  \"sealed_dead_links\": {},\n  \"sealed_dead_anchors\": {},\n  \"strict_jit_sccs\": {},\n  \"unsatisfiable_paths\": {},\n  \"directive_errors\": {},\n  \"drafted_rows\": {},\n  \"startup_bytes\": {},\n  \"max_startup_bytes\": {max_startup_bytes},\n  \"max_repo_instruction_chain_bytes\": {max_chain},\n  \"max_instruction_chain_bytes\": {max_chain_bytes},\n  \"oversized_files\": [{}],\n  \"oversized_chains\": [{}],\n  \"skill_count\": {total_skills},\n  \"script_backed_skills\": {script_backed},\n  \"skill_frontmatter_tokens\": {frontmatter_tokens},\n  \"notes\": [{}]\n}}\n",
             m.reachable_docs,
             m.total_docs,
             m.strict_jit_reachable_docs,
             m.orphan_docs,
+            m.unrouted_docs,
             m.active_dead_links,
             m.active_dead_anchors,
             m.sealed_dead_links,
@@ -418,6 +448,7 @@ fn run_validate(
             m.strict_jit_sccs,
             m.unsatisfiable_paths,
             bundle.repo.directive_errors.len(),
+            drafted.len(),
             m.startup_bytes,
             oversized_files_json.join(","),
             oversized_chains_json.join(","),
@@ -447,18 +478,24 @@ fn run_validate(
         };
 
         let line = format!(
-            "validate: {} (docs={}/{}, strict_jit={}, orphans={}, active_dead_links={}, active_dead_anchors={}, sealed_dead=({}/{}), strict_sccs={}, unsatisfiable={}, startup_bytes={}/{}, max_repo_instruction_chain={}/{}{})\n",
+            "validate: {} (docs={}/{}, strict_jit={}, orphans={}{}, active_dead_links={}, active_dead_anchors={}, sealed_dead=({}/{}), strict_sccs={}, unsatisfiable={}, drafted_rows={}, startup_bytes={}/{}, max_repo_instruction_chain={}/{}{})\n",
             if ok { "PASS" } else { "FAIL" },
             m.reachable_docs,
-            m.total_docs,
+            m.total_docs - m.unrouted_docs,
             m.strict_jit_reachable_docs,
             m.orphan_docs,
+            if m.unrouted_docs > 0 {
+                format!(", unrouted={}", m.unrouted_docs)
+            } else {
+                String::new()
+            },
             m.active_dead_links,
             m.active_dead_anchors,
             m.sealed_dead_links,
             m.sealed_dead_anchors,
             m.strict_jit_sccs,
             m.unsatisfiable_paths,
+            drafted.len(),
             m.startup_bytes,
             max_startup_bytes,
             max_chain,
@@ -483,11 +520,30 @@ fn run_validate(
 
     if m.orphan_docs > 0 {
         say(format!("Orphan documents ({}):", m.orphan_docs));
+        let names: Vec<&str> = bundle
+            .reduced
+            .orphan_plan
+            .iter()
+            .map(|o| o.orphan.as_str())
+            .collect();
+        let owners = jit_doc_tree::fix::owners_for(&bundle.repo, &bundle.compiled, &names);
         for o in &bundle.reduced.orphan_plan {
-            let hint = match bundle.repo.code_mentions.get(&o.orphan) {
+            let hint = match bundle
+                .repo
+                .code_mentions
+                .get(&o.orphan)
+                .and_then(|m| m.first())
+            {
                 Some((doc, line)) => format!(" (named in code at {doc}:{line}, not linked)"),
                 None => String::new(),
             };
+            if owners[&o.orphan] == jit_doc_tree::fix::Owner::Unowned {
+                say(format!(
+                    "  - {} -> needs a domain route: no index owns its folder{hint}",
+                    o.orphan
+                ));
+                continue;
+            }
             say(format!(
                 "  - {} -> suggest `{}`{hint}",
                 o.orphan, o.recommended_router
@@ -504,6 +560,12 @@ fn run_validate(
         say(format!(
             "Active dead anchor: {}:{} `{}` -> `{}`",
             d.from, d.line, d.raw_target, d.resolved
+        ));
+    }
+    for (path, line) in drafted {
+        say(format!(
+            "Drafted row: {path}:{line} starts with `{}`; rewrite the question",
+            jit_doc_tree::fix::DRAFT_MARKER.trim_end()
         ));
     }
     for scc in &bundle.reduced.strict_sccs {
@@ -535,7 +597,12 @@ fn run() -> Result<ExitCode, String> {
     if opts.sub == "inventory" {
         let config = load_config(&repo_root, opts.config.as_deref())?;
         let docs = read_documents(&repo_root, opts.rev.as_deref(), &config)?;
-        write_or_print(opts.out.as_deref(), &render_inventory(&docs))?;
+        let inventory = render_inventory(
+            &docs,
+            |path| jit_doc_tree::parser::is_client_instruction_file(path, &opts.root_doc, &config),
+            opts.all_names,
+        );
+        write_or_print(opts.out.as_deref(), &inventory)?;
         return Ok(ExitCode::SUCCESS);
     }
     if opts.sub == "preserve" {
@@ -549,7 +616,15 @@ fn run() -> Result<ExitCode, String> {
             &before_config,
             &config,
         )?;
-        let after = read_documents(&repo_root, opts.rev.as_deref(), &config)?;
+        let (mut after, aliases) =
+            read_documents_with_aliases(&repo_root, opts.rev.as_deref(), &config)?;
+        for (alias, owner) in &aliases {
+            if before_state.docs.contains_key(alias)
+                && let Some(text) = after.get(owner).cloned()
+            {
+                after.insert(alias.clone(), text);
+            }
+        }
         let ledger = match &opts.ledger {
             Some(path) if !path.exists() => {
                 eprintln!(
@@ -562,12 +637,29 @@ fn run() -> Result<ExitCode, String> {
                 .map_err(|e| format!("failed to read ledger `{}`: {e}", path.display()))?,
             None => String::new(),
         };
-        let (mut report, ok) = check_preserved(
-            |path| jit_doc_tree::parser::is_client_instruction_file(path, &opts.root_doc, &config),
-            &before_state.docs,
-            &after,
-            &ledger,
-            |path| {
+        let routed = match opts.rev.as_deref() {
+            Some(rev) => parse_repo_at_rev_with_options(
+                &repo_root,
+                rev,
+                &opts.root_doc,
+                &[],
+                opts.config.as_deref(),
+            ),
+            None => {
+                parse_repo_with_options(&repo_root, &opts.root_doc, &[], opts.config.as_deref())
+            }
+        }
+        .map(|repo| link_routed_docs(&repo))
+        .unwrap_or_default();
+        let startup = Startup {
+            scope: Box::new(|path| {
+                jit_doc_tree::parser::is_client_instruction_file(path, &opts.root_doc, &config)
+                    .then(|| startup_folder(path, &opts.root_doc, &config))
+            }),
+            routed: Box::new(|path| routed.contains(path)),
+        };
+        let (mut report, ok) =
+            check_preserved(&startup, &before_state.docs, &after, &ledger, |path| {
                 after.get(path).cloned().or_else(|| {
                     if opts.rev.is_none() {
                         fs::read_to_string(repo_root.join(path)).ok()
@@ -575,8 +667,7 @@ fn run() -> Result<ExitCode, String> {
                         None
                     }
                 })
-            },
-        )?;
+            })?;
         if before_state.excluded_still_present > 0 || !before_state.excluded_deleted.is_empty() {
             use std::fmt::Write as _;
             let _ = writeln!(
@@ -622,40 +713,24 @@ fn run() -> Result<ExitCode, String> {
                 "`fix` edits the working tree and cannot be combined with --rev".to_string(),
             );
         }
-        let outcome = jit_doc_tree::fix::run_fix(
+        let options = jit_doc_tree::fix::FixOptions {
+            folder_indexes: opts.folder_indexes,
+            fat_hub_bypasses: opts.fat_hub_bypasses,
+            max_startup_bytes: opts.max_startup_bytes,
+        };
+        let outcome = jit_doc_tree::fix::run_fix_with(
             &repo_root,
             &opts.root_doc,
             opts.fat_hub_tokens,
             &skill_dirs,
             opts.config.as_deref(),
             opts.apply,
+            &options,
         )?;
-        for insertion in &outcome.plan {
-            println!("{}", insertion.describe());
-        }
-        if outcome.plan.is_empty() {
-            println!("fix: nothing to repair (no orphans or fat-hub bypasses)");
-            return Ok(ExitCode::SUCCESS);
-        }
-        if let Some(reason) = &outcome.rollback_reason {
-            eprintln!("fix: rolled back all edits because {reason}");
-            return Ok(ExitCode::from(1));
-        }
-        if outcome.applied {
-            let routers: std::collections::BTreeSet<_> =
-                outcome.plan.iter().map(|p| p.router.as_str()).collect();
-            println!(
-                "applied {} routes in {} files; review wording of drafted questions",
-                outcome.plan.len(),
-                routers.len()
-            );
-        } else {
-            println!(
-                "{} routes drafted (dry run); rerun with --apply to write them",
-                outcome.plan.len()
-            );
-        }
-        return Ok(ExitCode::SUCCESS);
+        let rendered = jit_doc_tree::fix::render_outcome(&outcome);
+        print!("{}", rendered.stdout);
+        eprint!("{}", rendered.stderr);
+        return Ok(ExitCode::from(rendered.exit_code));
     }
     let bundle = match opts.rev.as_deref() {
         Some(rev) => analyze_repo_at_rev_with_options(
@@ -678,8 +753,14 @@ fn run() -> Result<ExitCode, String> {
     match opts.sub.as_str() {
         "validate" => {
             let as_json = opts.json || opts.format.as_deref() == Some("json");
+            let drafted = jit_doc_tree::fix::drafted_rows(
+                &repo_root,
+                opts.rev.as_deref(),
+                &bundle.repo.config,
+            )?;
             run_validate(
                 &bundle,
+                &drafted,
                 opts.max_startup_bytes,
                 opts.max_instruction_chain_bytes,
                 as_json,

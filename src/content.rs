@@ -174,6 +174,36 @@ fn sentences(text: &str) -> Vec<&str> {
     out
 }
 
+/// Whether text reads as a requirement: the RFC 2119 keywords and the imperatives that pull-request templates and
+/// style guides use. An agent-chosen heuristic: comments and headings without one are not statements, so a
+/// table-of-contents marker or a title may change without a ledger line.
+fn states_a_rule(text: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "must",
+        "shall",
+        "should",
+        "required",
+        "require",
+        "requires",
+        "never",
+        "always",
+        "forbidden",
+        "prohibited",
+        "mandatory",
+        "avoid",
+        "ensure",
+        "please",
+        "remember",
+        "don't",
+    ];
+    const PHRASES: &[&str] = &["do not", "make sure", "not allowed"];
+    let lower = text.to_lowercase();
+    lower
+        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .any(|word| WORDS.contains(&word))
+        || PHRASES.iter().any(|phrase| lower.contains(phrase))
+}
+
 fn list_item(line: &str) -> Option<&str> {
     let trimmed = line.trim_start();
     let rest = trimmed
@@ -245,6 +275,7 @@ pub fn statements(doc: &str, markdown: &str) -> Vec<Statement> {
     let lines: Vec<&str> = markdown.lines().collect();
     let mut fence: Option<&str> = None;
     let mut in_comment = false;
+    let mut comment: Option<(usize, String)> = None;
     for (index, raw) in lines.iter().enumerate() {
         let number = index + 1;
         let line = raw.trim_start().trim_start_matches("> ").trim_end();
@@ -258,7 +289,21 @@ pub fn statements(doc: &str, markdown: &str) -> Vec<Statement> {
         }
         if in_comment || line.starts_with("<!--") {
             reader.close();
+            let (_, raw) = comment.get_or_insert_with(|| (number, String::new()));
+            if !raw.is_empty() {
+                raw.push(' ');
+            }
+            raw.push_str(line);
             in_comment = !line.contains("-->");
+            if !in_comment && let Some((start, raw)) = comment.take() {
+                let body = raw.trim_start_matches("<!--");
+                let body = body.split("-->").next().unwrap_or("").trim();
+                if !body.starts_with("jit") && states_a_rule(body) {
+                    for sentence in sentences(body) {
+                        reader.push(start, sentence, false);
+                    }
+                }
+            }
             continue;
         }
         if let Some(mark) = ["```", "~~~"]
@@ -272,6 +317,10 @@ pub fn statements(doc: &str, markdown: &str) -> Vec<Statement> {
         } else if line.starts_with('#') && line.trim_start_matches('#').starts_with(' ') {
             reader.close();
             reader.heading = line.trim_start_matches('#').trim().to_string();
+            if states_a_rule(&reader.heading) {
+                let heading = reader.heading.clone();
+                reader.push(number, &heading, false);
+            }
         } else if line.starts_with('|') {
             reader.close();
             let names_columns = lines.get(index + 1).is_some_and(|next| is_table_rule(next));
@@ -298,21 +347,22 @@ pub fn all_statements(docs: &BTreeMap<String, String>) -> Vec<Statement> {
         .collect()
 }
 
+/// Words separated by single spaces, without the `\` that continues a command on the next line.
+fn unbroken(text: &str) -> String {
+    text.split_whitespace()
+        .filter(|word| *word != "\\")
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn code_span_pairs(text: &str) -> Vec<(String, String)> {
     text.split('`')
         .skip(1)
         .step_by(2)
         .filter_map(|span| {
-            let display = span.split_whitespace().collect::<Vec<_>>().join(" ");
+            let display = unbroken(span);
             (!display.is_empty()).then(|| (display.to_lowercase(), display))
         })
-        .collect()
-}
-
-fn code_spans(text: &str) -> Vec<String> {
-    code_span_pairs(text)
-        .into_iter()
-        .map(|(lower, _)| lower)
         .collect()
 }
 
@@ -343,8 +393,19 @@ fn specifics(statement: &Statement) -> BTreeMap<String, String> {
     out
 }
 
-/// Every statement with its ID, then what more than one document repeats or names.
-pub fn render_inventory(docs: &BTreeMap<String, String>) -> String {
+/// A code span that says something by itself: not punctuation, and not one plain lowercase word such as a branch
+/// or tool name (`main`, `git`, `npm`).
+fn names_something(span: &str) -> bool {
+    span.chars().any(char::is_alphanumeric) && !(span.chars().all(|c| c.is_ascii_lowercase()))
+}
+
+/// Every statement with its ID, then what more than one document repeats or names. Of the names, only those in an
+/// instruction file (`is_instruction_file`) or stated differently in each document are listed, unless `all_names`.
+pub fn render_inventory(
+    docs: &BTreeMap<String, String>,
+    is_instruction_file: impl Fn(&str) -> bool,
+    all_names: bool,
+) -> String {
     let all = all_statements(docs);
     let mut out = format!(
         "inventory: {} statements in {} documents\n",
@@ -364,7 +425,8 @@ pub fn render_inventory(docs: &BTreeMap<String, String>) -> String {
         let _ = writeln!(out, "    {count:>5} {folder}");
     }
     let mut repeated: BTreeMap<&str, Vec<&Statement>> = BTreeMap::new();
-    let mut named: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    type Mentions<'a> = (String, BTreeSet<&'a str>, BTreeSet<&'a str>);
+    let mut named: BTreeMap<String, Mentions> = BTreeMap::new();
     let mut place = ("", "");
     for statement in &all {
         if place.0 != statement.doc {
@@ -387,8 +449,12 @@ pub fn render_inventory(docs: &BTreeMap<String, String>) -> String {
             continue;
         }
         repeated.entry(&statement.key).or_default().push(statement);
-        for span in code_spans(&statement.text) {
-            named.entry(span).or_default().insert(&statement.doc);
+        for (lower, display) in code_span_pairs(&statement.text) {
+            let (_, docs, keys) = named
+                .entry(lower)
+                .or_insert_with(|| (display, BTreeSet::new(), BTreeSet::new()));
+            docs.insert(&statement.doc);
+            keys.insert(&statement.key);
         }
     }
     let repeated: Vec<_> = repeated
@@ -409,17 +475,34 @@ pub fn render_inventory(docs: &BTreeMap<String, String>) -> String {
             places.join(", ")
         );
     }
-    named.retain(|_, docs| docs.len() > 1);
+    named.retain(|_, (_, docs, _)| docs.len() > 1);
+    let (mut meaningless, mut identical) = (0usize, 0usize);
+    let mut listed = Vec::new();
+    for (display, docs, keys) in named.into_values() {
+        if !all_names && !names_something(&display) {
+            meaningless += 1;
+        } else if !all_names && keys.len() < 2 && !docs.iter().any(|doc| is_instruction_file(doc)) {
+            identical += 1;
+        } else {
+            listed.push((display, docs));
+        }
+    }
     let _ = write!(
         out,
         "\nnamed in more than one document (compare what each says): {}\n",
-        named.len()
+        listed.len()
     );
-    for (span, docs) in named {
+    for (span, docs) in listed {
         let _ = writeln!(
             out,
             "    `{span}` ({})",
             docs.into_iter().collect::<Vec<_>>().join(", ")
+        );
+    }
+    if meaningless + identical > 0 {
+        let _ = writeln!(
+            out,
+            "left out: {meaningless} names with no meaning alone (punctuation, one lowercase word), {identical} stated identically outside instruction files (listed above under repeated); `--all-names` lists every one\n"
         );
     }
     out
@@ -548,11 +631,76 @@ fn followed_a_move(old: &str, new: &str, after: &BTreeMap<String, String>) -> bo
         && old.rsplit('/').next() == new.rsplit('/').next()
 }
 
+/// The folder whose tasks load a file by itself, as a function of the file's path.
+type ScopeOf<'a> = Box<dyn Fn(&str) -> Option<String> + 'a>;
+
+/// What agents load without a link, and what a link route from the startup file reaches.
+pub struct Startup<'a> {
+    /// The folder whose tasks load a file's instructions by themselves (`""` for every task), or `None` when no
+    /// client loads the file without a link.
+    pub scope: ScopeOf<'a>,
+    /// Whether a link route from the startup file reaches the document.
+    pub routed: Box<dyn Fn(&str) -> bool + 'a>,
+}
+
+impl Startup<'_> {
+    /// No file loads by itself and nothing is routed.
+    pub fn none() -> Startup<'static> {
+        Startup {
+            scope: Box::new(|_| None),
+            routed: Box::new(|_| false),
+        }
+    }
+}
+
+/// Instructions loaded in folder `new` reach every task that folder `old` serves.
+fn covers(new: &str, old: &str) -> bool {
+    new.is_empty() || old == new || old.starts_with(&format!("{new}/"))
+}
+
+/// A local link whose label is the path it names, such as a code span turned into a link, reads as the path.
+fn unwrap_path_links(text: &str) -> String {
+    rewrite_links(text, |is_image, label, target_raw, out| {
+        let target = clean_link_target(target_raw);
+        let target = target.split('#').next().unwrap_or("");
+        let target = target.trim_start_matches("./");
+        let shown = label.trim().trim_matches('`').trim_start_matches("./");
+        let path_like = |path: &str| {
+            !path.is_empty() && !path.contains(char::is_whitespace) && path.contains(['.', '/'])
+        };
+        let same = path_like(target)
+            && path_like(shown)
+            && (shown.ends_with(target) || target.ends_with(shown));
+        if !is_image && same && !crate::parser::has_external_scheme(target) {
+            out.push_str(label);
+        } else {
+            if is_image {
+                out.push('!');
+            }
+            let _ = write!(out, "[{label}]({target_raw})");
+        }
+    })
+}
+
+/// Statements that share one ID, in the order they first appear.
+fn by_id(indices: &[usize], statements: &[Statement]) -> Vec<(String, Vec<usize>)> {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for &idx in indices {
+        let id = statements[idx].id();
+        match groups.iter_mut().find(|(known, _)| *known == id) {
+            Some((_, found)) => found.push(idx),
+            None => groups.push((id, vec![idx])),
+        }
+    }
+    groups
+}
+
 /// Account for every statement of `before` in `after`. `read` returns the text of any current repository file.
 /// Returns the report and whether everything is accounted for.
-/// `is_startup` names the files agents load without a link; it reports rules that left them.
+/// `startup` names the files agents load without a link and the documents a route from them reaches; it reports rules
+/// that left startup. A statement that was repeated and still stands in another document needs no ledger line.
 pub fn check_preserved(
-    is_startup: impl Fn(&str) -> bool,
+    startup: &Startup,
     before: &BTreeMap<String, String>,
     after: &BTreeMap<String, String>,
     ledger: &str,
@@ -563,6 +711,7 @@ pub fn check_preserved(
     let after_all = all_statements(after);
     let mut after_by_doc: BTreeMap<(String, String), VecDeque<usize>> = BTreeMap::new();
     let mut after_any: BTreeMap<String, VecDeque<usize>> = BTreeMap::new();
+    let mut docs_by_key: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for (idx, statement) in after_all.iter().enumerate() {
         after_by_doc
             .entry((statement.doc.clone(), statement.key.clone()))
@@ -572,6 +721,10 @@ pub fn check_preserved(
             .entry(statement.key.clone())
             .or_default()
             .push_back(idx);
+        docs_by_key
+            .entry(&statement.key)
+            .or_default()
+            .insert(&statement.doc);
     }
 
     let mut after_used = vec![false; after_all.len()];
@@ -586,10 +739,15 @@ pub fn check_preserved(
         }
     }
     let mut after_unwrapped: BTreeMap<String, VecDeque<usize>> = BTreeMap::new();
+    let mut after_path_links: BTreeMap<String, VecDeque<usize>> = BTreeMap::new();
     for (idx, statement) in after_all.iter().enumerate() {
         if !after_used[idx] {
             after_unwrapped
                 .entry(normalize_for_plain_local_links(&statement.text))
+                .or_default()
+                .push_back(idx);
+            after_path_links
+                .entry(normalize(&unwrap_path_links(&statement.text)))
                 .or_default()
                 .push_back(idx);
         }
@@ -599,14 +757,46 @@ pub fn check_preserved(
             matched[idx] = take_unused_index(&mut after_unwrapped, &statement.key, &mut after_used);
         }
     }
+    for (idx, statement) in before_all.iter().enumerate() {
+        if matched[idx].is_none() {
+            let key = normalize(&unwrap_path_links(&statement.text));
+            matched[idx] = take_unused_index(&mut after_path_links, &key, &mut after_used);
+        }
+    }
     let kept = matched.iter().flatten().count();
     // A rule still loaded at startup keeps its place when its words became a local link.
-    let startup_keys: BTreeSet<String> = after_all
+    let startup_keys: Vec<(String, String)> = after_all
         .iter()
-        .filter(|s| is_startup(&s.doc))
-        .flat_map(|s| [s.key.clone(), normalize_for_plain_local_links(&s.text)])
+        .filter_map(|s| (startup.scope)(&s.doc).map(|scope| (scope, s)))
+        .flat_map(|(scope, s)| {
+            [
+                (scope.clone(), s.key.clone()),
+                (scope, normalize_for_plain_local_links(&s.text)),
+            ]
+        })
         .collect();
-    let (mut relinked, mut left_startup) = (Vec::new(), Vec::new());
+    let (mut relinked, mut left_startup, mut left_routed) = (Vec::new(), Vec::new(), 0usize);
+    let mut check_startup =
+        |old: &Statement, still_covered: bool, routed_elsewhere: bool, destination: &str| {
+            let Some(old_scope) = (!old.code).then(|| (startup.scope)(&old.doc)).flatten() else {
+                return;
+            };
+            let still_loaded = still_covered
+                || startup_keys
+                    .iter()
+                    .any(|(scope, key)| *key == old.key && covers(scope, &old_scope));
+            if still_loaded {
+                return;
+            }
+            if routed_elsewhere {
+                left_routed += 1;
+            } else {
+                left_startup.push(format!(
+                    "{}:{} -> {destination} {}",
+                    old.doc, old.line, old.text
+                ));
+            }
+        };
     for (old, new) in before_all
         .iter()
         .zip(&matched)
@@ -619,49 +809,90 @@ pub fn check_preserved(
             .filter(|w| !now.iter().any(|n| followed_a_move(w, n, after)))
             .cloned()
             .collect();
-        if !gone.is_empty() {
-            let added: Vec<_> = now.difference(&was).cloned().collect();
-            relinked.push(format!(
-                "{place} `{}` -> `{}`",
-                gone.join("`, `"),
-                added.join("`, `")
-            ));
+        let added: Vec<_> = now.difference(&was).cloned().collect();
+        // A code span that became a link names its target now: say so, as the words did not change.
+        let linked_a_code_span = was.is_empty() && !added.is_empty() && old.text.contains('`');
+        if !gone.is_empty() || linked_a_code_span {
+            let was = if gone.is_empty() {
+                "(no link)".to_string()
+            } else {
+                gone.join("`, `")
+            };
+            relinked.push(format!("{place} `{was}` -> `{}`", added.join("`, `")));
         }
-        if !old.code
-            && is_startup(&old.doc)
-            && !is_startup(&new.doc)
-            && !startup_keys.contains(&old.key)
-        {
-            left_startup.push(format!("{place} {}", old.text));
-        }
+        let still_covered = (!old.code)
+            .then(|| (startup.scope)(&old.doc))
+            .flatten()
+            .is_some_and(|old_scope| {
+                (startup.scope)(&new.doc).is_some_and(|scope| covers(&scope, &old_scope))
+            });
+        let destination = format!("{}:{}", new.doc, new.line);
+        check_startup(old, still_covered, (startup.routed)(&new.doc), &destination);
+    }
+
+    // A statement repeated in several documents that still stands in one other document lost nothing,
+    // unless removing this copy caused the rule to leave startup coverage.
+    let unmatched: Vec<usize> = (0..before_all.len())
+        .filter(|&idx| matched[idx].is_none())
+        .collect();
+    let (deduped, unmatched): (Vec<usize>, Vec<usize>) = unmatched.into_iter().partition(|&idx| {
+        let statement = &before_all[idx];
+        docs_by_key
+            .get(statement.key.as_str())
+            .is_some_and(|docs| docs.iter().any(|doc| *doc != statement.doc))
+    });
+    for &idx in &deduped {
+        let statement = &before_all[idx];
+        let remaining: Vec<&str> = docs_by_key
+            .get(statement.key.as_str())
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|doc| *doc != statement.doc)
+            .collect();
+        let routed_elsewhere = remaining.iter().any(|doc| (startup.routed)(doc));
+        let destination = remaining.join(", ");
+        check_startup(statement, false, routed_elsewhere, &destination);
     }
 
     let mut moved = 0usize;
     let (mut corrected, mut dropped, mut problems, mut missing) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for (idx, statement) in before_all.iter().enumerate() {
-        if matched[idx].is_some() {
-            continue;
-        }
-        let shown = format!(
-            "{} {}:{} {}",
-            statement.id(),
-            statement.doc,
-            statement.line,
-            statement.text
+    let (mut corrected_n, mut dropped_n, mut problems_n, mut missing_n) = (0, 0, 0, 0);
+    for (id, copies) in by_id(&unmatched, &before_all) {
+        let statement = &before_all[copies[0]];
+        let n = copies.len();
+        let mut shown = format!(
+            "{id} {}:{} {}",
+            statement.doc, statement.line, statement.text
         );
-        match ledger.get(&statement.id()) {
-            None => missing.push(shown),
+        if n > 1 {
+            let places: Vec<_> = copies
+                .iter()
+                .map(|&idx| format!("{}:{}", before_all[idx].doc, before_all[idx].line))
+                .collect();
+            let _ = write!(shown, " [{n} copies: {}]", places.join(", "));
+        }
+        match ledger.get(&id) {
+            None => {
+                missing.push(shown);
+                missing_n += n;
+            }
             Some(Disposition::Corrected(reason)) => {
-                corrected.push(format!("{shown}\n        corrected: {reason}"))
+                corrected.push(format!("{shown}\n        corrected: {reason}"));
+                corrected_n += n;
             }
             Some(Disposition::Dropped(reason)) => {
-                dropped.push(format!("{shown}\n        reason: {reason}"))
+                dropped.push(format!("{shown}\n        reason: {reason}"));
+                dropped_n += n;
             }
             Some(Disposition::Moved { path, anchor }) => match read(path) {
-                None => problems.push(format!(
-                    "{shown}\n        moved to {path}, which does not exist"
-                )),
+                None => {
+                    problems.push(format!(
+                        "{shown}\n        moved to {path}, which does not exist"
+                    ));
+                    problems_n += n;
+                }
                 Some(text) => {
                     let target_label = match anchor {
                         Some(a) => format!("{path}#{a}"),
@@ -673,6 +904,7 @@ pub fn check_preserved(
                             problems.push(format!(
                                 "{shown}\n        moved to {path}#{anchor}, which has no `#{anchor}` section"
                             ));
+                            problems_n += n;
                             continue;
                         };
                         let lines: Vec<&str> = text.lines().collect();
@@ -682,8 +914,7 @@ pub fn check_preserved(
                     } else {
                         text.to_lowercase()
                     };
-                    let normalized_haystack: String =
-                        haystack.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let normalized_haystack = unbroken(&haystack);
                     let lost: Vec<_> = specifics(statement)
                         .into_iter()
                         .filter(|(part, _)| {
@@ -693,12 +924,13 @@ pub fn check_preserved(
                         .map(|(_, display)| format!("`{display}`"))
                         .collect();
                     if lost.is_empty() {
-                        moved += 1;
+                        moved += n;
                     } else {
                         problems.push(format!(
                             "{shown}\n        moved to {target_label}, which lacks {}",
                             lost.join(", ")
                         ));
+                        problems_n += n;
                     }
                 }
             },
@@ -706,15 +938,12 @@ pub fn check_preserved(
     }
     let ok = missing.is_empty() && problems.is_empty();
     let mut out = format!(
-        "preserve: {} (statements={}, kept={kept}, moved={moved}, corrected={}, dropped={}, incomplete={}, unaccounted={}, relinked={}, left_startup={})\n",
+        "preserve: {} (statements={}, kept={kept}, moved={moved}, corrected={corrected_n}, dropped={dropped_n}, incomplete={problems_n}, unaccounted={missing_n}, relinked={}, deduped={}, left_startup_routed={left_routed}, left_startup={})\n",
         if ok { "PASS" } else { "FAIL" },
         before_all.len(),
-        corrected.len(),
-        dropped.len(),
-        problems.len(),
-        missing.len(),
         relinked.len(),
-        left_startup.len()
+        deduped.len(),
+        left_startup.len(),
     );
     for (title, rows) in [
         (
@@ -732,7 +961,7 @@ pub fn check_preserved(
             relinked,
         ),
         (
-            "Left startup: kept word for word, but agents no longer load it without a route",
+            "Left startup with no route from startup: kept word for word, but agents do not load it for the same tasks",
             left_startup,
         ),
     ] {
@@ -742,6 +971,19 @@ pub fn check_preserved(
                 let _ = writeln!(out, "    {row}");
             }
         }
+    }
+    if left_routed > 0 {
+        let _ = write!(
+            out,
+            "\nLeft startup, still routed: {left_routed} statements now sit in documents that a route from startup reaches (not listed)\n"
+        );
+    }
+    if !deduped.is_empty() {
+        let _ = write!(
+            out,
+            "\nRemoved duplicates: {} statements were repeated, and an identical statement remains in another document (not listed)\n",
+            deduped.len()
+        );
     }
     Ok((out, ok))
 }
@@ -790,7 +1032,8 @@ mod tests {
             "new/b.md",
             "- never push on Friday, see [rules](../c.md#x)\n",
         )]);
-        let (report, ok) = check_preserved(|_| false, &before, &after, "", |_| None).unwrap();
+        let (report, ok) =
+            check_preserved(&Startup::none(), &before, &after, "", |_| None).unwrap();
         assert!(ok, "{report}");
     }
 
@@ -803,26 +1046,23 @@ mod tests {
         let after = docs(&[("new.md", "# Go\n\nRun `make go` after the wait.\n")]);
         let read = |path: &str| after.get(path).cloned();
         let all = all_statements(&before);
-        let (_, ok) = check_preserved(|_| false, &before, &after, "", read).unwrap();
+        let (_, ok) = check_preserved(&Startup::none(), &before, &after, "", read).unwrap();
         assert!(!ok);
         let ledger = format!(
             "# Notes\n- {} moved new.md#go\n- {} dropped replaced in March\n",
             all[0].id(),
             all[1].id()
         );
-        let (report, ok) = check_preserved(|_| false, &before, &after, &ledger, read).unwrap();
+        let (report, ok) =
+            check_preserved(&Startup::none(), &before, &after, &ledger, read).unwrap();
         assert!(!ok && report.contains("lacks `30`"), "{report}");
         let after = docs(&[(
             "new.md",
             "# Go\n\nRun `make go` once 30 minutes have passed.\n",
         )]);
-        let (report, ok) = check_preserved(
-            |_| false,
-            &before,
-            &after,
-            &ledger,
-            |p| after.get(p).cloned(),
-        )
+        let (report, ok) = check_preserved(&Startup::none(), &before, &after, &ledger, |p| {
+            after.get(p).cloned()
+        })
         .unwrap();
         assert!(
             ok && report.contains("reason: replaced in March"),
@@ -836,13 +1076,9 @@ mod tests {
         let after = docs(&[("new.md", "Run `cargo test` before push.\n")]);
         let id = all_statements(&before)[0].id();
         let ledger = format!("- {id} corrected package.json defines cargo test\n");
-        let (report, ok) = check_preserved(
-            |_| false,
-            &before,
-            &after,
-            &ledger,
-            |p| after.get(p).cloned(),
-        )
+        let (report, ok) = check_preserved(&Startup::none(), &before, &after, &ledger, |p| {
+            after.get(p).cloned()
+        })
         .unwrap();
         assert!(ok, "{report}");
         assert!(report.contains("corrected=1, dropped=0"), "{report}");
@@ -865,7 +1101,7 @@ mod tests {
 
         let wrong_section = format!("- {id} moved new.md#other\n");
         let (report, ok) =
-            check_preserved(|_| false, &before, &after, &wrong_section, read).unwrap();
+            check_preserved(&Startup::none(), &before, &after, &wrong_section, read).unwrap();
         assert!(
             !ok && report.contains("moved to new.md#other, which lacks"),
             "{report}"
@@ -873,7 +1109,7 @@ mod tests {
 
         let missing_section = format!("- {id} moved new.md#missing\n");
         let (report, ok) =
-            check_preserved(|_| false, &before, &after, &missing_section, read).unwrap();
+            check_preserved(&Startup::none(), &before, &after, &missing_section, read).unwrap();
         assert!(
             !ok && report.contains("has no `#missing` section"),
             "{report}"
@@ -881,29 +1117,39 @@ mod tests {
 
         let right_section = format!("- {id} moved new.md#go\n");
         let (report, ok) =
-            check_preserved(|_| false, &before, &after, &right_section, read).unwrap();
+            check_preserved(&Startup::none(), &before, &after, &right_section, read).unwrap();
         assert!(ok && report.contains("moved=1"), "{report}");
     }
 
     #[test]
-    fn deleting_one_duplicate_copy_is_not_absorbed_as_kept_and_counts_match_inventory() {
+    fn a_removed_duplicate_is_accepted_only_while_an_identical_statement_stands_elsewhere() {
         let before = docs(&[("a.md", "Same rule.\n"), ("b.md", "Same rule.\n")]);
         let after = docs(&[("b.md", "Same rule.\n")]);
-        let inv = render_inventory(&before);
+        let inv = render_inventory(&before, |_| false, false);
         assert!(
             inv.contains("inventory: 2 statements in 2 documents"),
             "{inv}"
         );
 
-        let (report, ok) = check_preserved(|_| false, &before, &after, "", |_| None).unwrap();
-        assert!(!ok, "{report}");
+        let (report, ok) =
+            check_preserved(&Startup::none(), &before, &after, "", |_| None).unwrap();
+        assert!(ok, "{report}");
         assert!(
-            report.contains(
-                "statements=2, kept=1, moved=0, corrected=0, dropped=0, incomplete=0, unaccounted=1"
-            ),
+            report.contains("kept=1, moved=0, corrected=0, dropped=0, incomplete=0, unaccounted=0"),
             "{report}"
         );
-        assert!(report.contains("a.md:1 Same rule."), "{report}");
+        assert!(report.contains("deduped=1"), "{report}");
+        assert!(report.contains("Removed duplicates: 1"), "{report}");
+
+        // The last copy going is a loss.
+        let none = docs(&[("b.md", "Other rule.\n")]);
+        let (report, ok) = check_preserved(&Startup::none(), &before, &none, "", |_| None).unwrap();
+        assert!(!ok && report.contains("unaccounted=2"), "{report}");
+        // Two copies in one document do not stand for each other.
+        let twice = docs(&[("a.md", "Same rule.\n\nSame rule.\n")]);
+        let once = docs(&[("a.md", "Same rule.\n")]);
+        let (report, ok) = check_preserved(&Startup::none(), &twice, &once, "", |_| None).unwrap();
+        assert!(!ok && report.contains("unaccounted=1"), "{report}");
     }
 
     #[test]
@@ -919,7 +1165,7 @@ mod tests {
             ("b.md", "Read [spec](https://a.example/v1) for 2 checks.\n"),
         ]);
         let (report, ok) =
-            check_preserved(|_| false, &before, &no_link_after, "", |_| None).unwrap();
+            check_preserved(&Startup::none(), &before, &no_link_after, "", |_| None).unwrap();
         assert!(!ok && report.contains("a.md:1"), "{report}");
 
         // Changing an external URL must fail.
@@ -928,7 +1174,7 @@ mod tests {
             ("b.md", "Read [spec](https://a.example/v2) for 2 checks.\n"),
         ]);
         let (report, ok) =
-            check_preserved(|_| false, &before, &changed_url_after, "", |_| None).unwrap();
+            check_preserved(&Startup::none(), &before, &changed_url_after, "", |_| None).unwrap();
         assert!(!ok && report.contains("b.md:1"), "{report}");
 
         // `moved` rewording that drops the external URL must fail as incomplete.
@@ -943,7 +1189,7 @@ mod tests {
         ]);
         let ledger = format!("- {b_id} moved b.md\n");
         let (report, ok) = check_preserved(
-            |_| false,
+            &Startup::none(),
             &before,
             &moved_dropped_url,
             &ledger,
@@ -965,10 +1211,14 @@ mod tests {
 
     #[test]
     fn inventory_lists_repeats_and_shared_names() {
-        let report = render_inventory(&docs(&[
-            ("a.md", "Use `x`. Same line.\n"),
-            ("b.md", "Avoid `x`. Same line.\n"),
-        ]));
+        let report = render_inventory(
+            &docs(&[
+                ("a.md", "Use `x`. Same line.\n"),
+                ("b.md", "Avoid `x`. Same line.\n"),
+            ]),
+            |_| false,
+            true,
+        );
         assert!(report.contains("repeated word for word: 1"), "{report}");
         assert!(report.contains("`x` (a.md, b.md)"), "{report}");
     }
@@ -1006,13 +1256,9 @@ mod tests {
             .unwrap()
             .id();
         let ledger = format!("- {id_auth} moved docs/AUTH.md#auth\n");
-        let (report, ok) = check_preserved(
-            |_| false,
-            &before,
-            &after,
-            &ledger,
-            |p| after.get(p).cloned(),
-        )
+        let (report, ok) = check_preserved(&Startup::none(), &before, &after, &ledger, |p| {
+            after.get(p).cloned()
+        })
         .unwrap();
         assert!(ok, "{report}");
 
@@ -1025,7 +1271,7 @@ mod tests {
         )]);
         let wrapped_ledger = format!("- {wrapped_stmt_id} moved docs/ci.md#ci\n");
         let (wrapped_report, wrapped_ok) = check_preserved(
-            |_| false,
+            &Startup::none(),
             &wrapped_before,
             &wrapped_after,
             &wrapped_ledger,
@@ -1037,7 +1283,7 @@ mod tests {
         // Missing mixed-case code span reports original casing in `lacks`.
         let missing_after = docs(&[("docs/ci.md", "# CI\n\nUnrelated text.\n")]);
         let (missing_report, missing_ok) = check_preserved(
-            |_| false,
+            &Startup::none(),
             &docs(&[("b.md", "Set `AUTH_TOKEN` first.\n")]),
             &missing_after,
             &format!(

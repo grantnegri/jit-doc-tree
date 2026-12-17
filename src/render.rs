@@ -77,6 +77,7 @@ pub fn render_json(
         m.strict_jit_reachable_docs
     );
     let _ = writeln!(s, "    \"orphan_docs\": {},", m.orphan_docs);
+    let _ = writeln!(s, "    \"unrouted_docs\": {},", m.unrouted_docs);
     let _ = writeln!(s, "    \"raw_edges\": {},", m.raw_edges);
     let _ = writeln!(s, "    \"dag_edges\": {},", m.dag_edges);
     let _ = writeln!(
@@ -587,14 +588,15 @@ pub fn render_markdown(
     let _ = writeln!(out, "# JIT Doc Tree Report");
     let _ = writeln!(
         out,
-        "\n- **Root:** `{}` ({} B / {} tok)\n- **Reachability:** {}/{} docs ({} strict-JIT, {} orphans)\n- **Edges:** {} raw -> {} DAG -> {} transitive-reduced; {} representative final hops\n- **Path Tokens:** mean {} | median {} | p95 {} | max {} | total {}",
+        "\n- **Root:** `{}` ({} B / {} tok)\n- **Reachability:** {}/{} docs ({} strict-JIT, {} orphans, {} intentionally unrouted, not counted in the total)\n- **Edges:** {} raw -> {} DAG -> {} transitive-reduced; {} representative final hops\n- **Path Tokens:** mean {} | median {} | p95 {} | max {} | total {}",
         repo.root_doc,
         m.startup_bytes,
         m.startup_tokens,
         m.reachable_docs,
-        m.total_docs,
+        m.total_docs - m.unrouted_docs,
         m.strict_jit_reachable_docs,
         m.orphan_docs,
+        m.unrouted_docs,
         m.raw_edges,
         m.dag_edges,
         m.transitive_reduced_edges,
@@ -697,7 +699,7 @@ mod tests {
                 read_in_full: false,
                 metrics,
                 subsystem: "docs".to_string(),
-                is_symlink_alias: false,
+                aliases: Vec::new(),
             },
         );
         let hops = vec![PathHop {

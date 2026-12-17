@@ -103,6 +103,29 @@ On 2026-12-16, autonomous agents applied the full `jit-doc-tree` workflow (at co
 
 Those findings drove the subsequent updates to the Rust CLI and skill workflow (HTML/entity/Fumadocs slugger and URI/link parsing, `exclude_prefixes` globs/negation, `jit-unrouted`/`jit-read-in-full`, multi-file client instruction byte limits, `preserve` `corrected` verb/anchor-scoped moves/multiplicity/link checks/`--before` exclusion visibility, and `fix` subsystem-router and reserved-folder guards).
 
+### Full-skill run on 35 repositories that already have an `AGENTS.md`
+
+On 2026-12-17, one agent per repository followed the whole skill at commit `4fbd234` on 35 widely used repositories with agent instructions. `preserve` passed on all 35, and one statement was dropped (a command whose line breaks changed). `validate` passed on 28.
+
+The saved edits were then replayed, without an agent, against the current tool. `validate` is run on the tree each agent finished with. `fix` is run on the pinned commit with the scope that agent chose, and each draft is compared with the documents that link the same target in the finished tree. An agent's choice is one good answer, so this understates how many drafts are usable.
+
+| Measure | `4fbd234` | Current |
+| --- | ---: | ---: |
+| `validate` PASS on the finished trees | 28 / 35 | 30 / 35 |
+| `fix` drafts | 2,279 | 567 |
+| Drafts that match a link in the finished tree | 147 / 2,039 (7%) | 310 / 566 (55%) |
+| Drafts that route through a generated folder index | 2,175 | 0 |
+| Orphans before and after `fix --apply` | 1,872 → 13 | 1,872 → 1,089 |
+| Files changed by `fix --apply` | 280 | 151 |
+| New dead links after `fix --apply` | 0 | 0 |
+
+- The earlier version left fewer orphans because it generated folder indexes whose rows repeat document titles. Agents discarded or rewrote them in most runs. The current version leaves those documents unrouted and says so; `--folder-indexes` restores the old behavior for unattended batches.
+- 82 of the 147 earlier matches come from one repository whose agent kept the generated file name and rewrote the index by hand.
+- The two added passes were false failures: footnotes read as dead links.
+- The five remaining failures are instruction files or chains over the byte limits. Four are held there by repository tests, review bots, a placement rule or an upstream; the fifth has 170 generated nested files.
+- 771 orphans have no existing index that owns them. `fix` lists them by folder for the agent to write an index. The agents routed 153 of them through a document that already existed, so those are misses.
+- The rules for choosing an owner were revised while looking at these same 35 repositories. The match rate is therefore not a measure of unseen repositories.
+
 ### One reorganized monorepo
 
 A private 266-document monorepo used the same heuristic on both revisions of a guided reorganization. Treat these figures as an internal case study.
