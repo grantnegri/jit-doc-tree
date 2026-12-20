@@ -76,7 +76,21 @@ def check(scratch):
         fresh = run(sys.executable, renderer, "--repo", str(fixture), "--out", str(page), cwd=fixture)
         if "warning" in fresh or "after=4 nodes" not in fresh:
             raise ValueError(f"The explorer did not report on the current tree: {fresh}")
-    print(f"Verified {len(documented)} commands, the hub role, the guarded restore section and the explorer.")
+
+        (fixture / "docs").mkdir()
+        (fixture / "docs/README.md").write_text("# Folder index\n\n[Notes](notes.md)\n")
+        (fixture / "docs/notes.md").write_text("# Notes\n")
+        (fixture / ".jit-doc-tree.toml").write_text('coverage = "entry-points"\n')
+        run("git", "add", "--", ".jit-doc-tree.toml", "docs", cwd=fixture)
+        validation = json.loads(run(launcher, "validate", "--repo", str(fixture), "--json", cwd=fixture))
+        if not validation["ok"] or validation["entry_coverage"]["other_entry"] != 2:
+            raise ValueError(f"The entry-point policy missed a folder branch: {validation}")
+        run(launcher, "report", "--repo", str(fixture), "--out-json", report, cwd=fixture)
+        entry_points = json.loads(report.read_text())["entry_points"]["entries"]
+        folder_index = next(entry for entry in entry_points if entry["path"] == "docs/README.md")
+        if {doc["path"] for doc in folder_index["documents"]} != {"docs/README.md", "docs/notes.md"}:
+            raise ValueError(f"The report did not retain the folder branch: {folder_index}")
+    print(f"Verified {len(documented)} commands, scoped routes, entry-point coverage and the explorer.")
 
 
 if __name__ == "__main__":

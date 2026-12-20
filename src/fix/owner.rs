@@ -148,7 +148,10 @@ impl<'a> OwnerSearch<'a> {
     }
 
     fn reachable(&self, doc: &str) -> bool {
-        doc == self.repo.root_doc || self.path_of(doc).is_some_and(|p| p.reachable)
+        doc == self.repo.root_doc
+            || self
+                .path_of(doc)
+                .is_some_and(|p| p.reachable && p.constraint.satisfiable)
     }
 
     /// Whether some route reads `doc` whole, so a line added anywhere in it is seen.
@@ -172,11 +175,14 @@ impl<'a> OwnerSearch<'a> {
     }
 
     /// Whether some route to `doc` shows `line`.
-    fn shows_line(&self, doc: &str, line: usize) -> bool {
+    pub(super) fn shows_line(&self, doc: &str, line: usize) -> bool {
         if doc == self.repo.root_doc {
             return true;
         }
-        let Some(path) = self.path_of(doc) else {
+        let Some(path) = self
+            .path_of(doc)
+            .filter(|path| path.reachable && path.constraint.satisfiable)
+        else {
             return false;
         };
         let node = &self.repo.docs[doc];
@@ -387,8 +393,9 @@ impl<'a> OwnerSearch<'a> {
         let mut folder = own;
         loop {
             for candidate in self.indexes_in(folder, own, target) {
-                let crowded_out =
-                    folder != own && crowded.contains(&(candidate.to_string(), own.to_string()));
+                let crowded_out = folder != own
+                    && self.class(target) == 9
+                    && crowded.contains(&(candidate.to_string(), own.to_string()));
                 if !crowded_out
                     && self.owns_folder_of(candidate, folder, own, target)
                     && self.accepts_entry(candidate, target, routed, avoid_hub)
@@ -428,6 +435,7 @@ impl<'a> OwnerSearch<'a> {
         for (orphan, owner) in owners {
             if let Owner::Router(router) = owner
                 && folder_of(router) != folder_of(orphan)
+                && self.class(orphan) == 9
             {
                 by_pair
                     .entry((router, folder_of(orphan)))

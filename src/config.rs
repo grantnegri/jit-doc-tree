@@ -4,6 +4,22 @@ use crate::guard::DocRole;
 
 pub const DEFAULT_CONFIG_FILE: &str = ".jit-doc-tree.toml";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CoveragePolicy {
+    #[default]
+    Startup,
+    EntryPoints,
+}
+
+impl CoveragePolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Startup => "startup",
+            Self::EntryPoints => "entry-points",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SubsystemRule {
     pub name: String,
@@ -74,6 +90,8 @@ impl Default for ManifestRule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoConfig {
     pub has_explicit_config: bool,
+    pub coverage: CoveragePolicy,
+    pub entry_points: Vec<String>,
     pub default_subsystem: String,
     pub default_router: String,
     pub exclude_prefixes: Vec<String>,
@@ -95,6 +113,8 @@ impl Default for RepoConfig {
     fn default() -> Self {
         Self {
             has_explicit_config: false,
+            coverage: CoveragePolicy::Startup,
+            entry_points: Vec::new(),
             default_subsystem: "Workspace".to_string(),
             default_router: "docs/index.md".to_string(),
             exclude_prefixes: Vec::new(),
@@ -513,6 +533,18 @@ fn apply_root_kv(
     val: TomlVal,
 ) -> Result<(), String> {
     match key {
+        "coverage" => {
+            cfg.coverage = match expect_str(line_no, key, val)?.as_str() {
+                "startup" => CoveragePolicy::Startup,
+                "entry-points" => CoveragePolicy::EntryPoints,
+                other => {
+                    return Err(format!(
+                        ".jit-doc-tree.toml:{line_no}: unknown coverage policy `{other}`; use `startup` or `entry-points`"
+                    ));
+                }
+            };
+        }
+        "entry_points" => cfg.entry_points = expect_str_list(line_no, key, val)?,
         "default_subsystem" => cfg.default_subsystem = expect_str(line_no, key, val)?,
         "default_router" => cfg.default_router = expect_str(line_no, key, val)?,
         "exclude_prefixes" => cfg.exclude_prefixes = expect_str_list(line_no, key, val)?,

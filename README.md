@@ -6,6 +6,8 @@
 
 A manual loaded at the start of every session puts the whole document in context, even for a small task. Short guides can keep startup reads small. `jit-doc-tree` checks whether each link is visible in the file or section the route asks the agent to read.
 
+The entry-point report also shows what readers can reach from a repository README, folder index, local instructions or skill. It shows where branches overlap and which documents still need a route.
+
 [CLI and configuration](REFERENCE.md) · [Evaluation and reproduction](EVALUATION.md)
 
 [![CI](https://github.com/grantnegri/jit-doc-tree/actions/workflows/ci.yml/badge.svg)](https://github.com/grantnegri/jit-doc-tree/actions/workflows/ci.yml)

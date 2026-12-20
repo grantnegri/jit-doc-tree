@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use crate::graph::{CompiledGraph, NodeTreeRole, PathHop, minimum_read_tokens};
-use crate::guard::ReadMode;
+use crate::entries::{Coverage, DocumentCoverage, coverage};
+use crate::graph::{CompiledGraph, EntryRoute, NodeTreeRole, PathHop, minimum_read_tokens};
+use crate::guard::{CompiledConstraint, ReadMode};
 use crate::json_min::json_escape;
 use crate::parser::{DocNode, ParsedRepo};
 use crate::reduce::ReductionResult;
@@ -50,10 +51,137 @@ fn render_hops(hops: &[PathHop], docs: &BTreeMap<String, DocNode>) -> String {
     }).collect::<Vec<_>>().join(", ")
 }
 
+fn json_strings<'a>(values: impl IntoIterator<Item = &'a String>) -> String {
+    values
+        .into_iter()
+        .map(|value| json_escape(value))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn render_constraint(constraint: &CompiledConstraint) -> String {
+    format!(
+        "{{\"formula\": {}, \"satisfiable\": {}, \"clauses\": [{}]}}",
+        json_escape(&constraint.formula),
+        constraint.satisfiable,
+        json_strings(&constraint.clauses)
+    )
+}
+
+fn render_entry_documents(paths: &BTreeMap<String, EntryRoute>, repo: &ParsedRepo) -> String {
+    paths.iter().map(|(path, route)| {
+        format!(
+            "{{\"path\": {}, \"hops\": [{}], \"read_tokens\": {}, \"strict_jit\": {}, \"constraint\": {}}}",
+            json_escape(path),
+            render_hops(&route.hops, &repo.docs),
+            route.read_tokens,
+            route.strict_jit,
+            render_constraint(&route.constraint)
+        )
+    }).collect::<Vec<_>>().join(",\n      ")
+}
+
+fn render_entry_points(
+    s: &mut String,
+    repo: &ParsedRepo,
+    reduced: &ReductionResult,
+    result: &Coverage,
+) {
+    let _ = writeln!(
+        s,
+        "  \"entry_points\": {{\n    \"coverage\": {{\"startup\": {}, \"other_entry\": {}, \"no_known_route\": {}, \"intentionally_local\": {}}},",
+        result.startup.len(),
+        result.other_entry,
+        result.uncovered.len(),
+        result.intentionally_local
+    );
+    let _ = writeln!(
+        s,
+        "    \"startup_documents\": [\n      {}\n    ],",
+        render_entry_documents(&result.startup, repo)
+    );
+    s.push_str("    \"entries\": [\n");
+    for (idx, entry) in result.entries.iter().enumerate() {
+        let comma = if idx + 1 == result.entries.len() {
+            ""
+        } else {
+            ","
+        };
+        let _ = writeln!(
+            s,
+            "      {{\"path\": {}, \"kind\": {}, \"scope\": {}, \"entry_tokens\": {}, \"documents\": [\n      {}\n      ]}}{comma}",
+            json_escape(&entry.path),
+            json_escape(entry.kind.as_str()),
+            json_escape(&entry.scope),
+            repo.docs[&entry.path].metrics.full_tokens,
+            render_entry_documents(&entry.documents, repo)
+        );
+    }
+    s.push_str("    ],\n    \"documents\": [\n");
+    for (idx, (path, state)) in result.documents.iter().enumerate() {
+        let comma = if idx + 1 == result.documents.len() {
+            ""
+        } else {
+            ","
+        };
+        let entries = result
+            .memberships
+            .get(path)
+            .map_or_else(String::new, json_strings);
+        let _ = writeln!(
+            s,
+            "      {{\"path\": {}, \"coverage\": {}, \"entries\": [{entries}]}}{comma}",
+            json_escape(path),
+            json_escape(state.as_str())
+        );
+    }
+    let mut candidates = repo
+        .code_mentions
+        .iter()
+        .flat_map(|(target, mentions)| {
+            mentions.iter().map(move |(source, line)| {
+                format!(
+                    "{{\"source\": {}, \"line\": {line}, \"target\": {}}}",
+                    json_escape(source),
+                    json_escape(target)
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    candidates.extend(repo.unresolved_code_mentions.iter().map(|mention| {
+        format!(
+            "{{\"source\": {}, \"line\": {}, \"target\": null, \"reference\": {}, \"candidates\": [{}]}}",
+            json_escape(&mention.source), mention.line, json_escape(&mention.reference),
+            json_strings(&mention.candidates)
+        )
+    }));
+    let cycles = reduced
+        .full_sccs
+        .iter()
+        .map(|group| format!("[{}]", json_strings(group)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let _ = writeln!(
+        s,
+        "    ],\n    \"path_candidates\": [\n      {}\n    ],\n    \"reference_cycles\": [{cycles}],\n    \"missing_entries\": [{}]\n  }},",
+        candidates.join(",\n      "),
+        json_strings(&result.missing_entries)
+    );
+}
+
 pub fn render_json(
     repo: &ParsedRepo,
     compiled: &CompiledGraph,
     reduced: &ReductionResult,
+) -> String {
+    render_json_with_entries(repo, compiled, reduced, &coverage(repo))
+}
+
+fn render_json_with_entries(
+    repo: &ParsedRepo,
+    compiled: &CompiledGraph,
+    reduced: &ReductionResult,
+    entries: &Coverage,
 ) -> String {
     let mut s = String::with_capacity(64 * 1024);
     let m = &reduced.metrics;
@@ -126,6 +254,7 @@ pub fn render_json(
         skill_frontmatter_tokens
     );
     s.push_str("  },\n");
+    render_entry_points(&mut s, repo, reduced, entries);
 
     // Nodes
     s.push_str("  \"nodes\": [\n");
@@ -196,15 +325,8 @@ pub fn render_json(
         let _ = writeln!(s, "      \"minimum_read_tokens\": {minimum},");
         let _ = writeln!(
             s,
-            "      \"constraint\": {{\"formula\": {}, \"satisfiable\": {}, \"clauses\": [{}]}},",
-            json_escape(&p.constraint.formula),
-            p.constraint.satisfiable,
-            p.constraint
-                .clauses
-                .iter()
-                .map(|c| json_escape(c))
-                .collect::<Vec<_>>()
-                .join(", ")
+            "      \"constraint\": {},",
+            render_constraint(&p.constraint)
         );
         let alt_paths = p
             .alt_paths
@@ -583,12 +705,33 @@ pub fn render_markdown(
     compiled: &CompiledGraph,
     reduced: &ReductionResult,
 ) -> String {
+    render_markdown_with_entries(repo, compiled, reduced, &coverage(repo))
+}
+
+pub fn render_report(
+    repo: &ParsedRepo,
+    compiled: &CompiledGraph,
+    reduced: &ReductionResult,
+    include_json: bool,
+) -> (String, Option<String>) {
+    let entries = coverage(repo);
+    let markdown = render_markdown_with_entries(repo, compiled, reduced, &entries);
+    let json = include_json.then(|| render_json_with_entries(repo, compiled, reduced, &entries));
+    (markdown, json)
+}
+
+fn render_markdown_with_entries(
+    repo: &ParsedRepo,
+    compiled: &CompiledGraph,
+    reduced: &ReductionResult,
+    result: &Coverage,
+) -> String {
     let m = &reduced.metrics;
     let mut out = String::new();
     let _ = writeln!(out, "# JIT Doc Tree Report");
     let _ = writeln!(
         out,
-        "\n- **Root:** `{}` ({} B / {} tok)\n- **Reachability:** {}/{} docs ({} strict-JIT, {} orphans, {} intentionally unrouted, not counted in the total)\n- **Edges:** {} raw -> {} DAG -> {} transitive-reduced; {} representative final hops\n- **Path Tokens:** mean {} | median {} | p95 {} | max {} | total {}",
+        "\n- **Root:** `{}` ({} B / {} tok)\n- **Startup validation:** {}/{} docs ({} strict-JIT, {} startup gaps, {} intentionally unrouted)\n- **Edges:** {} raw -> {} DAG -> {} transitive-reduced; {} representative final hops\n- **Path Tokens:** mean {} | median {} | p95 {} | max {} | total {}",
         repo.root_doc,
         m.startup_bytes,
         m.startup_tokens,
@@ -618,6 +761,76 @@ pub fn render_markdown(
         m.strict_jit_sccs,
         m.unsatisfiable_paths
     );
+    let _ = writeln!(
+        out,
+        "\n## Entry points\n\n**{} from startup**, **{} from another entry**, **{} intentionally local**, **{} with no known route**. These counts partition the {} inventoried documents.",
+        result.startup.len(),
+        result.other_entry,
+        result.intentionally_local,
+        result.uncovered.len(),
+        result.documents.len()
+    );
+    if !result.entries.is_empty() {
+        out.push_str("\nPaths in a branch start with a full read of its entry. Overlapping documents are counted once in the totals above.\n\n| Entry | How to find it | Documents | Beyond startup | Shared with other entries |\n| --- | --- | ---: | ---: | ---: |\n");
+        for entry in &result.entries {
+            let source = match entry.kind {
+                crate::entries::EntryKind::RepositoryReadme => "Repository README",
+                crate::entries::EntryKind::DirectoryIndex => "Directory index",
+                crate::entries::EntryKind::LocalInstructions => "Local client instructions",
+                crate::entries::EntryKind::Skill => "Skill invocation",
+                crate::entries::EntryKind::Declared => "Declared entry",
+            };
+            let beyond_startup = entry
+                .documents
+                .keys()
+                .filter(|path| result.documents[*path] == DocumentCoverage::OtherEntry)
+                .count();
+            let shared = entry
+                .documents
+                .keys()
+                .filter(|path| result.memberships[*path].len() > 1)
+                .count();
+            let _ = writeln!(
+                out,
+                "| `{}` | {} | {} | {beyond_startup} | {shared} |",
+                entry.path,
+                source,
+                entry.documents.len()
+            );
+        }
+    }
+    for missing in &result.missing_entries {
+        let _ = writeln!(
+            out,
+            "\nDeclared entry `{missing}` is outside the inventory."
+        );
+    }
+    if !result.uncovered.is_empty() {
+        out.push_str("\n### No known route\n\n");
+        for path in &result.uncovered {
+            let _ = writeln!(out, "- `{path}`");
+        }
+    }
+    if !repo.unresolved_code_mentions.is_empty() {
+        out.push_str("\n### Unresolved path mentions\n\n");
+        for mention in &repo.unresolved_code_mentions {
+            let _ = writeln!(
+                out,
+                "- `{}:{}` names `{}`",
+                mention.source, mention.line, mention.reference
+            );
+        }
+    }
+    if !reduced.full_sccs.is_empty() {
+        out.push_str("\n### Reference cycles\n\nThese groups show cycles in the document-level projection. Each entry's routes still use the read scope and guards at each hop.\n\n");
+        for cluster in &reduced.full_sccs {
+            let paths = cluster
+                .iter()
+                .map(|path| format!("`{path}`"))
+                .collect::<Vec<_>>();
+            let _ = writeln!(out, "- {}", paths.join(", "));
+        }
+    }
     if !reduced.fat_hub_bypasses.is_empty() {
         let _ = writeln!(
             out,
@@ -644,7 +857,7 @@ pub fn render_markdown(
     if !reduced.orphan_plan.is_empty() {
         let _ = writeln!(
             out,
-            "\n## Unreachable Orphans ({})\n",
+            "\n## Startup route suggestions ({})\n",
             reduced.orphan_plan.len()
         );
         let _ = writeln!(out, "| Orphan | Subsystem | Tokens | Recommended Router |");

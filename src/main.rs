@@ -4,7 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use jit_doc_tree::config::CoveragePolicy;
 use jit_doc_tree::content::{Startup, check_preserved, render_inventory};
+use jit_doc_tree::entries::coverage;
 use jit_doc_tree::git_tree::validate_rev_arg;
 use jit_doc_tree::graph::{AGENTS_MD_MAX_BYTES, CODEX_CHAIN_MAX_BYTES};
 use jit_doc_tree::parser::{
@@ -372,6 +374,12 @@ fn run_validate(
     };
     let m = &bundle.reduced.metrics;
     let docs = &bundle.repo.docs;
+    let entries = coverage(&bundle.repo);
+    let policy = bundle.repo.config.coverage;
+    let coverage_gaps = match policy {
+        CoveragePolicy::Startup => m.orphan_docs,
+        CoveragePolicy::EntryPoints => entries.uncovered.len(),
+    };
     let chains = instruction_chains(docs.values().flat_map(|doc| {
         std::iter::once(&doc.path)
             .chain(&doc.aliases)
@@ -395,7 +403,8 @@ fn run_validate(
         .into_iter()
         .filter(|(_, n)| *n > max_chain_bytes)
         .collect();
-    let ok = m.orphan_docs == 0
+    let ok = coverage_gaps == 0
+        && entries.missing_entries.is_empty()
         && m.active_dead_links == 0
         && m.active_dead_anchors == 0
         && m.strict_jit_sccs == 0
@@ -435,7 +444,18 @@ fn run_validate(
             .map(|s| s.frontmatter_tokens)
             .sum();
         let payload = format!(
-            "{{\n  \"ok\": {ok},\n  \"reachable_docs\": {},\n  \"total_docs\": {},\n  \"strict_jit_reachable_docs\": {},\n  \"orphan_docs\": {},\n  \"unrouted_docs\": {},\n  \"active_dead_links\": {},\n  \"active_dead_anchors\": {},\n  \"sealed_dead_links\": {},\n  \"sealed_dead_anchors\": {},\n  \"strict_jit_sccs\": {},\n  \"unsatisfiable_paths\": {},\n  \"directive_errors\": {},\n  \"drafted_rows\": {},\n  \"startup_bytes\": {},\n  \"max_startup_bytes\": {max_startup_bytes},\n  \"max_repo_instruction_chain_bytes\": {max_chain},\n  \"max_instruction_chain_bytes\": {max_chain_bytes},\n  \"oversized_files\": [{}],\n  \"oversized_chains\": [{}],\n  \"skill_count\": {total_skills},\n  \"script_backed_skills\": {script_backed},\n  \"skill_frontmatter_tokens\": {frontmatter_tokens},\n  \"notes\": [{}]\n}}\n",
+            "{{\n  \"ok\": {ok},\n  \"coverage_policy\": \"{}\",\n  \"coverage_gaps\": {coverage_gaps},\n  \"entry_coverage\": {{\"startup\": {}, \"other_entry\": {}, \"no_known_route\": {}, \"intentionally_local\": {}}},\n  \"missing_entries\": [{}],\n  \"reachable_docs\": {},\n  \"total_docs\": {},\n  \"strict_jit_reachable_docs\": {},\n  \"orphan_docs\": {},\n  \"unrouted_docs\": {},\n  \"active_dead_links\": {},\n  \"active_dead_anchors\": {},\n  \"sealed_dead_links\": {},\n  \"sealed_dead_anchors\": {},\n  \"strict_jit_sccs\": {},\n  \"unsatisfiable_paths\": {},\n  \"directive_errors\": {},\n  \"drafted_rows\": {},\n  \"startup_bytes\": {},\n  \"max_startup_bytes\": {max_startup_bytes},\n  \"max_repo_instruction_chain_bytes\": {max_chain},\n  \"max_instruction_chain_bytes\": {max_chain_bytes},\n  \"oversized_files\": [{}],\n  \"oversized_chains\": [{}],\n  \"skill_count\": {total_skills},\n  \"script_backed_skills\": {script_backed},\n  \"skill_frontmatter_tokens\": {frontmatter_tokens},\n  \"notes\": [{}]\n}}\n",
+            policy.as_str(),
+            entries.startup.len(),
+            entries.other_entry,
+            entries.uncovered.len(),
+            entries.intentionally_local,
+            entries
+                .missing_entries
+                .iter()
+                .map(|path| json_escape_str(path))
+                .collect::<Vec<_>>()
+                .join(","),
             m.reachable_docs,
             m.total_docs,
             m.strict_jit_reachable_docs,
@@ -505,6 +525,17 @@ fn run_validate(
         write_or_print(out_path, &line)?;
     }
 
+    say(format!(
+        "Entry-point coverage ({} policy): {} from startup, {} from another entry, {} intentionally local, {} with no known route.",
+        policy.as_str(),
+        entries.startup.len(),
+        entries.other_entry,
+        entries.intentionally_local,
+        entries.uncovered.len()
+    ));
+    for path in &entries.missing_entries {
+        say(format!("Declared entry is outside the inventory: {path}"));
+    }
     for doc in oversized_files {
         say(format!(
             "Instruction file exceeds {max_startup_bytes} bytes: {} ({} bytes)",
@@ -518,7 +549,17 @@ fn run_validate(
         ));
     }
 
-    if m.orphan_docs > 0 {
+    if policy == CoveragePolicy::EntryPoints {
+        for path in &entries.uncovered {
+            say(format!("No known route: {path}"));
+        }
+        if entries.other_entry > 0 {
+            say(format!(
+                "Note: {} documents rely on another entry point. Run `report` for their branches.",
+                entries.other_entry
+            ));
+        }
+    } else if m.orphan_docs > 0 {
         say(format!("Orphan documents ({}):", m.orphan_docs));
         let names: Vec<&str> = bundle
             .reduced
@@ -564,7 +605,7 @@ fn run_validate(
     }
     for (path, line) in drafted {
         say(format!(
-            "Drafted row: {path}:{line} starts with `{}`; rewrite the question",
+            "Drafted route: {path}:{line} contains `{}`; verify the target and placement, then remove the marker",
             jit_doc_tree::fix::DRAFT_MARKER.trim_end()
         ));
     }
@@ -801,9 +842,13 @@ fn run() -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "report" => {
-            let md = render::render_markdown(&bundle.repo, &bundle.compiled, &bundle.reduced);
-            if let Some(p) = &opts.out_json {
-                let j = render::render_json(&bundle.repo, &bundle.compiled, &bundle.reduced);
+            let (md, json) = render::render_report(
+                &bundle.repo,
+                &bundle.compiled,
+                &bundle.reduced,
+                opts.out_json.is_some(),
+            );
+            if let (Some(p), Some(j)) = (&opts.out_json, json) {
                 write_or_print(Some(p), &j)?;
             }
             if let Some(p) = &opts.out_mermaid {

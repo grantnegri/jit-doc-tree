@@ -78,6 +78,156 @@ fn run_cli(args: &[&str]) -> Output {
 }
 
 #[test]
+fn entry_reports_preserve_read_scopes_and_keep_shared_documents_once() {
+    let tmp = TempDir::new("scoped-entries");
+    let repo = &tmp.path;
+    init_git_repo(repo);
+    for (file, text) in [
+        ("AGENTS.md", "# Start\n\n[Build](rattle/README.md#build)\n"),
+        ("README.md", "# Repo\n\n[Rattle](rattle/README.md)\n"),
+        (
+            "rattle/README.md",
+            "# Rattle\n\n## Build\n\n[Build steps](build.md)\n\n## Background\n\n[Related work](related.md)\n",
+        ),
+        ("rattle/build.md", "# Build steps\n"),
+        (
+            "rattle/related.md",
+            "# Related work\n\n[Rattle](README.md)\n",
+        ),
+        (
+            "rattle/AGENTS.md",
+            "# Local instructions\n\n[Checks](checks.md)\n",
+        ),
+        ("rattle/checks.md", "# Checks\n"),
+        (
+            "skills/build/SKILL.md",
+            "---\nname: build\ndescription: Build the project\n---\n# Skill\n\n[Checks](../../rattle/checks.md)\n",
+        ),
+        ("reference.md", "# Reference\n\n[Glossary](glossary.md)\n"),
+        ("glossary.md", "# Glossary\n"),
+        ("unconnected.md", "# Unconnected\n"),
+        ("local.md", "<!-- jit-unrouted -->\n# Local\n"),
+        (".jit-doc-tree.toml", "entry_points = [\"reference.md\"]\n"),
+    ] {
+        write_file(repo, file, text);
+    }
+    let rev = commit_all(repo, "Scope the baseline build link");
+    let bundle = analyze_repo_at_rev(repo, &rev, "AGENTS.md", None).unwrap();
+    let coverage = jit_doc_tree::entries::coverage(&bundle.repo);
+    assert_eq!(coverage.startup.len(), 3);
+    assert_eq!(coverage.other_entry, 7);
+    assert_eq!(coverage.intentionally_local, 1);
+    assert_eq!(coverage.uncovered, ["unconnected.md"]);
+    assert_eq!(
+        coverage.memberships["rattle/related.md"],
+        ["README.md", "rattle/README.md"]
+    );
+    assert_eq!(
+        coverage.memberships["rattle/checks.md"],
+        ["rattle/AGENTS.md", "skills/build/SKILL.md"]
+    );
+    assert!(!coverage.startup.contains_key("rattle/checks.md"));
+    let path = &coverage
+        .entries
+        .iter()
+        .find(|entry| entry.path == "README.md")
+        .unwrap()
+        .documents["rattle/related.md"];
+    assert_eq!(path.hops[0].read_mode.as_str(), "full");
+    assert_eq!(
+        coverage.startup["rattle/build.md"].hops[0]
+            .read_mode
+            .as_str(),
+        "section#build"
+    );
+    assert!(path.read_tokens > 0);
+
+    let json = parse_json(&render::render_json(
+        &bundle.repo,
+        &bundle.compiled,
+        &bundle.reduced,
+    ))
+    .unwrap();
+    let entries = json.get("entry_points").unwrap();
+    assert_eq!(
+        entries
+            .get("startup_documents")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        entries
+            .get("reference_cycles")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .len(),
+        1
+    );
+    let report = render::render_markdown(&bundle.repo, &bundle.compiled, &bundle.reduced);
+    assert!(report.contains("7 from another entry"));
+    assert!(report.contains("No known route"));
+}
+
+#[test]
+fn entry_policy_uses_alternate_routes_and_keeps_link_integrity_checks() {
+    let tmp = TempDir::new("entry-coverage-policy");
+    let repo = &tmp.path;
+    init_git_repo(repo);
+    write_file(repo, "AGENTS.md", "# Start\n");
+    write_file(repo, "docs/README.md", "# Docs\n\n[Guide](guide.md)\n");
+    write_file(repo, "docs/guide.md", "# Guide\n");
+    let baseline = commit_all(repo, "Owned alternate entry");
+    let validate = |rev: &str| {
+        run_cli(&[
+            "validate",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--rev",
+            rev,
+            "--json",
+        ])
+    };
+    assert_eq!(validate(&baseline).status.code(), Some(1));
+
+    write_file(repo, ".jit-doc-tree.toml", "coverage = \"entry-points\"\n");
+    let ready = commit_all(repo, "Accept folder entry points");
+    let output = validate(&ready);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = parse_json(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+    assert_eq!(
+        json.get("coverage_policy").and_then(JsonValue::as_str),
+        Some("entry-points")
+    );
+
+    write_file(repo, "docs/guide.md", "# Guide\n\n[Broken](missing.md)\n");
+    write_file(repo, "unconnected.md", "# Lonely\n");
+    write_file(
+        repo,
+        ".jit-doc-tree.toml",
+        "coverage = \"entry-points\"\nentry_points = [\"absent.md\"]\n",
+    );
+    let broken = commit_all(repo, "Break integrity and coverage");
+    let output = validate(&broken);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for finding in [
+        "No known route: unconnected.md",
+        "Active dead link:",
+        "Declared entry is outside the inventory: absent.md",
+    ] {
+        assert!(stderr.contains(finding), "{stderr}");
+    }
+}
+
+#[test]
 fn scoped_read_exposes_the_answer_only_after_the_route_is_repaired() {
     const COMMAND: &str = "deployctl rollback --previous";
     const ROUTER: &str = "# Start\n\n| Task | Read first |\n| --- | --- |\n| Deploy | [Deploy procedure](ops.md#deploy) |\n";

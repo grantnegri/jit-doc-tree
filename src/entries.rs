@@ -1,0 +1,161 @@
+//! Scoped routes from places where a reader can enter the documentation.
+
+use std::collections::BTreeMap;
+
+use crate::graph::{EntryRoute, RouteIndex};
+use crate::parser::{DocNode, ParsedRepo, is_client_instruction_file, is_standard_skill_file};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    RepositoryReadme,
+    DirectoryIndex,
+    LocalInstructions,
+    Skill,
+    Declared,
+}
+
+impl EntryKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RepositoryReadme => "repository_readme",
+            Self::DirectoryIndex => "directory_index",
+            Self::LocalInstructions => "local_instructions",
+            Self::Skill => "skill",
+            Self::Declared => "declared",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentCoverage {
+    Startup,
+    OtherEntry,
+    IntentionallyLocal,
+    NoKnownRoute,
+}
+
+impl DocumentCoverage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Startup => "startup",
+            Self::OtherEntry => "other_entry",
+            Self::IntentionallyLocal => "intentionally_local",
+            Self::NoKnownRoute => "no_known_route",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EntryPoint {
+    pub path: String,
+    pub kind: EntryKind,
+    pub scope: String,
+    pub documents: BTreeMap<String, EntryRoute>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Coverage {
+    pub startup: BTreeMap<String, EntryRoute>,
+    pub entries: Vec<EntryPoint>,
+    pub documents: BTreeMap<String, DocumentCoverage>,
+    pub memberships: BTreeMap<String, Vec<String>>,
+    pub uncovered: Vec<String>,
+    pub other_entry: usize,
+    pub intentionally_local: usize,
+    pub missing_entries: Vec<String>,
+}
+
+fn entry_kind(repo: &ParsedRepo, doc: &DocNode) -> Option<(EntryKind, String)> {
+    let names = || std::iter::once(&doc.path).chain(&doc.aliases);
+    let infer = |path: &str| {
+        let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let kind = if is_standard_skill_file(path)
+            || repo.skills.iter().any(|skill| skill.path == path)
+        {
+            EntryKind::Skill
+        } else if is_client_instruction_file(path, &repo.root_doc, &repo.config) {
+            if folder.is_empty() || repo.config.is_explicit_startup(path) {
+                return None;
+            }
+            EntryKind::LocalInstructions
+        } else if name.eq_ignore_ascii_case("README.md") && folder.is_empty() {
+            EntryKind::RepositoryReadme
+        } else if name.eq_ignore_ascii_case("README.md") || name.eq_ignore_ascii_case("index.md") {
+            EntryKind::DirectoryIndex
+        } else {
+            return None;
+        };
+        Some((kind, folder.to_string()))
+    };
+    if let Some(path) = names().find(|path| repo.config.entry_points.contains(path)) {
+        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        return Some((EntryKind::Declared, folder.to_string()));
+    }
+    names().find_map(|path| infer(path))
+}
+
+/// Start each branch with a full read of its entry and compile every continuation
+/// with the same scope and guard checks as a startup route.
+pub fn coverage(repo: &ParsedRepo) -> Coverage {
+    let index = RouteIndex::new(repo);
+    let startup = index.startup();
+    let mut memberships = BTreeMap::<String, Vec<String>>::new();
+    let mut entries = Vec::new();
+    for doc in repo.docs.values().filter(|doc| doc.path != repo.root_doc) {
+        let Some((kind, scope)) = entry_kind(repo, doc) else {
+            continue;
+        };
+        let documents = index.alternate(&doc.path);
+        for path in documents.keys() {
+            memberships
+                .entry(path.clone())
+                .or_default()
+                .push(doc.path.clone());
+        }
+        entries.push(EntryPoint {
+            path: doc.path.clone(),
+            kind,
+            scope,
+            documents,
+        });
+    }
+    let mut documents = BTreeMap::new();
+    let mut uncovered = Vec::new();
+    let mut other_entry = 0;
+    let mut intentionally_local = 0;
+    for (path, doc) in &repo.docs {
+        let state = if startup.contains_key(path) {
+            DocumentCoverage::Startup
+        } else if doc.intentionally_unrouted {
+            intentionally_local += 1;
+            DocumentCoverage::IntentionallyLocal
+        } else if memberships.contains_key(path) {
+            other_entry += 1;
+            DocumentCoverage::OtherEntry
+        } else {
+            uncovered.push(path.clone());
+            DocumentCoverage::NoKnownRoute
+        };
+        documents.insert(path.clone(), state);
+    }
+    let missing_entries = repo
+        .config
+        .entry_points
+        .iter()
+        .filter(|path| {
+            !repo.docs.contains_key(*path)
+                && !repo.docs.values().any(|doc| doc.aliases.contains(path))
+        })
+        .cloned()
+        .collect();
+    Coverage {
+        startup,
+        entries,
+        documents,
+        memberships,
+        uncovered,
+        other_entry,
+        intentionally_local,
+        missing_entries,
+    }
+}

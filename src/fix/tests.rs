@@ -203,7 +203,9 @@ fn appends_a_table_when_the_router_has_none() {
     let text = insert_rows("# Router\n\nProse only.\n", "docs/index.md", &[&inserted]);
     assert!(text.contains("## More routes"));
     assert!(
-        text.contains("| What is A? | [A](sub/a.md#part) |"),
+        text.contains(&format!(
+            "| What is A? | [A](sub/a.md#part){DRAFT_LINK_COMMENT} |"
+        )),
         "{text}"
     );
 }
@@ -353,7 +355,9 @@ fn link_in_place_skips_spans_that_already_link_and_lines_without_the_name() {
     let text = "# T\n\nSee [`a.md`](other.md) and `a.md` and `b.md`.\n";
     let linked = link_in_place(text, 3, "a.md", "docs/a.md").unwrap();
     assert!(
-        linked.contains("[`a.md`](other.md) and [`a.md`](docs/a.md) and `b.md`"),
+        linked.contains(&format!(
+            "[`a.md`](other.md) and [`a.md`](docs/a.md){DRAFT_LINK_COMMENT} and `b.md`"
+        )),
         "{linked}"
     );
     assert!(link_in_place(text, 3, "c.md", "c.md").is_none());
@@ -361,7 +365,7 @@ fn link_in_place_skips_spans_that_already_link_and_lines_without_the_name() {
     assert!(
         link_in_place("a `x.md`\r\n", 1, "x.md", "x.md")
             .unwrap()
-            .ends_with("](x.md)\r\n")
+            .ends_with(&format!("](x.md){DRAFT_LINK_COMMENT}\r\n"))
     );
 }
 
@@ -374,7 +378,12 @@ fn entries_keep_the_files_line_endings_and_cells_with_pipes_stay_whole() {
         "index.md",
         &[&row("index.md", "c.md", "What is C?", "C")],
     );
-    assert!(text.ends_with("| What is C? | [C](c.md) |\r\n"), "{text:?}");
+    assert!(
+        text.ends_with(&format!(
+            "| What is C? | [C](c.md){DRAFT_LINK_COMMENT} |\r\n"
+        )),
+        "{text:?}"
+    );
     assert!(!text.replace("\r\n", "").contains('\n'), "{text:?}");
 }
 

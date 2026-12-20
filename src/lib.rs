@@ -3,6 +3,7 @@
 pub mod config;
 pub mod content;
 pub mod dominator;
+pub mod entries;
 pub mod fix;
 pub mod git_tree;
 pub mod graph;

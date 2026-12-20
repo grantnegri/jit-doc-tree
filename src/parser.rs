@@ -110,6 +110,14 @@ pub struct SkillEntry {
     pub has_scripts: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnresolvedCodeMention {
+    pub source: String,
+    pub line: usize,
+    pub reference: String,
+    pub candidates: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedRepo {
     pub repo_root: PathBuf,
@@ -125,6 +133,7 @@ pub struct ParsedRepo {
     pub notes: Vec<String>,
     /// Documents named in a code span, with every place that names each, in reading order.
     pub code_mentions: BTreeMap<String, Vec<(String, usize)>>,
+    pub unresolved_code_mentions: Vec<UnresolvedCodeMention>,
 }
 
 pub fn discover_tracked_markdown(repo_root: &Path) -> Result<BTreeSet<String>, String> {
@@ -639,7 +648,7 @@ fn is_fixture_or_example_path(path: &str) -> bool {
     })
 }
 
-fn is_standard_skill_file(path: &str) -> bool {
+pub(crate) fn is_standard_skill_file(path: &str) -> bool {
     let segs: Vec<&str> = path.split('/').collect();
     match segs.as_slice() {
         ["skills", dir, "SKILL.md"] => !dir.is_empty(),
@@ -689,16 +698,21 @@ fn is_client_loaded(path: &str, root_doc: &str, config: &RepoConfig) -> bool {
 /// What the route to a file says when the client loads it by itself, not because a document links to it.
 const CLIENT_LOAD_CONTEXT: &str = " is loaded by the agent client";
 
+pub(crate) fn implicit_client_load(edge: &DocEdge) -> bool {
+    edge.kind == EdgeKind::Startup && edge.context.ends_with(CLIENT_LOAD_CONTEXT)
+}
+
 /// The documents, and the other names of each, that a link route from the startup file reaches. A nested instruction
 /// file that only its folder's tasks load is not reached by that alone.
 pub fn link_routed_docs(repo: &ParsedRepo) -> BTreeSet<String> {
     let mut reached = BTreeSet::from([repo.root_doc.clone()]);
     let mut queue = vec![repo.root_doc.as_str()];
     while let Some(from) = queue.pop() {
-        for edge in repo.edges.iter().filter(|edge| {
-            edge.from == from
-                && !(edge.kind == EdgeKind::Startup && edge.context.ends_with(CLIENT_LOAD_CONTEXT))
-        }) {
+        for edge in repo
+            .edges
+            .iter()
+            .filter(|edge| edge.from == from && !implicit_client_load(edge))
+        {
             if reached.insert(edge.to.clone()) {
                 queue.push(edge.to.as_str());
             }
@@ -1046,6 +1060,7 @@ fn parse_repo_with_source(
     let mut directive_errors = Vec::new();
     let mut case_only_anchor_notes = Vec::new();
     let mut code_mentions = BTreeMap::new();
+    let mut unresolved_code_mentions = Vec::new();
     let mut unverified_links = 0usize;
     // Links from startup and hub files into a folder the inventory leaves out by default, by file and folder.
     let mut excluded_links: BTreeMap<(String, &'static str), BTreeSet<String>> = BTreeMap::new();
@@ -1122,22 +1137,31 @@ fn parse_repo_with_source(
             }
             for (start, end) in inline_code_spans(line) {
                 let named = line[start..end].trim_matches(['`', ' ']);
-                if !named.ends_with(".md") || named.contains(char::is_whitespace) {
+                if already_linked_span(line, start, end)
+                    || (!named.to_ascii_lowercase().ends_with(".md") && !named.ends_with('/'))
+                    || named.contains(char::is_whitespace)
+                {
                     continue;
                 }
-                let beside = resolve_local_target(repo_root, source, named).map(|t| t.rel_path);
-                if let Some(doc) = beside
-                    .into_iter()
-                    .chain([normalize_rel(named)])
-                    .find(|path| path != source && docs.contains_key(path))
-                {
+                let candidates = code_span_targets(repo_root, &docs, source, line, start, named);
+                if let [doc] = candidates.as_slice() {
+                    if doc == source {
+                        continue;
+                    }
                     if let Some((header_line, header)) = unrecognized_table.take() {
                         notes.push(unrecognized_table_note(source, header_line, header));
                     }
                     code_mentions
-                        .entry(doc)
+                        .entry(doc.clone())
                         .or_insert_with(Vec::new)
                         .push((source.clone(), line_no));
+                } else if !named.ends_with('/') || !candidates.is_empty() {
+                    unresolved_code_mentions.push(UnresolvedCodeMention {
+                        source: source.clone(),
+                        line: line_no,
+                        reference: named.to_string(),
+                        candidates,
+                    });
                 }
             }
             if let Some(heading) = headings.get(&line_no) {
@@ -1484,7 +1508,74 @@ fn parse_repo_with_source(
         directive_errors,
         notes,
         code_mentions,
+        unresolved_code_mentions,
     })
+}
+
+/// A code span that is already inside a Markdown link label is not a new navigation hint.
+pub(crate) fn already_linked_span(line: &str, start: usize, end: usize) -> bool {
+    line[..start].rfind('[').is_some_and(|open| {
+        !line[open..start].contains(']')
+            && line[end..]
+                .split_once(']')
+                .is_some_and(|(label, _)| !label.contains('['))
+    })
+}
+
+/// Candidate destinations for a literal path. A row headed by `folder/` gives later bare filenames
+/// the scope of that folder. A same-named file at repository root does not resolve a bare filename.
+pub(crate) fn code_span_targets(
+    repo_root: &Path,
+    docs: &BTreeMap<String, DocNode>,
+    source: &str,
+    line: &str,
+    start: usize,
+    named: &str,
+) -> Vec<String> {
+    let named = named.replace('\\', "/");
+    let row_folder = || {
+        if named.contains('/') {
+            return None;
+        }
+        let body = line.trim_start();
+        let body = body.strip_prefix('|').unwrap_or(body);
+        let (first, _) = body.split_once('|')?;
+        let first = first.trim();
+        let folder = first.strip_prefix('`')?.strip_suffix('`')?;
+        let folder = folder.strip_suffix('/')?;
+        let first_start = line.find(first)?;
+        (start > first_start + first.len()).then_some(folder)
+    };
+    let names = if let Some(folder) = row_folder() {
+        vec![(source, format!("{folder}/{named}"))]
+    } else if named.contains('/')
+        && !["./", "../", "/"]
+            .iter()
+            .any(|prefix| named.starts_with(prefix))
+        && named.trim_end_matches('/').contains('/')
+    {
+        vec![(source, named.clone()), ("", named.clone())]
+    } else {
+        vec![(source, named.clone())]
+    };
+    let mut candidates = BTreeSet::new();
+    for (source, path) in names {
+        if let Some(folder) = path.strip_suffix('/') {
+            for index in ["README.md", "index.md"] {
+                if let Some(target) =
+                    resolve_local_target(repo_root, source, &format!("{folder}/{index}"))
+                    && docs.contains_key(&target.rel_path)
+                {
+                    candidates.insert(target.rel_path);
+                }
+            }
+        } else if let Some(target) = resolve_local_target(repo_root, source, &path)
+            && docs.contains_key(&target.rel_path)
+        {
+            candidates.insert(target.rel_path);
+        }
+    }
+    candidates.into_iter().collect()
 }
 
 fn expand_manifest_template(

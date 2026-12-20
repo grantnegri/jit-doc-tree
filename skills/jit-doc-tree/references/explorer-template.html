@@ -76,21 +76,21 @@
 
   <section class="panel rounded-xl p-3 flex flex-wrap items-center gap-3 justify-between">
     <div class="flex flex-wrap items-center gap-2">
-      <button id="tabFlow" class="px-3 py-1.5 rounded-lg border text-xs font-medium">Flowchart &amp; Inspector</button>
+      <button id="tabFlow" class="px-3 py-1.5 rounded-lg border text-xs font-medium">Routes &amp; Inspector</button>
       <button id="tabReduction" class="px-3 py-1.5 rounded-lg border text-xs font-medium">Reduction &amp; Bottlenecks</button>
       <span class="text-xs text-mut px-1">|</span>
-      <input id="searchInput" type="search" placeholder="Search path, section, or guard clause..."
+      <input id="searchInput" type="search" aria-label="Search routes" placeholder="Search path, section, or guard clause..."
         class="elevated rounded-lg px-3 py-1.5 text-xs text-pri w-72 md:w-80 focus:outline-none" />
-      <select id="subsystemFilter" class="elevated rounded-lg px-2.5 py-1.5 text-xs text-pri">
+      <select id="subsystemFilter" aria-label="Filter by subsystem" class="elevated rounded-lg px-2.5 py-1.5 text-xs text-pri">
         <option value="ALL">All Subsystems</option>
       </select>
-      <select id="roleFilter" class="elevated rounded-lg px-2.5 py-1.5 text-xs text-pri">
+      <select id="roleFilter" aria-label="Filter by tree role" class="elevated rounded-lg px-2.5 py-1.5 text-xs text-pri">
         <option value="ALL">All Tree Roles</option>
         <option value="root">Root</option>
         <option value="branch">Branches</option>
         <option value="fat_hub">Fat Hubs</option>
         <option value="terminal">Terminals</option>
-        <option value="orphan">Orphans</option>
+        <option value="orphan">Outside startup</option>
       </select>
     </div>
     <div id="flowControls" class="flex flex-wrap items-center gap-1.5">
@@ -105,27 +105,33 @@
 
   <main id="flowView" class="grid grid-cols-1 xl:grid-cols-12 gap-4">
     <section class="xl:col-span-8 panel rounded-xl overflow-hidden flex flex-col">
-      <div class="px-4 py-2.5 border-b border-[var(--color-border-subtle)] flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div class="flex flex-wrap items-center gap-3">
-          <span class="font-medium text-pri" id="canvasTitle">Document projection</span>
-          <span class="text-sec" id="visibleCountLabel"></span>
+      <label id="entryControl" class="entry-control px-4 py-2.5 border-b text-xs hidden">
+        <span class="font-semibold">Entry point</span>
+        <select id="entryPoint" class="elevated rounded-lg px-2.5 py-1.5 text-xs text-pri"></select>
+      </label>
+      <div id="entryList" class="hidden"></div>
+      <div id="startupProjection">
+        <div class="px-4 py-2.5 border-b border-[var(--color-border-subtle)] flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div class="flex flex-wrap items-center gap-3">
+            <span class="font-medium text-pri" id="canvasTitle">Startup projection</span>
+            <span class="text-sec" id="visibleCountLabel"></span>
+          </div>
+          <div class="flex flex-wrap items-center gap-3 text-xs text-sec">
+            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-blue-500 inline-block"></span>Root</span>
+            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-emerald-500 inline-block"></span>Branch</span>
+            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-amber-500 inline-block"></span>Fat Hub</span>
+            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-slate-500 inline-block"></span>Terminal</span>
+          </div>
         </div>
-        <div class="flex flex-wrap items-center gap-3 text-xs text-sec">
-          <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-blue-500 inline-block"></span>Root</span>
-          <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-emerald-500 inline-block"></span>Branch</span>
-          <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-amber-500 inline-block"></span>Fat Hub</span>
-          <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-slate-500 inline-block"></span>Terminal</span>
-          <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-purple-500 inline-block"></span>Orphan</span>
+        <div id="canvasHost" class="tree-canvas relative w-full h-[640px] overflow-hidden">
+          <svg id="treeSvg" class="w-full h-full">
+            <g id="viewport">
+              <g id="edgeLayer"></g>
+              <g id="nodeLayer"></g>
+            </g>
+          </svg>
         </div>
-      </div>
-      <div id="canvasHost" class="tree-canvas relative w-full h-[640px] overflow-hidden">
-        <svg id="treeSvg" class="w-full h-full">
-          <g id="viewport">
-            <g id="edgeLayer"></g>
-            <g id="nodeLayer"></g>
-          </g>
-        </svg>
-        <div id="orphanTray" class="hidden absolute bottom-3 left-3 right-3 elevated rounded-lg p-3 max-h-40 overflow-y-auto"></div>
+        <div id="coverageTray" class="hidden px-4 py-2.5 border-t text-xs"></div>
       </div>
     </section>
 
@@ -176,6 +182,21 @@
       root: '#60a5fa'
     };
 
+    const ENTRY_KINDS = {
+      repository_readme: 'Repository README',
+      directory_index: 'Directory index',
+      local_instructions: 'Local instructions',
+      skill: 'Skill',
+      declared: 'Declared entry point'
+    };
+
+    const COVERAGE_LABELS = {
+      startup: 'From startup',
+      other_entry: 'Through another entry point',
+      no_known_route: 'No known route',
+      intentionally_local: 'Intentionally local'
+    };
+
     const state = {
       mode: 'after',
       tab: 'flow',
@@ -183,6 +204,7 @@
       subsystem: 'ALL',
       role: 'ALL',
       selectedPath: AFTER_DATA.root_doc,
+      entryPath: '',
       expanded: new Set(),
       focus: false,
       expandAllClusters: false,
@@ -241,12 +263,65 @@
       return { byPath, children, subtreeSize, incoming };
     };
 
-    const indexes = {
-      before: indexByDataset(BEFORE_DATA),
-      after: indexByDataset(AFTER_DATA)
-    };
+    function indexEntries(data) {
+      const report = data.entry_points;
+      if (!report) return null;
+      const mentions = new Map();
+      for (const candidate of report.path_candidates || []) {
+        if (!mentions.has(candidate.source)) mentions.set(candidate.source, []);
+        mentions.get(candidate.source).push(candidate);
+      }
+      return {
+        summary: report.coverage,
+        entries: new Map(report.entries.map(entry => [entry.path, {
+          ...entry, byPath: new Map(entry.documents.map(doc => [doc.path, doc]))
+        }])),
+        documents: new Map(report.documents.map(doc => [doc.path, doc])),
+        mentions
+      };
+    }
+    const entryIndexes = { before: indexEntries(BEFORE_DATA), after: indexEntries(AFTER_DATA) };
+    const activeCoverage = () => state.mode === 'before' ? entryIndexes.before : entryIndexes.after;
+    const activeEntry = () => activeCoverage()?.entries.get(state.entryPath);
 
-    const activeDataset = () => state.mode === 'before' ? BEFORE_DATA : AFTER_DATA;
+    function startupNavigation(data) {
+      const documents = data.entry_points?.startup_documents;
+      if (!documents) return data;
+      const paths = new Map(documents.map(doc => [doc.path, doc]));
+      const edges = documents.flatMap(doc => doc.hops);
+      const parents = new Set(edges.map(hop => hop.from));
+      const startup = paths.get(data.root_doc)?.read_tokens ?? data.summary.startup_tokens;
+      return {
+        ...data,
+        summary: {
+          ...data.summary,
+          reachable_docs: documents.length,
+          strict_jit_reachable_docs: documents.filter(doc => doc.strict_jit).length,
+          orphan_docs: data.entry_points.coverage.no_known_route
+        },
+        arborescence_edges: edges,
+        transitive_reduced_edges: [],
+        nodes: data.nodes.map(node => {
+          const route = paths.get(node.path);
+          if (!route) return { ...node, tree_role: 'orphan', reachable: false, hops: [], alt_paths: [] };
+          const { hops, read_tokens, strict_jit, constraint } = route;
+          const transit = hops.reduce((total, hop) => total + (hop.transit_cost || 0), 0);
+          const tree_role = node.path === data.root_doc ? 'root'
+            : parents.has(node.path) ? (node.tree_role === 'fat_hub' ? 'fat_hub' : 'branch') : 'terminal';
+          return {
+            ...node, tree_role, reachable: true, hops, depth: hops.length, constraint,
+            strict_jit_reachable: strict_jit,
+            dominator: null,
+            alt_paths: null,
+            tokens: { startup, transit, target: read_tokens - startup - transit, target_full: node.full_tokens, total: read_tokens }
+          };
+        })
+      };
+    }
+
+    const datasets = { before: startupNavigation(BEFORE_DATA), after: startupNavigation(AFTER_DATA) };
+    const indexes = { before: indexByDataset(datasets.before), after: indexByDataset(datasets.after) };
+    const activeDataset = () => state.mode === 'before' ? datasets.before : datasets.after;
     const activeIndex = () => state.mode === 'before' ? indexes.before : indexes.after;
 
     const subsystemSelect = document.getElementById('subsystemFilter');
@@ -293,23 +368,27 @@
     };
 
     function renderKpis() {
-      const b = BEFORE_DATA.summary;
-      const a = AFTER_DATA.summary;
+      const b = datasets.before.summary;
+      const a = datasets.after.summary;
       const cur = activeDataset().summary;
       const showDiff = HAS_BASELINE && state.mode === 'diff';
+      const coverage = activeCoverage()?.summary;
+      const comparableCoverage = Boolean(entryIndexes.before) === Boolean(entryIndexes.after);
       const cards = [
         {
-          label: 'Reachability',
-          value: showDiff ? `${b.reachable_docs}/${b.total_docs} -> ${a.reachable_docs}/${a.total_docs}` : `${cur.reachable_docs}/${cur.total_docs}`,
-          sub: !HAS_BASELINE || state.mode === 'before'
-            ? `${cur.strict_jit_reachable_docs} strict-JIT`
-            : `${a.strict_jit_reachable_docs} strict-JIT (${a.strict_jit_reachable_docs - b.strict_jit_reachable_docs >= 0 ? '+' : ''}${a.strict_jit_reachable_docs - b.strict_jit_reachable_docs})`,
+          label: 'From startup',
+          value: showDiff && comparableCoverage ? `${b.reachable_docs}/${b.total_docs} -> ${a.reachable_docs}/${a.total_docs}` : `${cur.reachable_docs}/${cur.total_docs}`,
+          sub: showDiff && !comparableCoverage ? 'Baseline uses legacy coverage'
+            : `${cur.strict_jit_reachable_docs} ${coverage ? 'with a structured primary route' : 'strict-JIT'}`,
           tone: cur.orphan_docs === 0 ? 'text-emerald-400' : 'text-amber-400'
         },
         {
-          label: 'Unreachable Orphans',
-          value: showDiff ? `${b.orphan_docs} -> ${a.orphan_docs}` : `${cur.orphan_docs}`,
-          sub: cur.orphan_docs === 0 ? '100% repo coverage' : 'Need router links',
+          label: coverage ? 'No known route' : 'Unreachable from startup',
+          value: showDiff && comparableCoverage
+            ? `${b.orphan_docs} -> ${a.orphan_docs}` : fmt(cur.orphan_docs),
+          sub: coverage
+            ? `${fmt(coverage.other_entry)} through other entry points · ${fmt(coverage.intentionally_local)} local`
+            : (cur.orphan_docs === 0 ? 'All required docs reachable' : 'Outside tracked startup paths'),
           tone: cur.orphan_docs === 0 ? 'text-emerald-400' : 'text-purple-400'
         },
         {
@@ -321,7 +400,7 @@
           tone: (cur.active_dead_anchors + cur.strict_jit_sccs + cur.active_dead_links + cur.unsatisfiable_paths) === 0 ? 'text-emerald-400' : 'text-rose-400'
         },
         {
-          label: 'Mean Path Tokens',
+          label: 'Mean Compiled Path Tokens',
           value: showDiff ? `${fmt(b.mean_path_tokens)} -> ${fmt(a.mean_path_tokens)}` : `${fmt(cur.mean_path_tokens)} tok`,
           sub: HAS_BASELINE
             ? `${pctDelta(b.mean_path_tokens, a.mean_path_tokens)} | p95 ${fmt(cur.p95_path_tokens)} (${pctDelta(b.p95_path_tokens, a.p95_path_tokens)})`
@@ -329,7 +408,7 @@
           tone: 'accent-txt'
         },
         {
-          label: 'Max Path Tokens',
+          label: 'Max Compiled Path Tokens',
           value: showDiff ? `${fmt(b.max_path_tokens)} -> ${fmt(a.max_path_tokens)}` : `${fmt(cur.max_path_tokens)} tok`,
           sub: HAS_BASELINE
             ? `Total ${fmt(cur.total_path_tokens)} (${pctDelta(b.total_path_tokens, a.total_path_tokens)})`
@@ -352,9 +431,9 @@
       `).join('');
     }
 
-    function matchesFilter(node) {
+    function matchesFilter(node, readingFromEntry = false) {
       if (state.subsystem !== 'ALL' && node.subsystem !== state.subsystem) return false;
-      if (state.role !== 'ALL' && node.tree_role !== state.role) return false;
+      if (!readingFromEntry && state.role !== 'ALL' && node.tree_role !== state.role) return false;
       const q = state.search.trim().toLowerCase();
       if (!q) return true;
       return node.path.toLowerCase().includes(q)
@@ -501,8 +580,7 @@
       const maxY = Math.max(nextLeafY + 30, 560);
       state.layoutBounds = { w: maxX, h: maxY };
 
-      const orphans = data.nodes.filter(n => !n.reachable && (!hasActiveFilter || matchesFilter(n)));
-      return { flatNodes, flatEdges, orphans, NODE_W, NODE_H };
+      return { flatNodes, flatEdges, NODE_W, NODE_H };
     }
 
     function applyTransform() {
@@ -534,20 +612,20 @@
 
     function renderTree() {
       const data = activeDataset();
-      const { flatNodes, flatEdges, orphans, NODE_W, NODE_H } = buildVisibleTree();
+      const { flatNodes, flatEdges, NODE_W, NODE_H } = buildVisibleTree();
       const selectedAnc = ancestorPathSet(state.selectedPath);
       const edgeLayer = document.getElementById('edgeLayer');
       const nodeLayer = document.getElementById('nodeLayer');
 
       document.getElementById('canvasTitle').textContent =
         state.mode === 'before'
-          ? `Baseline document projection (${data.summary.orphan_docs} orphans)`
+          ? 'Baseline startup projection'
           : state.mode === 'diff' && HAS_BASELINE
             ? `Savings Diff Overlay (max ${fmt(BEFORE_DATA.summary.max_path_tokens)} -> ${fmt(AFTER_DATA.summary.max_path_tokens)} tok)`
-            : `Document projection (${data.summary.orphan_docs} orphans)`;
+            : 'Startup projection';
 
       document.getElementById('visibleCountLabel').textContent =
-        `${flatNodes.length} visible / ${data.summary.total_docs} total docs`;
+        `${flatNodes.filter(node => !node.cluster).length} visible / ${data.summary.reachable_docs} from startup`;
 
       edgeLayer.innerHTML = flatEdges.map(e => {
         const kind = e.edge.kind || 'cross_ref';
@@ -628,24 +706,6 @@
         `;
       }).join('');
 
-      const tray = document.getElementById('orphanTray');
-      if (orphans.length > 0) {
-        tray.classList.remove('hidden');
-        tray.innerHTML = `
-          <div class="text-xs font-semibold text-purple-300 mb-2">Unreachable Orphans (${orphans.length}) — click any to inspect gap</div>
-          <div class="flex flex-wrap gap-1.5">
-            ${orphans.map(o => `
-              <button data-orphan="${esc(o.path)}" class="orphan-btn px-2 py-1 rounded border text-xs mono chip-idle">
-                ${esc(shortLabel(o.path))} (${fmt(o.full_tokens)})
-              </button>
-            `).join('')}
-          </div>
-        `;
-      } else {
-        tray.classList.add('hidden');
-        tray.innerHTML = '';
-      }
-
       document.querySelectorAll('.tree-node').forEach(el => {
         const clusterKey = el.getAttribute('data-cluster');
         if (clusterKey) {
@@ -688,23 +748,131 @@
         });
       });
 
-      document.querySelectorAll('.orphan-btn').forEach(btn => {
-        btn.addEventListener('click', () => {
-          state.selectedPath = btn.getAttribute('data-orphan');
-          renderInspector();
-        });
-      });
-
       applyTransform();
+    }
+
+    function renderCoverageTray() {
+      const tray = document.getElementById('coverageTray');
+      const coverage = activeCoverage();
+      const open = new Set(Array.from(tray.querySelectorAll('details[open]'), el => el.dataset.coverage));
+      const groups = coverage ? Object.entries(COVERAGE_LABELS).filter(([key]) => key !== 'startup')
+        : [['unreachable', 'Unreachable from startup']];
+      tray.innerHTML = groups.map(([key, label]) => {
+        const docs = activeDataset().nodes.filter(node => !node.reachable && matchesFilter(node)
+          && (coverage?.documents.get(node.path)?.coverage ?? 'unreachable') === key);
+        const count = coverage?.summary[key] ?? docs.length;
+        if (!count) return '';
+        return `
+          <details data-coverage="${key}" ${open.has(key) ? 'open' : ''}>
+            <summary class="font-semibold">${label} (${fmt(docs.length)})</summary>
+            <div class="coverage-paths">
+              ${docs.map(node => `<button type="button" data-coverage-path="${esc(node.path)}" class="chip-idle text-left break-all rounded border px-2 py-1 mono">${esc(node.path)}</button>`).join('')
+                || '<p class="text-sec">No documents match the filters.</p>'}
+            </div>
+          </details>`;
+      }).join('');
+      tray.classList.toggle('hidden', !tray.innerHTML.trim());
+    }
+
+    function renderEntryControl() {
+      const entries = activeCoverage()?.entries;
+      const control = document.getElementById('entryControl');
+      const selector = document.getElementById('entryPoint');
+      control.classList.toggle('hidden', !entries?.size);
+      const choices = entries ? [...entries.values()] : [];
+      selector.innerHTML = `<option value="">Startup · ${esc(activeDataset().root_doc)}</option>` +
+        choices.map(entry => `<option value="${esc(entry.path)}">${esc(entry.path)} · ${esc(ENTRY_KINDS[entry.kind] || entry.kind)}</option>`).join('');
+      selector.value = state.entryPath;
+    }
+
+    function renderEntryList(entry) {
+      const matches = entry.documents.filter(doc => {
+        const node = activeIndex().byPath.get(doc.path);
+        return node && matchesFilter({ ...node, hops: doc.hops, constraint: doc.constraint, alt_paths: [] }, true);
+      });
+      document.getElementById('entryList').innerHTML = `
+        <div class="px-4 py-2.5 border-b text-xs space-y-1">
+          <h2 class="font-semibold break-all">${esc(entry.path)}</h2>
+          <p class="text-sec">${esc(ENTRY_KINDS[entry.kind] || entry.kind)} · ${entry.scope ? esc(entry.scope) : 'Repository'} ·
+            ${fmt(entry.entry_tokens)} estimated tokens to open · ${fmt(matches.length)} of ${fmt(entry.documents.length)} documents</p>
+        </div>
+        ${matches.length ? `
+          <ul class="entry-documents">${matches.map(doc => {
+            const coverage = activeCoverage().documents.get(doc.path);
+            const other = (coverage?.entries.length ?? 0) - 1 + Number(coverage?.coverage === 'startup');
+            return `<li><button type="button" class="entry-document" data-entry-doc="${esc(doc.path)}"
+                aria-pressed="${state.selectedPath === doc.path}">
+              <span class="mono break-all">${esc(doc.path)}</span>
+              <span class="text-sec">${fmt(doc.read_tokens)} tok${other > 0 ? ` · ${fmt(other)} other ${other === 1 ? 'route' : 'routes'}` : ''}</span>
+            </button></li>`;
+          }).join('')}</ul>` : '<p class="p-4 text-sec">No documents match the filters.</p>'}
+      `;
+    }
+
+    function coverageDetails(path) {
+      const coverage = activeCoverage()?.documents.get(path);
+      if (!coverage) return '';
+      const alternates = coverage.entries.filter(entry => entry !== state.entryPath);
+      if (state.entryPath && coverage.coverage === 'startup') alternates.unshift('');
+      return `
+        <div class="space-y-1 text-xs">
+          <p class="text-sec">${esc(COVERAGE_LABELS[coverage.coverage])}</p>
+          ${alternates.length ? `<div class="flex flex-wrap gap-1.5" aria-label="Other entry points for this document">
+            ${alternates.map(entry => `<button type="button" data-inspect-entry="${esc(entry)}" class="chip-idle border rounded px-2 py-1 break-all">${esc(entry || 'Startup')}</button>`).join('')}
+          </div>` : ''}
+        </div>
+      `;
+    }
+
+    function mentionDetails(path) {
+      const mentions = activeCoverage()?.mentions.get(path);
+      if (!mentions?.length) return '';
+      return `
+        <details class="space-y-1 text-xs">
+          <summary class="font-semibold">Path mentions (${fmt(mentions.length)})</summary>
+          <p class="text-sec">Candidates to review before treating these mentions as routes.</p>
+          <ul class="coverage-paths">
+            ${[...mentions].sort((a, b) => a.line - b.line).map(mention => `<li class="mono break-all">
+              <span class="text-sec">Line ${fmt(mention.line)}</span>
+              ${esc(mention.target || mention.reference)}${mention.candidates?.length ? ` · ${esc(mention.candidates.join(', '))}` : ''}
+            </li>`).join('')}
+          </ul>
+        </details>`;
     }
 
     function renderInspector() {
       const idx = activeIndex();
       const rootDoc = activeDataset().root_doc;
+      const drawer = document.getElementById('inspectorDrawer');
+      const entry = activeEntry();
+      if (entry) {
+        const route = entry.byPath.get(state.selectedPath) || entry.byPath.get(entry.path);
+        state.selectedPath = route.path;
+        drawer.innerHTML = `
+          <h2 id="inspectorTitle" tabindex="-1" class="mono text-sm font-semibold break-all">${esc(route.path)}</h2>
+          ${coverageDetails(route.path)}
+          <div class="space-y-2">
+            <p class="text-xs font-semibold text-pri">${fmt(route.read_tokens)} estimated tokens from ${esc(entry.path)}</p>
+            ${route.hops.length ? renderReadTrace(route.hops, 'entry')
+              : '<p class="text-xs text-sec">Read the entry document in full.</p>'}
+          </div>
+          ${mentionDetails(route.path)}
+        `;
+        return;
+      }
       let node = idx.byPath.get(state.selectedPath);
       if (!node) {
         node = idx.byPath.get(rootDoc) || activeDataset().nodes[0];
         state.selectedPath = node.path;
+      }
+      if (!node.reachable && activeCoverage()) {
+        drawer.innerHTML = `
+          <h2 id="inspectorTitle" tabindex="-1" class="mono text-sm font-semibold break-all">${esc(node.path)}</h2>
+          ${coverageDetails(node.path)}
+          <p class="text-xs text-sec">${fmt(node.full_tokens)} estimated tokens for the full document.</p>
+          ${mentionDetails(node.path)}
+        `;
+        return;
       }
       const bDoc = indexes.before.byPath.get(node.path);
       const aDoc = indexes.after.byPath.get(node.path);
@@ -729,7 +897,7 @@
       const clauses = node.constraint?.clauses || [];
       const formula = node.constraint?.formula || '∅ (unreachable)';
 
-      document.getElementById('inspectorDrawer').innerHTML = `
+      drawer.innerHTML = `
         <div class="space-y-2 border-b border-[var(--color-border-subtle)] pb-3">
           <div class="flex flex-wrap items-center gap-2">
             <span class="px-2 py-0.5 rounded border text-xs font-medium ${col.badge}">${esc(node.tree_role)}</span>
@@ -739,9 +907,10 @@
             </span>
           </div>
           <h2 id="inspectorTitle" tabindex="-1" class="mono text-sm font-semibold text-pri break-all">${esc(node.path)}</h2>
+          ${coverageDetails(node.path)}
           <div class="grid grid-cols-2 gap-2 text-xs text-sec pt-1">
             <div>Depth: <span class="text-pri mono">${node.depth}</span> | Strict-JIT: <span class="text-pri mono">${node.strict_jit_reachable ? 'yes' : 'no'}</span></div>
-            <div class="truncate" title="${esc(node.dominator || 'none')}">Idom: <span class="text-pri mono">${esc(node.dominator ? shortLabel(node.dominator) : 'none')}</span></div>
+            ${!activeCoverage() ? `<div class="truncate" title="${esc(node.dominator || 'none')}">Idom: <span class="text-pri mono">${esc(node.dominator ? shortLabel(node.dominator) : 'none')}</span></div>` : ''}
           </div>
         </div>
 
@@ -795,8 +964,9 @@
           <div class="text-xs font-semibold text-pri">Representative read trace (${node.hops.length} hops)</div>
           ${node.hops.length ? renderReadTrace(node.hops, 'representative')
             : `<div class="text-xs text-sec">${node.path === rootDoc ? `Startup loads ${esc(rootDoc)}.` : `No reachable hops from ${esc(rootDoc)} in this snapshot.`}</div>`}
-          ${renderAlternates(node)}
+          ${node.alt_paths ? renderAlternates(node) : ''}
         </div>
+        ${mentionDetails(node.path)}
       `;
     }
 
@@ -820,7 +990,7 @@
             <dl class="text-sec space-y-1">
               <div><dt class="inline text-mut">Source</dt> <dd class="hop-source inline mono">${esc(hopOrigin(hop))}</dd></div>
               ${hop.kind === 'manifest' ? `<div><dt class="inline text-mut">From</dt> <dd class="inline mono">${esc(hop.from)}</dd></div>` : ''}
-              <div><dt class="inline text-mut">Read scope</dt> <dd class="hop-scope inline mono">${esc(hop.mode || 'full')}</dd></div>
+              <div><dt class="inline text-mut">Read scope</dt> <dd class="hop-scope inline mono">${esc(hop.mode || 'full')}${hop.section_lines ? ` · lines ${esc(hop.section_lines.join('–'))}` : ''}</dd></div>
               <div><dt class="inline text-mut">Guard</dt> <dd class="hop-guard inline mono">${esc(hop.guard || 'Unavailable in this snapshot')}</dd></div>
               <div class="text-mut">${esc(hop.kind)} · ${fmt(hop.transit_cost)} estimated transit tokens</div>
             </dl>
@@ -946,6 +1116,7 @@
         row.addEventListener('click', () => {
           const target = row.getAttribute('data-jump');
           if (!activeIndex().byPath.get(target)?.reachable) return;
+          state.entryPath = '';
           state.selectedPath = target;
           state.focus = true;
           state.tab = 'flow';
@@ -964,30 +1135,83 @@
       document.getElementById('tabReduction').className = `px-3 py-1.5 rounded-lg border text-xs font-medium ${state.tab === 'reduction' ? 'chip-active' : 'chip-idle'}`;
 
       document.getElementById('flowView').classList.toggle('hidden', state.tab !== 'flow');
-      document.getElementById('flowControls').classList.toggle('hidden', state.tab !== 'flow');
+      document.getElementById('flowControls').classList.toggle('hidden', state.tab !== 'flow' || Boolean(activeEntry()));
+      for (const id of ['searchInput', 'subsystemFilter', 'roleFilter']) {
+        document.getElementById(id).classList.toggle('hidden', state.tab !== 'flow' || (id === 'roleFilter' && Boolean(activeEntry())));
+      }
       document.getElementById('reductionView').classList.toggle('hidden', state.tab !== 'reduction');
+    }
+
+    function renderFlow(refit = false) {
+      const entry = activeEntry();
+      document.getElementById('startupProjection').classList.toggle('hidden', Boolean(entry));
+      document.getElementById('entryList').classList.toggle('hidden', !entry);
+      if (entry) {
+        renderEntryList(entry);
+      } else {
+        renderTree();
+        renderCoverageTray();
+        if (refit) fitView();
+      }
     }
 
     function renderAll(refit = false) {
       syncButtons();
       renderKpis();
       if (state.tab === 'flow') {
-        renderTree();
         renderInspector();
-        if (refit) fitView();
+        renderEntryControl();
+        renderFlow(refit);
       } else {
         renderReductionView();
       }
     }
 
-    document.getElementById('modeAfter').addEventListener('click', () => { state.mode = 'after'; resetExpandedDepth2(); renderAll(true); });
-    document.getElementById('modeBefore').addEventListener('click', () => { state.mode = 'before'; resetExpandedDepth2(); renderAll(true); });
-    document.getElementById('modeDiff').addEventListener('click', () => { state.mode = 'diff'; resetExpandedDepth2(); renderAll(true); });
+    function selectEntry(entryPath, path) {
+      state.entryPath = entryPath;
+      state.selectedPath = path || entryPath || activeDataset().root_doc;
+      state.focus = Boolean(path && !entryPath && activeIndex().byPath.get(path)?.reachable);
+      renderAll(true);
+    }
+
+    for (const [mode, id] of [['after', 'modeAfter'], ['before', 'modeBefore'], ['diff', 'modeDiff']]) {
+      document.getElementById(id).addEventListener('click', () => {
+        state.mode = mode;
+        if (mode === 'diff' || !activeEntry()) state.entryPath = '';
+        resetExpandedDepth2();
+        renderAll(true);
+      });
+    }
     document.getElementById('tabFlow').addEventListener('click', () => { state.tab = 'flow'; renderAll(false); });
     document.getElementById('tabReduction').addEventListener('click', () => { state.tab = 'reduction'; renderAll(false); });
-    document.getElementById('searchInput').addEventListener('input', (e) => { state.search = e.target.value; renderTree(); });
-    document.getElementById('subsystemFilter').addEventListener('change', (e) => { state.subsystem = e.target.value; renderTree(); fitView(); });
-    document.getElementById('roleFilter').addEventListener('change', (e) => { state.role = e.target.value; renderTree(); fitView(); });
+    document.getElementById('entryPoint').addEventListener('change', e => selectEntry(e.target.value));
+    document.getElementById('searchInput').addEventListener('input', e => { state.search = e.target.value; renderFlow(); });
+    document.getElementById('subsystemFilter').addEventListener('change', e => { state.subsystem = e.target.value; renderFlow(true); });
+    document.getElementById('roleFilter').addEventListener('change', e => { state.role = e.target.value; renderFlow(true); });
+    document.getElementById('entryList').addEventListener('click', e => {
+      const button = e.target.closest('[data-entry-doc]');
+      if (!button) return;
+      state.selectedPath = button.dataset.entryDoc;
+      document.querySelector('#entryList [aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
+      button.setAttribute('aria-pressed', 'true');
+      renderInspector();
+      document.getElementById('inspectorTitle').focus();
+    });
+    document.getElementById('coverageTray').addEventListener('click', e => {
+      const path = e.target.closest('[data-coverage-path]')?.dataset.coveragePath;
+      if (!path) return;
+      const coverage = activeCoverage();
+      const entries = (coverage?.documents.get(path)?.entries || []).map(root => coverage.entries.get(root));
+      entries.sort((a, b) => a.byPath.get(path).read_tokens - b.byPath.get(path).read_tokens);
+      selectEntry(entries[0]?.path || '', path);
+      document.getElementById('inspectorTitle').focus();
+    });
+    document.getElementById('inspectorDrawer').addEventListener('click', e => {
+      const button = e.target.closest('[data-inspect-entry]');
+      if (!button) return;
+      selectEntry(button.dataset.inspectEntry, state.selectedPath);
+      document.getElementById('inspectorTitle').focus();
+    });
     document.getElementById('btnDepth2').addEventListener('click', () => { state.focus = false; resetExpandedDepth2(); syncButtons(); renderTree(); fitView(); });
     document.getElementById('btnExpandAll').addEventListener('click', () => {
       state.focus = false;

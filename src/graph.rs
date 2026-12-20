@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use crate::guard::{CompiledConstraint, DocRole, GuardExpr, ReadMode, conjoin};
-use crate::parser::{DocEdge, DocNode, EdgeKind, ParsedRepo};
+use crate::parser::{
+    DocEdge, DocNode, EdgeKind, ParsedRepo, implicit_client_load, is_client_instruction_file,
+};
 
 /// Per-file cap on `AGENTS.md` and `.agents/rules/*.md` for clients with a 24 KB rule limit.
 pub const AGENTS_MD_MAX_BYTES: usize = 24_000;
@@ -234,24 +236,100 @@ impl<'a> RouteSearch<'a> {
     }
 }
 
-fn search_routes(repo: &ParsedRepo, cost_first: bool) -> RouteSearch<'_> {
-    let mut outgoing: BTreeMap<&str, Vec<&DocEdge>> = BTreeMap::new();
-    for edge in &repo.edges {
-        outgoing.entry(edge.from.as_str()).or_default().push(edge);
+#[derive(Clone, Copy)]
+enum ClientLoads {
+    All,
+    RepositoryStartup,
+    None,
+}
+
+pub(crate) struct RouteIndex<'a> {
+    repo: &'a ParsedRepo,
+    outgoing: BTreeMap<&'a str, Vec<&'a DocEdge>>,
+    directive_keys: BTreeSet<&'a str>,
+}
+
+impl<'a> RouteIndex<'a> {
+    pub(crate) fn new(repo: &'a ParsedRepo) -> Self {
+        let mut index = Self {
+            repo,
+            outgoing: BTreeMap::new(),
+            directive_keys: BTreeSet::new(),
+        };
+        for edge in &repo.edges {
+            index.outgoing.entry(&edge.from).or_default().push(edge);
+            if edge.kind == EdgeKind::JitDirective {
+                guard_keys(&edge.guard, &mut index.directive_keys);
+            }
+        }
+        index
     }
 
-    let mut directive_keys = BTreeSet::new();
-    for edge in repo
-        .edges
-        .iter()
-        .filter(|edge| edge.kind == EdgeKind::JitDirective)
-    {
-        guard_keys(&edge.guard, &mut directive_keys);
+    pub(crate) fn startup(&self) -> BTreeMap<String, EntryRoute> {
+        self.entry_routes(&self.repo.root_doc, ClientLoads::RepositoryStartup)
     }
 
+    pub(crate) fn alternate(&self, root: &str) -> BTreeMap<String, EntryRoute> {
+        self.entry_routes(root, ClientLoads::None)
+    }
+
+    fn entry_routes(&self, root: &str, loads: ClientLoads) -> BTreeMap<String, EntryRoute> {
+        let startup = self.repo.docs[root].metrics.full_tokens;
+        let mut search = search_routes(self, root, false, loads);
+        let mut result = BTreeMap::from([(
+            root.to_string(),
+            EntryRoute {
+                hops: Vec::new(),
+                read_tokens: startup,
+                strict_jit: true,
+                constraint: conjoin(&[]),
+            },
+        )]);
+        for (target, mut candidates) in std::mem::take(&mut search.arrivals) {
+            candidates.sort_by_key(|(score, _, edge)| (*score, edge.kind.rank(), edge.id));
+            if let Some(route) = candidates.into_iter().find_map(|(score, source, edge)| {
+                let chain = search.chain(target, &source, edge)?;
+                let constraint = route_constraint(&chain);
+                constraint.satisfiable.then(|| EntryRoute {
+                    hops: route_hops(&chain, self.repo),
+                    read_tokens: startup + score.tokens,
+                    strict_jit: score.cross_refs == 0,
+                    constraint,
+                })
+            }) {
+                result.insert(target.to_string(), route);
+            }
+        }
+        result
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EntryRoute {
+    pub hops: Vec<PathHop>,
+    pub read_tokens: usize,
+    pub strict_jit: bool,
+    pub constraint: CompiledConstraint,
+}
+
+pub(crate) fn repo_wide_instructions(repo: &ParsedRepo, doc: &DocNode) -> bool {
+    std::iter::once(&doc.path).chain(&doc.aliases).any(|path| {
+        repo.config.is_explicit_startup(path)
+            || (!path.contains('/')
+                && is_client_instruction_file(path, &repo.root_doc, &repo.config))
+    })
+}
+
+fn search_routes<'a>(
+    index: &RouteIndex<'a>,
+    root: &'a str,
+    cost_first: bool,
+    client_loads: ClientLoads,
+) -> RouteSearch<'a> {
+    let repo = index.repo;
     // Distinct read scopes expose different links. Distinct predicates must also
     // survive a merge so a later guard can select the compatible prefix.
-    let root = ((repo.root_doc.as_str(), &ReadMode::Full), GuardTerms::new());
+    let root = ((root, &ReadMode::Full), GuardTerms::new());
     let start = RouteScore::default();
     let mut best = BTreeMap::from([(root.0, BTreeMap::from([(root.1.clone(), start)]))]);
     let mut parents: BTreeMap<RouteState<'_>, (RouteState<'_>, &DocEdge)> = BTreeMap::new();
@@ -262,8 +340,16 @@ fn search_routes(repo: &ParsedRepo, cost_first: bool) -> RouteSearch<'_> {
             continue;
         }
         let (path, mode) = state.0;
-        for &edge in outgoing.get(path).into_iter().flatten() {
-            if edge.to == repo.root_doc || !exposes_edge(&repo.docs[path], mode, edge) {
+        for &edge in index.outgoing.get(path).into_iter().flatten() {
+            let use_edge = !implicit_client_load(edge)
+                || match client_loads {
+                    ClientLoads::All => true,
+                    ClientLoads::RepositoryStartup => {
+                        repo_wide_instructions(repo, &repo.docs[&edge.to])
+                    }
+                    ClientLoads::None => false,
+                };
+            if edge.to == root.0.0 || !use_edge || !exposes_edge(&repo.docs[path], mode, edge) {
                 continue;
             }
             let next_scope = (edge.to.as_str(), &edge.read_mode);
@@ -281,7 +367,7 @@ fn search_routes(repo: &ParsedRepo, cost_first: bool) -> RouteSearch<'_> {
             // Generated task/topic/reference flags are labels unless a directive
             // actually tests one. Manifest identity predicates always constrain routes.
             let constrained = matches!(edge.kind, EdgeKind::JitDirective | EdgeKind::Manifest)
-                || matches!(&edge.guard, GuardExpr::Atom(atom) if directive_keys.contains(atom.key.as_str()));
+                || matches!(&edge.guard, GuardExpr::Atom(atom) if index.directive_keys.contains(atom.key.as_str()));
             if constrained && !next_terms.contains(&GuardExpr::False) {
                 next_terms.insert(&edge.guard);
                 if !conjoin(
@@ -321,7 +407,12 @@ fn search_routes(repo: &ParsedRepo, cost_first: bool) -> RouteSearch<'_> {
 pub fn minimum_read_tokens(repo: &ParsedRepo) -> BTreeMap<&str, usize> {
     let startup = repo.docs[&repo.root_doc].metrics.full_tokens;
     let mut costs = BTreeMap::from([(repo.root_doc.as_str(), startup)]);
-    let mut search = search_routes(repo, true);
+    let mut search = search_routes(
+        &RouteIndex::new(repo),
+        &repo.root_doc,
+        true,
+        ClientLoads::All,
+    );
     let arrivals = std::mem::take(&mut search.arrivals);
     for (target, mut candidates) in arrivals {
         candidates.sort_by_key(|(score, _, _)| *score);
@@ -351,7 +442,12 @@ pub fn compile_paths(
     // Derived corpus threshold: 4x median document token size unless overridden by caller.
     let fat_hub_threshold =
         fat_hub_override.unwrap_or_else(|| median_doc_tokens.saturating_mul(4).max(1));
-    let mut search = search_routes(repo, false);
+    let mut search = search_routes(
+        &RouteIndex::new(repo),
+        &repo.root_doc,
+        false,
+        ClientLoads::All,
+    );
     let arrivals = std::mem::take(&mut search.arrivals);
     let mut strict_jit_reachable = BTreeSet::from([repo.root_doc.clone()]);
     let mut routes = BTreeMap::new();

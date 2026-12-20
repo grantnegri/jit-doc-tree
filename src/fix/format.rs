@@ -2,9 +2,9 @@
 //! share the target's folder (padded like its neighbors when the table is aligned), an entry in a bullet-list index, or,
 //! when the file has neither, a new section at the end.
 
-use super::{DRAFT_MARKER, RouteInsertion};
-use crate::parser::{is_table_separator, route_columns};
-use crate::tokens::{fence_marker, inline_code_spans};
+use super::{DRAFT_LINK_COMMENT, DRAFT_MARKER, RouteInsertion};
+use crate::parser::{already_linked_span, is_table_separator, route_columns};
+use crate::tokens::{fence_marker, inline_code_spans, parse_atx_heading};
 
 /// Lines a tool owns between its `BEGIN`/`END` (or `name:start`/`name:end`) comments, and where an unclosed block starts.
 /// Delimiters inside code fences are examples. A prose `<!-- Begin … -->` closed by an `End` comment is managed, but an
@@ -96,6 +96,10 @@ fn skipped_lines(lines: &[&str]) -> (Vec<bool>, Option<usize>) {
         }
     }
     (skip, unclosed)
+}
+
+pub(super) fn editable_line(text: &str, line: usize) -> bool {
+    !skipped_lines(&text.lines().collect::<Vec<_>>()).0[line - 1]
 }
 
 /// Terminal columns that `text` takes, counting wide characters twice as Prettier does when it aligns a table.
@@ -315,6 +319,58 @@ fn list_style(items: &[&str], bullet: char) -> ListStyle {
     ListStyle::LabelFirst { bullet, separator }
 }
 
+fn navigation_list_context(lines: &[&str]) -> bool {
+    let Some(previous) = lines
+        .iter()
+        .rev()
+        .map(|line| line.trim())
+        .find(|line| !line.is_empty())
+    else {
+        return true;
+    };
+    if parse_atx_heading(previous).is_some_and(|(level, _)| level == 1) {
+        return true;
+    }
+    let label = parse_atx_heading(previous)
+        .map(|(_, title)| title)
+        .or_else(|| previous.strip_suffix(':'));
+    label.is_some_and(|label| {
+        let label = label.to_ascii_lowercase();
+        let mut words = label
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty());
+        words.any(|word| {
+            matches!(
+                word,
+                "docs"
+                    | "documentation"
+                    | "guides"
+                    | "index"
+                    | "links"
+                    | "read"
+                    | "reading"
+                    | "routes"
+            )
+        })
+    })
+}
+
+/// A list suitable for new rows consists of document links, one per item, rather than prose
+/// bullets that merely cite something. A contextual lead-in has to identify a navigation list.
+fn is_navigation_list(items: &[&str], before: &[&str]) -> bool {
+    !items.is_empty() && navigation_list_context(before) && items.iter().all(|&item| {
+        let targets = link_targets(item);
+        if !matches!(targets.as_slice(), [target] if target.to_ascii_lowercase().ends_with(".md")) {
+            return false;
+        }
+        if item.starts_with('[') {
+            return true;
+        }
+        item.split_once('[')
+            .is_some_and(|(label, _)| label.trim_end().ends_with([':', '-', '—', '–']))
+    })
+}
+
 fn find_containers(lines: &[&str], skip: &[bool], router_dir: &str) -> Vec<Container> {
     let folders_of = |text: &str| -> Vec<String> {
         link_targets(text)
@@ -336,11 +392,18 @@ fn find_containers(lines: &[&str], skip: &[bool], router_dir: &str) -> Vec<Conta
             && is_table_separator(lines[index + 1].trim_start())
         {
             let mut end = index + 1;
-            while end + 1 < lines.len() && !skip[end + 1] && lines[end + 1].contains('|') {
+            let cell_count = split_cells(lines[index]).len();
+            while end + 1 < lines.len()
+                && !skip[end + 1]
+                && lines[end + 1].contains('|')
+                && split_cells(lines[end + 1]).len() == cell_count
+                && parse_atx_heading(lines[end + 1]).is_none()
+            {
                 end += 1;
             }
             let folders = (index + 2..=end)
-                .flat_map(|row| folders_of(lines[row]))
+                .filter_map(|row| split_cells(lines[row]).into_iter().nth(columns.1))
+                .flat_map(|destination| folders_of(&destination))
                 .collect();
             out.push(Container {
                 kind: Kind::Table {
@@ -376,8 +439,7 @@ fn find_containers(lines: &[&str], skip: &[bool], router_dir: &str) -> Vec<Conta
                 }
                 next += 1;
             }
-            let linked: Vec<&&str> = items.iter().filter(|item| item.contains("](")).collect();
-            if !linked.is_empty() && linked.len() * 2 >= items.len() {
+            if is_navigation_list(&items, &lines[..index]) {
                 let folders = (index..=end)
                     .flat_map(|row| folders_of(lines[row]))
                     .collect();
@@ -411,8 +473,9 @@ fn closeness(container: &Container, target_folder: &str) -> (usize, usize) {
     (same, shared)
 }
 
-/// The container to write `insertion` into, or None for a new section. A container counts when its rows share the
-/// target's folder or a folder path deeper than the router's own; a router with a single container uses it regardless.
+/// The container to write `insertion` into, or None for a new section. Related rows share the
+/// target's folder or a folder path deeper than the router's own. An empty route table is an
+/// explicit invitation. A filled but unrelated container is not.
 fn choose_container(
     containers: &[Container],
     router_dir: &str,
@@ -427,7 +490,9 @@ fn choose_container(
         .max();
     match best {
         Some(((same, shared), std::cmp::Reverse(i))) if same > 0 || shared > floor => Some(i),
-        _ if containers.len() == 1 => Some(0),
+        _ if matches!(containers, [Container { kind: Kind::Table { .. }, folders, .. }] if folders.is_empty()) => {
+            Some(0)
+        }
         _ => None,
     }
 }
@@ -464,9 +529,14 @@ fn question_text(insertion: &RouteInsertion) -> String {
 
 fn link_text(insertion: &RouteInsertion) -> String {
     format!(
-        "[{}]({})",
+        "[{}]({}){}",
         escape_cell(&insertion.label),
-        insertion.link_target()
+        insertion.link_target(),
+        if insertion.draft {
+            ""
+        } else {
+            DRAFT_LINK_COMMENT
+        },
     )
 }
 
@@ -592,10 +662,18 @@ fn list_entry(style: &ListStyle, insertion: &RouteInsertion) -> String {
                 let summary = insertion.summary.as_deref().unwrap_or(&insertion.label);
                 format!("{bullet} {link}{separator}{DRAFT_MARKER}{summary}")
             }
-            None => format!("{bullet} {link}"),
+            None => format!("{bullet} {link}{DRAFT_LINK_COMMENT}"),
         },
         ListStyle::LabelFirst { bullet, separator } => {
-            format!("{bullet} {}{separator}{link}", question_text(insertion))
+            let marker = if insertion.draft {
+                ""
+            } else {
+                DRAFT_LINK_COMMENT
+            };
+            format!(
+                "{bullet} {}{separator}{link}{marker}",
+                question_text(insertion)
+            )
         }
     }
 }
@@ -705,16 +783,18 @@ pub(super) fn link_in_place(
     };
     let mut lines: Vec<String> = original.lines().map(str::to_string).collect();
     let text = lines.get(line.checked_sub(1)?)?.clone();
+    if !editable_line(original, line) {
+        return None;
+    }
     for (start, end) in inline_code_spans(&text) {
         if text[start..end].trim_matches(['`', ' ']) != named {
             continue;
         }
-        let linked = text[..start].ends_with('[') && text[end..].starts_with("](");
-        if linked {
+        if already_linked_span(&text, start, end) {
             continue;
         }
         lines[line - 1] = format!(
-            "{}[{}]({link}){}",
+            "{}[{}]({link}){DRAFT_LINK_COMMENT}{}",
             &text[..start],
             &text[start..end],
             &text[end..]

@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use jit_doc_tree::analyze_repo_with_options;
 use jit_doc_tree::fix::{
-    DRAFT_MARKER, FixOptions, FixOutcome, Owner, drafted_lines, drafted_rows, owners_for,
-    plan_fixes_with, render_outcome, run_fix, run_fix_with,
+    DRAFT_LINK_COMMENT, DRAFT_MARKER, FixOptions, FixOutcome, Owner, drafted_lines, drafted_rows,
+    owners_for, plan_fixes_with, render_outcome, run_fix, run_fix_with,
 };
 
 struct Repo(PathBuf);
@@ -115,8 +115,11 @@ fn a_code_span_that_names_the_orphan_becomes_a_link_in_place() {
     );
     assert_eq!(
         repo.read("docs/README.md"),
-        "# Docs\n\nShipping steps live in [`deploy.md`](deploy.md) and the rollback in [`ops/rollback.md`](ops/rollback.md).\n"
+        format!(
+            "# Docs\n\nShipping steps live in [`deploy.md`](deploy.md){DRAFT_LINK_COMMENT} and the rollback in [`ops/rollback.md`](ops/rollback.md){DRAFT_LINK_COMMENT}.\n"
+        )
     );
+    assert_eq!(drafted_lines(&repo.read("docs/README.md")), [3]);
     assert_eq!(repo.read("AGENTS.md"), "# A\n\n[Docs](docs/README.md)\n");
     assert_eq!(repo.orphans(), 0);
 }
@@ -394,7 +397,7 @@ fn a_drafted_question_carries_the_marker_and_is_counted_until_rewritten() {
         [("docs/README.md".to_string(), 6)]
     );
     let summary = render_outcome(&outcome).stdout;
-    assert!(summary.contains("1 drafted rows"), "{summary}");
+    assert!(summary.contains("review 1 drafted route"), "{summary}");
     repo.write(
         "docs/README.md",
         &text.replace(
@@ -447,6 +450,23 @@ fn a_question_copied_from_an_existing_route_is_not_marked_as_a_draft() {
     assert_eq!(row.question, "How do I restore a backup?");
     assert!(!row.draft);
     assert!(!row.describe().contains(DRAFT_MARKER));
+    let applied = run_fix_with(
+        &repo.0,
+        "AGENTS.md",
+        Some(50),
+        &[],
+        None,
+        true,
+        &with_bypasses(),
+    )
+    .unwrap();
+    assert!(applied.applied, "{:?}", applied.rollback_reason);
+    let startup = repo.read("AGENTS.md");
+    assert!(
+        startup.contains(&format!("[Restore](docs/restore.md){DRAFT_LINK_COMMENT}")),
+        "{startup}"
+    );
+    assert!(!drafted_lines(&startup).is_empty());
 }
 
 // ---- 4. the destination's format ----
@@ -496,10 +516,137 @@ fn a_bare_link_list_gets_a_bare_link() {
     ]);
     repo.fix(true);
     assert!(
-        repo.read("docs/README.md")
-            .ends_with("- [Usage](usage.md)\n- [Lost Guide](lost.md)\n"),
+        repo.read("docs/README.md").ends_with(&format!(
+            "- [Usage](usage.md)\n- [Lost Guide](lost.md){DRAFT_LINK_COMMENT}\n"
+        )),
         "{}",
         repo.read("docs/README.md")
+    );
+}
+
+#[test]
+fn a_folder_table_resolves_its_own_readme_and_keeps_review_visible() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Manual](docs/README.md)\n"),
+        ("README.md", "# Product\n\nA public overview.\n"),
+        (
+            "docs/README.md",
+            "# Manual\n\n| Folder | Contents |\n|---|---|\n| `elaborator/` | `README.md` indexes the chapters. |\n",
+        ),
+        (
+            "docs/elaborator/README.md",
+            "# Elaborator\n\nRead [the chapter](chapter.md).\n",
+        ),
+        ("docs/elaborator/chapter.md", "# Chapter\n"),
+    ]);
+    let outcome = repo.fix(true);
+    assert!(outcome.applied, "{:?}", outcome.rollback_reason);
+    assert_eq!(
+        routed(&outcome),
+        [("docs/elaborator/README.md", "docs/README.md")]
+    );
+    let text = repo.read("docs/README.md");
+    assert!(
+        text.contains(&format!(
+            "[`elaborator/`](elaborator/README.md){DRAFT_LINK_COMMENT}"
+        )),
+        "{text}"
+    );
+    assert!(text.contains("`README.md` indexes the chapters"), "{text}");
+    assert_eq!(drafted_lines(&text), [5]);
+}
+
+#[test]
+fn a_shared_spelling_with_two_viable_paths_is_only_a_hint() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Manual](docs/README.md)\n"),
+        ("docs/README.md", "# Manual\n\nSee `ops/repair.md`.\n"),
+        ("docs/ops/repair.md", "# Docs repair\n"),
+        ("ops/repair.md", "# Operations repair\n"),
+    ]);
+    let bundle = analyze(&repo);
+    let hints = &bundle.repo.unresolved_code_mentions;
+    assert_eq!(hints.len(), 1, "{hints:?}");
+    assert_eq!(hints[0].candidates, ["docs/ops/repair.md", "ops/repair.md"]);
+    assert!(
+        repo.fix(false)
+            .plan
+            .iter()
+            .all(|row| matches!(row.placement, jit_doc_tree::fix::Placement::Entry))
+    );
+}
+
+#[test]
+fn notes_and_preset_lists_are_not_router_containers() {
+    let original = "# Index\n\nNote that:\n\n- [A](a.md) describes a caveat\n- [B](b.md) describes another caveat\n\n## Choosing a preset\n\n- [C](c.md) - optimized preset\n";
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Index](docs/index.md)\n"),
+        ("docs/index.md", original),
+        ("docs/a.md", "# A\n"),
+        ("docs/b.md", "# B\n"),
+        ("docs/c.md", "# C\n"),
+        ("docs/lost.md", "# Lost\n"),
+    ]);
+    let outcome = repo.fix(true);
+    assert!(outcome.applied, "{:?}", outcome.rollback_reason);
+    let text = repo.read("docs/index.md");
+    assert!(text.starts_with(original), "{text}");
+    assert!(
+        text.contains("## More routes\n\n| Question | Read first |"),
+        "{text}"
+    );
+    assert!(text.contains("[Lost](lost.md)"), "{text}");
+}
+
+#[test]
+fn one_link_opens_a_read_only_index_and_needs_no_leaf_drafts() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Manual](docs/README.md)\n"),
+        (
+            ".jit-doc-tree.toml",
+            "read_only_files = [\"docs/codes/README.md\"]\n",
+        ),
+        (
+            "docs/README.md",
+            "# Manual\n\nError codes are in `codes/README.md`.\n",
+        ),
+        (
+            "docs/codes/README.md",
+            "# Codes\n\n- [Wrong type](wrong-type.md)\n- [Unbound](unbound.md)\n",
+        ),
+        ("docs/codes/wrong-type.md", "# Wrong type\n"),
+        ("docs/codes/unbound.md", "# Unbound\n"),
+    ]);
+    let plan = repo.fix(false);
+    assert_eq!(routed(&plan), [("docs/codes/README.md", "docs/README.md")]);
+    assert!(plan.needs_route.is_empty(), "{:?}", plan.needs_route);
+    let shown = render_outcome(&plan).stdout;
+    assert!(
+        shown.contains("docs/codes/unbound.md, docs/codes/wrong-type.md"),
+        "{shown}"
+    );
+    let outcome = repo.fix(true);
+    assert!(outcome.applied, "{:?}", outcome.rollback_reason);
+    assert_eq!(repo.orphans(), 0);
+}
+
+#[test]
+fn entry_point_policy_repairs_through_a_local_index_without_editing_startup() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n"),
+        (".jit-doc-tree.toml", "coverage = \"entry-points\"\n"),
+        ("docs/README.md", "# Manual\n\n- [Setup](setup.md)\n"),
+        ("docs/setup.md", "# Setup\n"),
+        ("docs/lost.md", "# Lost\n"),
+    ]);
+    let outcome = repo.fix(true);
+    assert!(outcome.applied, "{:?}", outcome.rollback_reason);
+    assert_eq!(routed(&outcome), [("docs/lost.md", "docs/README.md")]);
+    assert_eq!(repo.read("AGENTS.md"), "# A\n");
+    assert!(
+        jit_doc_tree::entries::coverage(&analyze(&repo).repo)
+            .uncovered
+            .is_empty()
     );
 }
 

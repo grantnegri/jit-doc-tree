@@ -91,6 +91,14 @@ Pass `--json` for structured CI output:
 jit-doc-tree validate --repo . --rev HEAD --root AGENTS.md --json
 ```
 
+### Documentation Entry Points
+
+`report` counts each inventoried document once across four groups. It shows docs reachable from startup, docs reachable from another entry point, intentionally local docs, and docs with no known route. The alternate entries are the repository README, directory READMEs and indexes, scoped client instructions, skills and explicitly declared documents. A folder index assumes the reader has found that folder. A skill assumes the reader invokes it. A declared entry is a tracked path in `entry_points`, optionally named through a tracked alias.
+
+Each branch begins with a full read of its entry document. Its downstream hops use the same scope and guard checks as startup. Documents can appear in several branches. The explorer's entry selector shows each branch's paths and read cost. The JSON `entry_points` object also lists shared membership, raw document-level reference cycles and code-span path candidates. Candidate mentions add no routes. A code span with several possible targets lists them for review.
+
+The default `coverage = "startup"` preserves the existing validation contract and JSON summary. The entry report distinguishes repository-wide startup routes from client loads that depend on a folder or skill. With `coverage = "entry-points"`, the coverage gate accepts a valid route from either a repository-wide startup or an alternate entry, reports docs that rely on another entry and fails on docs with no known route. Both policies check broken links and anchors, drafts, directives, guards, strict routing cycles and instruction limits. A declared entry outside the inventory fails validation.
+
 ### Repair Orphans and Fat Hubs Automatically
 
 ```bash
@@ -98,17 +106,17 @@ jit-doc-tree fix --repo . --root AGENTS.md           # preview the drafted route
 jit-doc-tree fix --repo . --root AGENTS.md --apply   # write them; rolls back if any check gets worse
 ```
 
-`fix` routes each orphan from the file that owns it, in this order, and `validate` and `report` suggest the same file:
+`fix` repairs gaps under the selected coverage policy. It prefers an existing owner in this order:
 
-1. an index that already names the orphan in a code span: the span becomes a link in place. An index is a startup or nested instruction file, a `SKILL.md`, a hub, or a README or `index.md` in the orphan's folder or one above it. A mention in any other guide is not ownership;
+1. an index that already names the target in an unambiguous code span. A startup or nested instruction file, `SKILL.md`, hub, or README or `index.md` in the target's folder or one above it can own the conversion;
 2. the declared `[[subsystem]]` router;
 3. the nearest existing index in the orphan's folder or above it: a nested `AGENTS.md`, the `SKILL.md` of the skill that holds the file, a hub, the folder's own README or `index.md` (whatever it lists), or a README above it that already links the files below it. An index that is itself an orphan, or that readers reach only through one section, gets one whole-file route and then takes its folder's documents. An index above the orphan's folder owns it only when that index already links into the folder document by document, or when the orphan is itself an index; the startup file owns the repository's top folder the same way. Even then, when listing a folder's documents in an index would cost more tokens than an index for that folder (the saving `fix` computes for `--folder-indexes`), the folder is reported as a group.
 
-When no existing file owns a folder's orphans, `fix` writes nothing and prints one `needs a domain route` group with the folder and document count. `--folder-indexes` builds the folder-mirror `DOC-INDEX.md` tree instead, for automated batches; it never writes beside an existing index.
+When a route to an existing hub also exposes its guides, the plan keeps that route and drops redundant leaf rows. A read-only index can receive a route from an editable owner. When a folder's docs need a route and lack an existing owner, `fix` prints one `needs a domain route` group without writing an index. `--folder-indexes` explicitly requests the folder-mirror `DOC-INDEX.md` tree for automated batches.
 
 A fat hub is reported as a note with its token cost and the documents only reachable through it; `--fat-hub-bypasses` drafts a row for each of them in the index nearest to them.
 
-It writes in the destination's format: an entry in a bullet-list index, or a row in the route table whose rows share the target's folder, filled in every column and padded like its neighbors when the table is aligned. It adds nothing to an instruction file over its byte limit (it reports the file), and does not route a redirect stub or a public README into a startup file. Every question `fix` writes itself starts with `DRAFT(jit):`, and `validate` fails while one remains: replace each with the question a fresh agent would ask, then rerun `validate`.
+It drafts new rows in navigation blocks or a dedicated routes section and respects instruction byte limits and protected files. Inserted questions start with `DRAFT(jit):`. In-place link conversions carry the same marker in an inline comment. Verify the target and context before removing the marker. Rewrite inserted question text for a fresh reader, then rerun `validate`.
 
 > [!TIP]
 > In a Git repository, `jit-doc-tree` inventories tracked Markdown via `git ls-files`. When drafting a new untracked guide, run `git add -N -- path/to/guide.md` so `validate` includes it before your first commit.
@@ -123,7 +131,7 @@ It writes in the destination's format: an entry in a bullet-list index, or a row
 | `compile` | Compile representative scoped routes, guard predicates, and cumulative transit token costs per document | `json` (`markdown` supported) |
 | `reduce` | Compute DAG transitive reduction, immediate dominators, fat-hub candidates, and `orphan_plan` | `json` (`markdown` supported) |
 | `graph` | Render the documentation routing graph for visualization | `mermaid` (`dot`, `json` supported) |
-| `report` | Print Markdown summary and optionally write full JSON (`--out-json`) and Mermaid (`--out-mermaid`) artifacts | `markdown` |
+| `report` | Show startup coverage and alternate entry branches. Write scoped paths, shared membership and path candidates with `--out-json`, or the startup graph with `--out-mermaid` | `markdown` |
 | `inventory` | List every sentence, table row and code line of the Markdown files and Cursor rules (`.mdc`) with a stable ID, then what several documents repeat word for word or name in code spans. Headings and HTML comments that state a rule (RFC 2119 keywords, `never`, `always`, `do not`, `ensure`, `please` and similar) are statements; `jit-` markers are not. Of the names, those in an instruction file or stated differently in each document are listed; punctuation and one lowercase word (`main`, `git`) and names stated identically outside instruction files are counted, and `--all-names` lists every one | Plain text |
 | `preserve` | Compare the documents with `--before REV` (default `HEAD`): exits `1` until each earlier statement copy is present (tracking multiplicity, link presence and external URLs) or listed in `--ledger` as `<id> moved <path>[#<anchor>]`, `<id> corrected <reason>` or `<id> dropped <reason>`. Moved checks keep code spans, external URLs and numbers inside `<path>` (or its `#<anchor>` section), and files deleted behind new `exclude_prefixes` are still checked. When a statement that several documents repeated loses a copy and an identical statement still stands in another document, no ledger line is needed; the count prints as `deduped`. Code spans compare without line continuations and spacing, and a code-span path equals a link to the same file. A file replaced by a symlink to a kept file keeps its statements. An ID with several copies prints once with its copies. `relinked` lists statements whose words stayed but whose local link now names something else, and code spans that became links; `left_startup` lists rules kept word for word that no longer load for the same tasks and that no route from startup reaches, while `left_startup_routed` counts those whose new document a route reaches. A rule moved from the root file into a nested `AGENTS.md` has left root startup. Neither fails the check | Plain text |
 | `fix` | Draft (and with `--apply`, write) routes from the owner described under [Repair Orphans and Fat Hubs Automatically](#repair-orphans-and-fat-hubs-automatically). It skips reserved scanned folders (`agents/`, `skills/`, `.changeset/`, etc.), refuses VitePress `layout: home` pages, and does not write to `read_only_files`, to a file whose opening comment says it is generated, or inside a tool's `BEGIN`/`END` block. It creates no index in a Git-ignored folder or one that a documentation site publishes (Mintlify, Fumadocs, Docusaurus, MkDocs, VitePress, Sphinx, mdBook, Antora, Astro, Hugo, Read the Docs) or that a `docs` check script in `package.json` names; `--apply` rolls back, naming the measure that rose or the edit that had no effect, if orphans, dead links, cycles or byte limits get worse | Plain text |
@@ -220,6 +228,11 @@ The checker needs no configuration file to analyze Markdown. It selects `AGENTS.
 ```toml
 default_subsystem = "Workspace"
 default_router = "docs/index.md"
+
+# Preserve startup as the coverage gate. Use "entry-points" to also accept alternate entries.
+coverage = "startup"
+# Exact paths for project-specific ways into the documentation
+entry_points = ["docs/operations-map.md"]
 
 # Exclude vendored or translated subtrees with globs, and opt in specific hidden client files
 exclude_prefixes = ["vendor/", "docs/i18n/**", "!docs/i18n/en/**", "!.claude/CLAUDE.md"]
