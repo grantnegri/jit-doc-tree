@@ -295,10 +295,10 @@ impl<'a> OwnerSearch<'a> {
                         .iter()
                         .any(|to| *to != path && *to != target && to.starts_with(&prefix))
                 });
-                // A folder's index is also where the index pages of the folders below it are listed.
+                // A folder's index is also where the index pages of its own subfolders are listed.
                 if folder == own
                     || lists_neighbors
-                    || (!folder.is_empty() && self.class(target) == 3)
+                    || (!folder.is_empty() && folder_of(own) == folder && self.class(target) == 3)
                 {
                     out.push(path);
                 }
@@ -330,7 +330,7 @@ impl<'a> OwnerSearch<'a> {
 
     /// A document that points at others, so that naming `target` in it is ownership: a startup or nested
     /// instruction file, a `SKILL.md`, a hub, or a README or `index.md` in the folder of `target` or above it.
-    fn is_index_for(&self, doc: &str, target: &str) -> bool {
+    pub(super) fn is_index_for(&self, doc: &str, target: &str) -> bool {
         let lower = file_name(doc).to_ascii_lowercase();
         if doc == self.repo.root_doc
             || matches!(
@@ -486,10 +486,12 @@ impl<'a> OwnerSearch<'a> {
                 return !self.links_into(index, own).is_empty() || self.names_folder(index, own);
             }
         }
-        // The index pages of nested folders belong to the closest index or instruction file above them.
+        // An index page belongs to an instruction file above it, or to the index of the folder that holds its folder.
+        // Further up, a README's place for it is a guess.
         if self.class(target) == 3
             && !index_folder.is_empty()
-            && (self.class(index) == 0 || self.class(index) == 3)
+            && (self.class(index) == 0
+                || (self.class(index) == 3 && folder_of(own) == index_folder))
         {
             return true;
         }

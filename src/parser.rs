@@ -757,7 +757,17 @@ fn is_client_loaded(path: &str, root_doc: &str, config: &RepoConfig) -> bool {
     matches!(
         path.rsplit('/').next(),
         Some("AGENTS.md" | "AGENTS.override.md" | "CLAUDE.md" | "GEMINI.md" | "QWEN.md")
-    )
+    ) || path == ".github/copilot-instructions.md"
+}
+
+/// A file beside the startup file that opens by importing it, such as `CODEX.md` holding `@AGENTS.md`: it was
+/// written for a client to load.
+fn is_import_shim(path: &str, root_doc: &str, content: Option<&String>) -> bool {
+    !path.contains('/')
+        && content
+            .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
+            .and_then(|line| line.trim().strip_prefix('@'))
+            .is_some_and(|import| import.trim_start_matches("./") == root_doc)
 }
 
 /// What the route to a file says when the client loads it by itself, not because a document links to it.
@@ -861,6 +871,7 @@ fn push_client_loads(
     };
     let loaded = docs.iter().filter(|(path, doc)| {
         is_client_loaded(path, root_doc, config)
+            || is_import_shim(path, root_doc, contents.get(*path))
             || doc
                 .aliases
                 .iter()
@@ -1018,10 +1029,12 @@ fn parse_repo_with_source(
 ) -> Result<ParsedRepo, String> {
     let config = load_config_for_source(config_path, &repo_source)?;
     if let RepoSource::GitRev(ref mut tree) = repo_source {
-        let manifest_paths = config.manifest_paths();
-        if !manifest_paths.is_empty() {
-            tree.ensure_cached_paths(repo_root, &manifest_paths)?;
-        }
+        // The tree was loaded before its configuration was read, so a folder that the configuration opts back in,
+        // such as `.claude/`, has no contents yet.
+        let inventoried = tree.tracked_markdown(|p| config.is_active_doc_path(p));
+        let mut wanted: Vec<&str> = inventoried.iter().map(String::as_str).collect();
+        wanted.extend(config.manifest_paths());
+        tree.ensure_cached_paths(repo_root, &wanted)?;
     }
     let tracked = match &repo_source {
         RepoSource::Worktree { .. } => discover_tracked_markdown_with_config(repo_root, &config)?,
@@ -2664,6 +2677,11 @@ fn ingest_skill_dir_entries(
             source_file: None,
         });
     }
+}
+
+/// The `description` of a file's YAML frontmatter, which skills and agents write to say when to read the file.
+pub(crate) fn frontmatter_description(content: &str) -> Option<String> {
+    parse_skill_frontmatter(content).description
 }
 
 struct SkillFrontmatter {

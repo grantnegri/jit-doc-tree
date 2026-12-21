@@ -713,3 +713,109 @@ fn a_new_section_beside_compact_tables_is_compact() {
         "{text}"
     );
 }
+
+// ---- questions, readers and hints ----
+
+#[test]
+fn a_question_comes_from_a_description_and_from_whole_prose_without_emoji() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Guides](guides/README.md)\n"),
+        ("guides/README.md", "# Guides\n"),
+        (
+            "guides/release.md",
+            "---\ndescription: Use when cutting a release. Covers tags.\n---\n\n# Release\n",
+        ),
+        ("guides/hosting.md", "# 🌍 Self-Hosting\n"),
+        (
+            "guides/notes.md",
+            "## Today\n\n- Moved the row\n  above the local workspace row.\n\nThe build notes\nfor the archive. More.\n",
+        ),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(
+        out.contains("DRAFT(jit): Use when cutting a release. |"),
+        "{out}"
+    );
+    assert!(out.contains("DRAFT(jit): Self-Hosting |"), "{out}");
+    assert!(
+        out.contains("DRAFT(jit): The build notes for the archive. |"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_package_readme_that_lists_its_documents_is_an_index_and_a_bare_one_is_public() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n"),
+        ("proof/MODULE.bazel", "\n"),
+        ("proof/README.md", "# Proof\n\n[Layout](docs.md)\n"),
+        ("proof/docs.md", "# Layout\n"),
+        ("kit/Package.swift", "\n"),
+        ("kit/README.md", "# Kit\n"),
+        ("kit/notes.md", "# Notes\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(out.contains("](proof/README.md)"), "{out}");
+    assert!(!out.contains("AGENTS.md: | DRAFT(jit): Kit |"), "{out}");
+}
+
+#[test]
+fn a_readme_above_an_unindexed_folder_does_not_take_its_pages() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Lib](lib/README.md)\n"),
+        ("lib/README.md", "# Lib\n"),
+        ("lib/a/b/README.md", "# B\n"),
+        ("lib/a/b/notes.md", "# Notes\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(!out.contains("lib/README.md: |"), "{out}");
+    assert!(out.contains("lib/a/b/README.md"), "{out}");
+}
+
+#[test]
+fn files_a_client_loads_need_no_route() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n"),
+        ("CODEX.md", "@AGENTS.md\n<!-- Codex -->\n"),
+        (".github/copilot-instructions.md", "# Copilot\n"),
+    ]);
+    let out = repo.run(&["validate"]);
+    assert!(out.contains("validate: PASS"), "{out}");
+}
+
+#[test]
+fn a_revision_reads_the_folders_its_configuration_opts_back_in() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Docs](.claude/skills/docs/SKILL.md)\n"),
+        (
+            ".claude/skills/docs/SKILL.md",
+            "---\nname: docs\ndescription: Write docs.\n---\n",
+        ),
+        (
+            ".jit-doc-tree.toml",
+            "exclude_prefixes = [\"!.claude/skills/**\"]\n",
+        ),
+    ]);
+    repo.git(&["commit", "-q", "-m", "scope"]);
+    let out = repo.run(&["validate", "--rev", "HEAD"]);
+    assert!(out.contains("validate: PASS"), "{out}");
+}
+
+#[test]
+fn a_group_is_checked_against_the_page_that_names_its_files_not_one_that_names_its_folder() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Layout](layout.md)\n[Log](log.md)\n"),
+        (
+            "layout.md",
+            "# Layout\n\nRead `slow/a.md` and `slow/b.md`.\n",
+        ),
+        ("log.md", "# Log\n\nMoved `proof/docs/`.\n"),
+        ("proof/docs/slow/a.md", "# A\n"),
+        ("proof/docs/slow/b.md", "# B\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(
+        out.contains("check layout.md: proof/docs/slow/a.md"),
+        "{out}"
+    );
+}

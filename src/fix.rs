@@ -16,8 +16,8 @@ use crate::entries::lists_folder;
 use crate::graph::{AGENTS_MD_MAX_BYTES, CompiledGraph, RouteIndex, compile_paths};
 use crate::guard::{DocRole, GuardExpr, ReadMode};
 use crate::parser::{
-    DocEdge, EdgeKind, ParsedRepo, already_linked_span, code_span_targets, implicit_client_load,
-    is_client_instruction_file, read_documents,
+    DocEdge, EdgeKind, ParsedRepo, already_linked_span, code_span_targets, frontmatter_description,
+    implicit_client_load, is_client_instruction_file, read_documents,
 };
 use crate::tokens::{
     estimate_tokens, inline_code_spans, markdown_lines, parse_atx_heading, strip_md_links_and_code,
@@ -208,10 +208,14 @@ fn body_after_frontmatter(text: &str) -> &str {
     }
 }
 
+/// The opening of the first paragraph of prose: its first line and the lines that wrap it. A line that continues a
+/// list item or table, or sits in a fence or comment, starts no paragraph.
 fn first_prose_summary(text: &str) -> Option<String> {
     let mut fenced = false;
     let mut in_comment = false;
-    for line in body_after_frontmatter(text).lines() {
+    let mut starts_block = true;
+    let mut lines = body_after_frontmatter(text).lines();
+    while let Some(line) = lines.next() {
         let trimmed = line.trim();
         if in_comment || trimmed.starts_with("<!--") {
             in_comment = !trimmed.contains("-->");
@@ -219,27 +223,45 @@ fn first_prose_summary(text: &str) -> Option<String> {
         }
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             fenced = !fenced;
+            starts_block = true;
             continue;
         }
-        // A list item or table row is one part of the page, not what the page is about.
-        let number = trimmed.trim_start_matches(|c: char| c.is_ascii_digit());
-        if fenced
-            || trimmed.is_empty()
-            || trimmed.starts_with(['#', '|', '<'])
-            || ["- ", "* ", "+ "]
-                .iter()
-                .any(|bullet| trimmed.starts_with(bullet))
-            || (number.len() < trimmed.len() && number.starts_with(". "))
-            || trimmed == "---"
-        {
+        if fenced {
             continue;
         }
-        let clean = strip_md_links_and_code(trimmed);
+        let opens = starts_block;
+        // A heading, a rule and a line of HTML end their block, as a blank line does.
+        starts_block = trimmed.is_empty() || trimmed.starts_with(['#', '<']) || trimmed == "---";
+        if starts_block || !opens || !is_prose(trimmed) {
+            continue;
+        }
+        let mut paragraph = vec![trimmed];
+        paragraph.extend(
+            lines
+                .clone()
+                .map(str::trim)
+                .take_while(|next| is_prose(next)),
+        );
+        let clean = first_sentence(&strip_md_links_and_code(&paragraph.join(" ")));
         if clean.chars().count() >= 4 {
             return Some(truncate_clean(&clean, 80));
         }
     }
     None
+}
+
+/// A line of running text: not a list item, table row, heading, fence, HTML or rule.
+fn is_prose(trimmed: &str) -> bool {
+    let number = trimmed.trim_start_matches(|c: char| c.is_ascii_digit());
+    !(trimmed.is_empty()
+        || trimmed == "---"
+        || trimmed.starts_with(['#', '|', '<'])
+        || trimmed.starts_with("```")
+        || trimmed.starts_with("~~~")
+        || ["- ", "* ", "+ "]
+            .iter()
+            .any(|bullet| trimmed.starts_with(bullet))
+        || (number.len() < trimmed.len() && number.starts_with(". ")))
 }
 
 /// Whether the file is named for a date, `2026-11-03.md` or `tier-audit-2026-09-15.md`: a record of one day, which a
@@ -287,8 +309,9 @@ fn is_redirect_stub(text: &str) -> bool {
         .any(|cue| joined.contains(cue))
 }
 
-/// A README that introduces a package or the repository to outsiders, not to an agent.
-fn is_public_readme(repo_root: &Path, path: &str) -> bool {
+/// A README that introduces a package or the repository to outsiders, not to an agent. A package README that lists
+/// documents below it is the package's developer index.
+fn is_public_readme(repo_root: &Path, repo: &ParsedRepo, path: &str) -> bool {
     if !path
         .rsplit('/')
         .next()
@@ -296,19 +319,26 @@ fn is_public_readme(repo_root: &Path, path: &str) -> bool {
     {
         return false;
     }
+    if folder_of(path).is_empty() {
+        return true;
+    }
     let folder = repo_root.join(folder_of(path));
-    [
-        "package.json",
-        "Cargo.toml",
-        "pyproject.toml",
-        "setup.py",
-        "go.mod",
-        "pom.xml",
-        "composer.json",
-    ]
-    .iter()
-    .any(|manifest| folder.join(manifest).is_file())
-        || folder_of(path).is_empty()
+    !lists_folder(repo, path)
+        && [
+            "MODULE.bazel",
+            "lakefile.lean",
+            "lakefile.toml",
+            "Package.swift",
+            "package.json",
+            "Cargo.toml",
+            "pyproject.toml",
+            "setup.py",
+            "go.mod",
+            "pom.xml",
+            "composer.json",
+        ]
+        .iter()
+        .any(|manifest| folder.join(manifest).is_file())
 }
 
 fn summarize_index_scope(targets: &[&str], noun: &str) -> (String, String) {
@@ -517,6 +547,23 @@ fn after_signpost(text: &str) -> Option<String> {
     })
 }
 
+/// Pictographs, dingbats and the joiners and selectors that build them.
+fn is_emoji(c: char) -> bool {
+    matches!(c as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0xFE0F | 0x200D)
+}
+
+/// `text` up to the end of its first sentence.
+fn first_sentence(text: &str) -> String {
+    let end = text
+        .match_indices(['.', '?', '!', '。'])
+        .find(|(at, mark)| {
+            let after = &text[at + mark.len()..];
+            *mark == "。" || after.is_empty() || after.starts_with(' ')
+        })
+        .map_or(text.len(), |(at, mark)| at + mark.len());
+    text[..end].trim().to_string()
+}
+
 /// The level-1 heading that titles the page: the first heading in it. A later `#` heading, such as a closing
 /// `# License`, names a section.
 fn page_title(text: &str) -> Option<String> {
@@ -531,8 +578,12 @@ fn page_title(text: &str) -> Option<String> {
     let (1, title) = first else {
         return None;
     };
-    // An emoji shortcode is decoration.
-    let words = strip_md_links_and_code(&title)
+    // An emoji, written out or as a shortcode, is decoration.
+    let plain: String = strip_md_links_and_code(&title)
+        .chars()
+        .filter(|&c| !is_emoji(c))
+        .collect();
+    let words = plain
         .split_whitespace()
         .filter(|word| !(word.len() > 2 && word.starts_with(':') && word.ends_with(':')))
         .collect::<Vec<_>>()
@@ -567,7 +618,15 @@ fn doc_label_and_question(repo_root: &Path, rel: &str) -> (String, String) {
         return (fallback_label, q);
     };
 
-    if let Some(title) = page_title(&text).or_else(|| frontmatter_title(&text)) {
+    let title = page_title(&text).or_else(|| frontmatter_title(&text));
+    // Frontmatter `description` is where skills and agent guides say when to read them.
+    if let Some(description) = frontmatter_description(&text) {
+        let description = first_sentence(&strip_md_links_and_code(&description));
+        if !description.is_empty() {
+            return (title.unwrap_or(fallback_label), description);
+        }
+    }
+    if let Some(title) = title {
         return (title.clone(), title);
     }
 
@@ -673,8 +732,9 @@ impl<'a> Gate<'a> {
         }
         if *placement == Placement::Entry {
             // A folder's own instruction file may point at the README beside it, whoever that README is for.
+            // A folder's own instruction file may point at the README beside it, whoever that README is for.
             let beside = file != self.bundle.repo.root_doc && folder_of(file) == folder_of(target);
-            if !beside && is_public_readme(self.repo_root, target) {
+            if !beside && is_public_readme(self.repo_root, &self.bundle.repo, target) {
                 self.public_readmes.push(target.to_string());
                 return false;
             }
@@ -921,12 +981,35 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
                     .filter(|edge| documents.iter().all(|doc| has_edge(&edge.from, doc)))
                     .map(|edge| edge.from.as_str()),
             );
+            // Also a page whose code spans name every document, including by a path written from another folder.
+            let mut named: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+            for doc in &documents {
+                for (source, ..) in repo.code_mentions.get(doc).into_iter().flatten() {
+                    named.entry(source).or_default().insert(doc);
+                }
+            }
+            for mention in &repo.unresolved_code_mentions {
+                for doc in documents
+                    .iter()
+                    .filter(|doc| mention.candidates.contains(doc))
+                {
+                    named.entry(&mention.source).or_default().insert(doc);
+                }
+            }
+            existing.extend(
+                named
+                    .into_iter()
+                    .filter(|(_, docs)| docs.len() == documents.len())
+                    .map(|(source, _)| source),
+            );
+            // A folder named in passing by a changelog or a report says nothing about who owns it.
             existing.extend(
                 repo.folder_mentions
                     .get(folder)
                     .into_iter()
                     .flatten()
-                    .map(String::as_str),
+                    .map(String::as_str)
+                    .filter(|source| documents.iter().any(|doc| search.is_index_for(source, doc))),
             );
             NeedsRoute {
                 folder: folder.to_string(),
