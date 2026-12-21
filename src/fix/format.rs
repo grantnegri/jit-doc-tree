@@ -145,13 +145,13 @@ fn split_cells(line: &str) -> Vec<String> {
     cells
 }
 
-/// The other code spans in the table column that holds the span `named` on `line`, as `(line, text)`. Nothing when
-/// that line is not a table row.
+/// The other code spans in the table column that holds the span `named` on `line`, or that lead the items of its
+/// list, as `(line, text)`, including the rest of that cell. Nothing for running text.
 pub(super) fn column_spans(lines: &[&str], line: usize, named: &str) -> Vec<(usize, String)> {
     let at = line - 1;
     let in_table = |i: usize| lines[i].trim_start().starts_with('|');
     if !in_table(at) {
-        return Vec::new();
+        return list_spans(lines, at, named);
     }
     let spans_of = |cell: &str| -> Vec<String> {
         inline_code_spans(cell)
@@ -172,7 +172,6 @@ pub(super) fn column_spans(lines: &[&str], line: usize, named: &str) -> Vec<(usi
         .unwrap_or(at);
     (first..lines.len())
         .take_while(|&i| in_table(i))
-        .filter(|&i| i != at)
         .flat_map(|i| {
             split_cells(lines[i])
                 .get(column)
@@ -181,6 +180,35 @@ pub(super) fn column_spans(lines: &[&str], line: usize, named: &str) -> Vec<(usi
                 .into_iter()
                 .map(move |span| (i + 1, span))
         })
+        .collect()
+}
+
+/// The code span that leads the item on `line`, when it is a list item that starts with one.
+fn leading_span(line: &str) -> Option<String> {
+    let (_, item) = top_bullet(line.trim_start())?;
+    let item = item.trim_start_matches(['*', '_', ' ']);
+    let &(start, end) = inline_code_spans(item).first()?;
+    (start == 0).then(|| item[start..end].trim_matches(['`', ' ']).to_string())
+}
+
+fn list_spans(lines: &[&str], at: usize, named: &str) -> Vec<(usize, String)> {
+    if leading_span(lines[at]).as_deref() != Some(named) {
+        return Vec::new();
+    }
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    // Items of one list: same indentation, with only deeper continuation lines and blank lines between them.
+    let same_list = |i: &usize| {
+        let line = lines[*i];
+        line.trim().is_empty()
+            || indent(line) > indent(lines[at])
+            || indent(line) == indent(lines[at]) && top_bullet(line.trim_start()).is_some()
+    };
+    let before = (0..at).rev().take_while(same_list);
+    let after = (at + 1..lines.len()).take_while(same_list);
+    before
+        .chain(after)
+        .filter(|&i| indent(lines[i]) == indent(lines[at]))
+        .filter_map(|i| leading_span(lines[i]).map(|span| (i + 1, span)))
         .collect()
 }
 
@@ -291,6 +319,8 @@ enum Kind {
     Table {
         header: usize,
         columns: (usize, usize),
+        /// A table that lists paths in its first column and describes each in another, which is not read as routes.
+        paths: bool,
     },
     List(ListStyle),
 }
@@ -411,20 +441,25 @@ fn navigation_list_context(lines: &[&str]) -> bool {
     })
 }
 
-/// A list suitable for new rows consists of document links, one per item, rather than prose
-/// bullets that merely cite something. A contextual lead-in has to identify a navigation list.
+/// A list suitable for new rows consists of items that each are a document link, or a question followed by one,
+/// rather than prose bullets that merely cite something. A contextual lead-in has to identify a navigation list.
 fn is_navigation_list(items: &[&str], before: &[&str]) -> bool {
-    !items.is_empty() && navigation_list_context(before) && items.iter().all(|&item| {
-        let targets = link_targets(item);
-        if !matches!(targets.as_slice(), [target] if target.to_ascii_lowercase().ends_with(".md")) {
-            return false;
-        }
-        if item.starts_with('[') {
-            return true;
-        }
-        item.split_once('[')
-            .is_some_and(|(label, _)| label.trim_end().ends_with([':', '-', '—', '–']))
-    })
+    !items.is_empty()
+        && navigation_list_context(before)
+        && items.iter().all(|&item| {
+            let targets = link_targets(item);
+            let is_doc = |target: &String| target.to_ascii_lowercase().ends_with(".md");
+            // An entry that leads with its link may cite further documents in its description.
+            if item.starts_with('[') {
+                return targets.first().is_some_and(is_doc)
+                    && (targets.len() == 1 || separator_after_link(item).is_some());
+            }
+            if !matches!(targets.as_slice(), [target] if is_doc(target)) {
+                return false;
+            }
+            item.split_once('[')
+                .is_some_and(|(label, _)| label.trim_end().ends_with([':', '-', '—', '–']))
+        })
 }
 
 fn find_containers(lines: &[&str], skip: &[bool], router_dir: &str) -> Vec<Container> {
@@ -470,12 +505,34 @@ fn find_containers(lines: &[&str], skip: &[bool], router_dir: &str) -> Vec<Conta
                 kind: Kind::Table {
                     header: index,
                     columns,
+                    paths: false,
                 },
                 end,
                 folders,
                 empty: end == index + 1,
                 own_section: under_new_section(lines, index),
             });
+            index = end + 1;
+            continue;
+        }
+        if index + 1 < lines.len()
+            && lines[index].trim_start().starts_with('|')
+            && is_table_separator(lines[index + 1].trim_start())
+        {
+            let end = table_end(lines, index);
+            if let Some(folders) = path_table_folders(&lines[index + 2..=end], router_dir) {
+                out.push(Container {
+                    kind: Kind::Table {
+                        header: index,
+                        columns: (1, 0),
+                        paths: true,
+                    },
+                    end,
+                    folders,
+                    empty: false,
+                    own_section: false,
+                });
+            }
             index = end + 1;
             continue;
         }
@@ -522,6 +579,42 @@ fn find_containers(lines: &[&str], skip: &[bool], router_dir: &str) -> Vec<Conta
     out
 }
 
+/// The last line of the table whose header is at `header`.
+fn table_end(lines: &[&str], header: usize) -> usize {
+    let mut end = header + 1;
+    while lines
+        .get(end + 1)
+        .is_some_and(|line| line.trim_start().starts_with('|'))
+    {
+        end += 1;
+    }
+    end
+}
+
+/// The folders of the documents a path table lists, when the first cell of every row names a document or folder in
+/// code. Such a table is a folder's own file listing; a map of titled links is left as it is.
+fn path_table_folders(rows: &[&str], router_dir: &str) -> Option<Vec<String>> {
+    let mut folders = Vec::new();
+    for row in rows {
+        let first = split_cells(row).into_iter().next()?;
+        let spans = inline_code_spans(&first);
+        let named: Vec<&str> = spans
+            .iter()
+            .map(|&(start, end)| first[start..end].trim_matches(['`', ' ']))
+            .collect();
+        if named.is_empty() || !named.iter().all(|n| n.ends_with('/') || n.ends_with(".md")) {
+            return None;
+        }
+        folders.extend(
+            named
+                .iter()
+                .filter_map(|n| resolve(router_dir, n))
+                .map(|path| folder_of(&path).to_string()),
+        );
+    }
+    (!folders.is_empty()).then_some(folders)
+}
+
 /// How closely the rows of a container sit to `target_folder`: rows in the same folder, then the longest shared path.
 fn closeness(container: &Container, target_folder: &str) -> (usize, usize) {
     let same = container
@@ -557,7 +650,9 @@ fn choose_container(
     match best {
         Some(((same, shared), std::cmp::Reverse(i))) if same > 0 || shared > floor => Some(i),
         _ => {
+            // A path table takes only its own folder's documents.
             let usable: Vec<usize> = (0..containers.len())
+                .filter(|&i| !matches!(containers[i].kind, Kind::Table { paths: true, .. }))
                 .filter(|&i| containers[i].empty || !containers[i].folders.is_empty())
                 .collect();
             match usable.as_slice() {
@@ -568,14 +663,34 @@ fn choose_container(
     }
 }
 
-/// Whether a table in the file is padded to common column widths, as a formatter leaves it.
+/// Whether every row of a table takes the same width, as a formatter leaves it.
+fn is_padded(table: &[&str]) -> bool {
+    table
+        .windows(2)
+        .all(|pair| display_width(pair[0].trim_end()) == display_width(pair[1].trim_end()))
+}
+
+/// Whether some table in the file is padded to common column widths and no more are compact. A compact table whose
+/// header happens to be as wide as its separator counts for one, not for the whole file.
 fn pads_tables(lines: &[&str], skip: &[bool]) -> bool {
-    lines.windows(2).zip(skip).any(|(pair, &skipped)| {
-        !skipped
-            && pair[0].contains('|')
-            && is_table_separator(pair[1].trim_start())
-            && display_width(pair[0].trim_end()) == display_width(pair[1].trim_end())
-    })
+    let (mut padded, mut compact) = (0, 0);
+    let mut index = 0;
+    while index + 1 < lines.len() {
+        if !skip[index]
+            && lines[index].trim_start().starts_with('|')
+            && is_table_separator(lines[index + 1].trim_start())
+        {
+            let end = table_end(lines, index);
+            if is_padded(&lines[index..=end]) {
+                padded += 1;
+            } else {
+                compact += 1;
+            }
+            index = end;
+        }
+        index += 1;
+    }
+    padded > 0 && padded >= compact
 }
 
 fn is_description_header(header: &str) -> bool {
@@ -624,12 +739,19 @@ fn link_text(insertion: &RouteInsertion) -> String {
 fn table_row_cells(
     header_cells: &[String],
     columns: (usize, usize),
+    paths: bool,
     insertion: &RouteInsertion,
 ) -> Vec<String> {
     (0..header_cells.len())
         .map(|index| {
-            if index == columns.0 {
+            if index == columns.0 && paths {
+                let summary = insertion.summary.as_deref().unwrap_or(&insertion.label);
+                escape_cell(&format!("{DRAFT_MARKER}{summary}"))
+            } else if index == columns.0 {
                 escape_cell(&question_text(insertion))
+            } else if index == columns.1 && paths {
+                let path = insertion.link_target();
+                format!("[`{}`]({path})", escape_cell(&path))
             } else if index == columns.1 {
                 link_text(insertion)
             } else if is_description_header(&header_cells[index]) {
@@ -658,30 +780,43 @@ fn pad(text: &str, width: usize, align: Align) -> String {
     }
 }
 
-/// The table's lines with the new rows, padded to common column widths when the table is already aligned.
+/// The table's lines with the new rows, padded to common column widths when the table is already aligned. The flag
+/// says whether the lines replace the table or follow it.
 fn table_edit(
     lines: &[&str],
     header: usize,
     end: usize,
     columns: (usize, usize),
+    paths: bool,
     rows: &[&RouteInsertion],
 ) -> (bool, Vec<String>) {
     let header_cells = split_cells(lines[header]);
     let new_rows: Vec<Vec<String>> = rows
         .iter()
-        .map(|row| table_row_cells(&header_cells, columns, row))
+        .map(|row| table_row_cells(&header_cells, columns, paths, row))
         .collect();
     let table = &lines[header..=end];
-    let widths: Vec<usize> = table.iter().map(|l| display_width(l.trim_end())).collect();
-    let aligned = widths.windows(2).all(|pair| pair[0] == pair[1]);
+    match is_padded(table)
+        .then(|| padded_table(table, &new_rows))
+        .flatten()
+    {
+        Some(rebuilt) => (true, rebuilt),
+        None => (
+            false,
+            new_rows
+                .iter()
+                .map(|cells| format!("| {} |", cells.join(" | ")))
+                .collect(),
+        ),
+    }
+}
+
+/// `table` and `new_rows` rendered with common column widths, or None when a row has another number of cells.
+fn padded_table(table: &[&str], new_rows: &[Vec<String>]) -> Option<Vec<String>> {
     let parsed: Vec<Vec<String>> = table.iter().map(|l| split_cells(l)).collect();
-    let rebuildable = aligned && parsed.iter().all(|cells| cells.len() == header_cells.len());
-    if !rebuildable {
-        let compact = new_rows
-            .iter()
-            .map(|cells| format!("| {} |", cells.join(" | ")))
-            .collect();
-        return (false, compact);
+    let columns = parsed.first()?.len();
+    if parsed.iter().any(|cells| cells.len() != columns) {
+        return None;
     }
     let alignment: Vec<Align> = parsed[1]
         .iter()
@@ -694,7 +829,7 @@ fn table_edit(
     let mut body: Vec<&Vec<String>> = vec![&parsed[0]];
     body.extend(parsed.iter().skip(2));
     body.extend(new_rows.iter());
-    let widths: Vec<usize> = (0..header_cells.len())
+    let widths: Vec<usize> = (0..columns)
         .map(|col| {
             body.iter()
                 .map(|cells| display_width(&cells[col]))
@@ -703,10 +838,7 @@ fn table_edit(
                 .max(3)
         })
         .collect();
-    let indent: String = lines[header]
-        .chars()
-        .take_while(|c| c.is_whitespace())
-        .collect();
+    let indent: String = table[0].chars().take_while(|c| c.is_whitespace()).collect();
     let render = |cells: &[String]| {
         let padded: Vec<String> = cells
             .iter()
@@ -715,7 +847,7 @@ fn table_edit(
             .collect();
         format!("{indent}| {} |", padded.join(" | "))
     };
-    let separator: Vec<String> = (0..header_cells.len())
+    let separator: Vec<String> = (0..columns)
         .map(|col| {
             let dashes = widths[col];
             match alignment[col] {
@@ -732,7 +864,39 @@ fn table_edit(
     out.push(format!("{indent}| {} |", separator.join(" | ")));
     out.extend(parsed.iter().skip(2).map(|cells| render(cells)));
     out.extend(new_rows.iter().map(|cells| render(cells)));
-    (true, out)
+    Some(out)
+}
+
+/// `after`, an edit of `before` that keeps its lines, with every table that was padded and has changed padded again.
+pub(super) fn realign_tables(before: &str, after: &str) -> String {
+    let old: Vec<&str> = before.lines().collect();
+    let new: Vec<&str> = after.lines().collect();
+    if old.len() != new.len() {
+        return after.to_string();
+    }
+    let mut out: Vec<String> = new.iter().map(|line| (*line).to_string()).collect();
+    let mut index = 0;
+    while index + 1 < old.len() {
+        if old[index].trim_start().starts_with('|')
+            && is_table_separator(old[index + 1].trim_start())
+        {
+            let end = table_end(&old, index);
+            if old[index..=end] != new[index..=end]
+                && is_padded(&old[index..=end])
+                && let Some(rebuilt) = padded_table(&new[index..=end], &[])
+            {
+                out.splice(index..=end, rebuilt);
+            }
+            index = end;
+        }
+        index += 1;
+    }
+    let newline = if after.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut text = out.join(newline);
+    if after.ends_with('\n') {
+        text.push_str(newline);
+    }
+    text
 }
 
 fn list_entry(style: &ListStyle, insertion: &RouteInsertion) -> String {
@@ -786,9 +950,13 @@ pub(super) fn insert_rows(original: &str, router: &str, rows: &[&RouteInsertion]
             continue;
         }
         match &container.kind {
-            Kind::Table { header, columns } => {
+            Kind::Table {
+                header,
+                columns,
+                paths,
+            } => {
                 let (rebuilt_whole, rebuilt) =
-                    table_edit(&lines, *header, container.end, *columns, added);
+                    table_edit(&lines, *header, container.end, *columns, *paths, added);
                 if rebuilt_whole {
                     edits.push((*header, container.end + 1, rebuilt));
                 } else {
@@ -831,7 +999,7 @@ pub(super) fn insert_rows(original: &str, router: &str, rows: &[&RouteInsertion]
         } else if pads_tables(&lines, &skip) {
             // Header and separator of equal width, so the table is read as padded and built that way.
             let empty = ["| Question | Read first |", "| -------- | ---------- |"];
-            out.extend(table_edit(&empty, 0, 1, (0, 1), &fresh).1);
+            out.extend(table_edit(&empty, 0, 1, (0, 1), false, &fresh).1);
         } else {
             out.push("| Question | Read first |".to_string());
             out.push("| --- | --- |".to_string());

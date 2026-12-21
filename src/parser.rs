@@ -149,6 +149,38 @@ pub enum MentionForm {
     ProseFolder,
 }
 
+/// Whether a span after `before` names a kind of file, as in "just a `PLAN.md` file", rather than the one that exists.
+fn follows_indefinite_article(before: &str) -> bool {
+    before
+        .split_whitespace()
+        .next_back()
+        .is_some_and(|word| word.eq_ignore_ascii_case("a") || word.eq_ignore_ascii_case("an"))
+}
+
+/// A table row or a list item. A bold or italic sentence also starts with `*`, and is neither.
+fn is_row_or_item(trimmed: &str) -> bool {
+    let number = trimmed.trim_start_matches(|c: char| c.is_ascii_digit());
+    trimmed.starts_with('|')
+        || ["- ", "* ", "+ "]
+            .iter()
+            .any(|bullet| trimmed.starts_with(bullet))
+        || (number.len() < trimmed.len() && number.starts_with(". "))
+}
+
+/// Whether `line` already links a file in the folder of `index`. A folder span on such a line says what the line
+/// covers, and the link says where to read.
+fn links_inside(repo_root: &Path, source: &str, line: &str, index: &str) -> bool {
+    let Some((folder, _)) = index.rsplit_once('/') else {
+        return false;
+    };
+    let prefix = format!("{folder}/");
+    line.split("](").skip(1).any(|rest| {
+        let target = rest.split([')', '#', ' ']).next().unwrap_or("");
+        resolve_local_target(repo_root, source, target)
+            .is_some_and(|found| found.rel_path.starts_with(&prefix))
+    })
+}
+
 /// Whether the code span at `start` is a whole table cell of a README or `index.md` holding one word, the way a
 /// folder table names its folders.
 fn names_folder_in_cell(source: &str, line: &str, start: usize, named: &str) -> bool {
@@ -1174,6 +1206,7 @@ fn parse_repo_with_source(
                 let is_file = named.to_ascii_lowercase().ends_with(".md");
                 let bare_folder = names_folder_in_cell(source, line, start, named);
                 if already_linked_span(line, start, end)
+                    || follows_indefinite_article(&line[..start])
                     || (!is_file && !named.ends_with('/') && !bare_folder)
                     || named.contains(char::is_whitespace)
                 {
@@ -1192,7 +1225,8 @@ fn parse_repo_with_source(
                     }
                     let form = if is_file {
                         MentionForm::File
-                    } else if trimmed.starts_with(['|', '-', '*', '+']) {
+                    } else if is_row_or_item(trimmed) && !links_inside(repo_root, source, line, doc)
+                    {
                         MentionForm::ListedFolder
                     } else {
                         MentionForm::ProseFolder

@@ -583,3 +583,133 @@ fn a_withheld_route_names_its_document() {
     assert!(out.contains("1 route was not added"), "{out}");
     assert!(out.contains("add by hand: sub/guide/README.md"), "{out}");
 }
+
+// ---- conversions and tables ----
+
+/// The text of `file` after `fix --apply` on a repository of `files`.
+fn applied(files: &[(&str, &str)], file: &str) -> String {
+    let repo = Repo::new(files);
+    repo.run(&["fix", "--apply"]);
+    repo.read(file)
+}
+
+#[test]
+fn bold_text_an_example_name_and_a_scope_label_are_not_converted() {
+    let agents = "# A\n\n**One exception** reads `documents/`.\n\n- Send a proposal as just a `PLAN.md` file.\n- `web/` or cloud work: [web/AGENTS.md](web/AGENTS.md).\n";
+    let repo = Repo::new(&[
+        ("AGENTS.md", agents),
+        ("documents/README.md", "# Documents\n"),
+        ("PLAN.md", "# Plan\n"),
+        ("web/AGENTS.md", "# Web\n"),
+        ("web/README.md", "# Web app\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(!out.contains("in place"), "{out}");
+}
+
+#[test]
+fn every_item_of_a_list_and_every_span_of_a_cell_is_linked_once() {
+    let text = applied(
+        &[
+            (
+                "AGENTS.md",
+                "# A\n\n[Rules](rules/README.md)\n[Two](rules/two.md)\n",
+            ),
+            (
+                "rules/README.md",
+                "# Rules\n\nCurrent rules:\n\n- `one.md`\n- `two.md`\n\n| Kind | What |\n| --- | --- |\n| `three.md`, `four.md` | Both |\n| `five/` or `five` | Once |\n",
+            ),
+            ("rules/one.md", "# One\n"),
+            ("rules/two.md", "# Two\n"),
+            ("rules/three.md", "# Three\n"),
+            ("rules/four.md", "# Four\n"),
+            ("rules/five/README.md", "# Five\n"),
+        ],
+        "rules/README.md",
+    );
+    for linked in ["(one.md)", "(two.md)", "(three.md)", "(four.md)"] {
+        assert!(text.contains(linked), "{linked}: {text}");
+    }
+    assert_eq!(text.matches("(five/README.md)").count(), 1, "{text}");
+}
+
+#[test]
+fn a_padded_table_stays_padded_after_a_link_in_place() {
+    let text = applied(
+        &[
+            ("AGENTS.md", "# A\n\n[Docs](docs/README.md)\n"),
+            (
+                "docs/README.md",
+                "# Docs\n\n| Path       | Purpose |\n| ---------- | ------- |\n| `guide.md` | Guide   |\n",
+            ),
+            ("docs/guide.md", "# Guide\n"),
+        ],
+        "docs/README.md",
+    );
+    let widths: Vec<usize> = text
+        .lines()
+        .filter(|line| line.starts_with('|'))
+        .map(str::len)
+        .collect();
+    assert!(widths.windows(2).all(|pair| pair[0] == pair[1]), "{text}");
+}
+
+#[test]
+fn a_row_joins_the_table_or_list_that_already_lists_its_folder() {
+    let table = applied(
+        &[
+            ("AGENTS.md", "# A\n\n[Eng](eng/AGENTS.md)\n"),
+            (
+                "eng/AGENTS.md",
+                "# Eng\n\n## What lives where\n\n| Path | Contents |\n|---|---|\n| `one.md` | One. |\n",
+            ),
+            ("eng/one.md", "# One\n"),
+            ("eng/two.md", "# Two\n\nThe second guide.\n"),
+        ],
+        "eng/AGENTS.md",
+    );
+    assert!(!table.contains("More routes"), "{table}");
+    assert!(
+        table.contains("| [`two.md`](two.md) | DRAFT(jit): The second guide. |"),
+        "{table}"
+    );
+    let list = applied(
+        &[
+            ("AGENTS.md", "# A\n\n[Docs](docs/README.md)\n"),
+            (
+                "docs/README.md",
+                "# Docs\n\n## Contents\n\n- [One](one.md): the first, with [more](two.md).\n- [Two](two.md): the second.\n",
+            ),
+            ("docs/one.md", "# One\n"),
+            ("docs/two.md", "# Two\n"),
+            ("docs/three.md", "# Three\n\nThe third.\n"),
+        ],
+        "docs/README.md",
+    );
+    assert!(!list.contains("More routes"), "{list}");
+    assert!(
+        list.contains("- [Three](three.md): DRAFT(jit): The third."),
+        "{list}"
+    );
+}
+
+#[test]
+fn a_new_section_beside_compact_tables_is_compact() {
+    let text = applied(
+        &[
+            (
+                "AGENTS.md",
+                "# A\n\n| Ab | Cd |\n|----|----|\n\n| Task | Read |\n| --- | --- |\n| Ship? | [Ship](ops/s.md) |\n\n| Task | Read |\n| --- | --- |\n| Go? | [Go](ops/g.md) |\n\n[Tools](tools/t.md)\n",
+            ),
+            ("ops/s.md", "# S\n"),
+            ("ops/g.md", "# G\n"),
+            ("tools/t.md", "# T\n"),
+            ("tools/flows.md", "# Flows\n"),
+        ],
+        "AGENTS.md",
+    );
+    assert!(
+        text.contains("| Question | Read first |\n| --- | --- |"),
+        "{text}"
+    );
+}

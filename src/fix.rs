@@ -28,7 +28,7 @@ mod format;
 mod owner;
 mod publish;
 
-use format::{escape_cell, insert_rows, link_in_place};
+use format::{escape_cell, insert_rows, link_in_place, realign_tables};
 use owner::folder_of;
 pub use owner::{Owner, OwnerSearch, bypass_router, owners_for};
 
@@ -1023,7 +1023,7 @@ fn group_lone_siblings(
     grouped
 }
 
-/// A table column that gets one link gets them all: the other code spans in it that name a document, which would
+/// A table column or a list that gets one link gets them all: the other code spans in it that name a document, which would
 /// otherwise stay plain because their documents are already reached some other way.
 fn column_siblings(
     repo_root: &Path,
@@ -1031,7 +1031,15 @@ fn column_siblings(
     rows: &[RouteInsertion],
     gate: &mut Gate,
 ) -> Vec<RouteInsertion> {
+    // One link per span and per document on a line: `channel` and `channel/` in one row need one.
     let mut seen: BTreeSet<(String, usize, String)> = BTreeSet::new();
+    let mut linked: BTreeSet<(String, usize, String)> = rows
+        .iter()
+        .filter_map(|row| match row.placement {
+            Placement::InPlace { line, .. } => Some((row.router.clone(), line, row.target.clone())),
+            Placement::Entry => None,
+        })
+        .collect();
     let converted: Vec<(&str, usize, &str)> = rows
         .iter()
         .filter_map(|row| match &row.placement {
@@ -1073,7 +1081,9 @@ fn column_siblings(
                         _ => None,
                     }
                 });
-            if let Some(target) = target {
+            if let Some(target) = target
+                && linked.insert((file.to_string(), number, target.clone()))
+            {
                 let row = RouteInsertion::in_place(
                     file,
                     &target,
@@ -1793,6 +1803,9 @@ pub fn apply_fixes(
                 }
                 Placement::Entry => entries.push(row),
             }
+        }
+        if let Some(before) = &original {
+            text = realign_tables(before, &text);
         }
         if !entries.is_empty() {
             text = insert_rows(&text, file, &entries);
