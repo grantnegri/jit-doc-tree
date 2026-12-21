@@ -56,6 +56,7 @@ fn row(router: &str, target: &str, question: &str, label: &str) -> RouteInsertio
         reason: "orphan".into(),
         draft: false,
         summary: None,
+        about: String::new(),
         placement: Placement::Entry,
     }
 }
@@ -187,9 +188,7 @@ fn wires_an_orphan_into_its_router() {
     assert!(outcome.applied, "{:?}", outcome.rollback_reason);
     let index = fs::read_to_string(dir.join("docs/index.md")).unwrap();
     assert!(
-        index.contains(&format!(
-            "| {DRAFT_MARKER}Lost Guide | [Lost Guide](lost.md) |"
-        )),
+        index.contains("| DRAFT(jit): | [Lost Guide](lost.md) |"),
         "{index}"
     );
     let after = analyze_repo_with_options(&dir, "AGENTS.md", None, &[], None).unwrap();
@@ -284,7 +283,8 @@ fn fat_hub_bypass_rows_are_not_labeled_orphan_and_insert_rows_skips_non_route_ta
         ),
     ]);
     let bundle = analyze_repo_with_options(&dir, "AGENTS.md", Some(50), &[], None).unwrap();
-    let plan = plan_fixes_with(&dir, &bundle, &bypasses()).rows;
+    let plan = plan_fixes_with(&dir, &bundle, &bypasses());
+    let plan: Vec<_> = plan.rows.into_iter().chain(plan.unplaced).collect();
     let child_row = plan.iter().find(|r| r.target == "child.md").unwrap();
     assert!(
         child_row.reason.starts_with("fat hub "),
@@ -295,7 +295,8 @@ fn fat_hub_bypass_rows_are_not_labeled_orphan_and_insert_rows_skips_non_route_ta
 
     let (label, question) = doc_label_and_question(&dir, "sub/README.md");
     assert_eq!(label, "sub: README");
-    assert!(question.contains("Subdirectory overview"), "{question}");
+    // An opening that says what a page is does not say when to read it.
+    assert_eq!(question, "");
 
     let rendered = insert_rows(
         "# Hub\n\n| Topic | Owner |\n| --- | --- |\n| Auth | Alice |\n\nProse.\n",
@@ -331,7 +332,7 @@ fn a_rollback_names_the_measure_that_rose_or_the_edit_that_did_nothing() {
     let plan = plan_fixes(&dir, &before);
     assert_eq!(plan.len(), 1);
     // The same tree again: the planned edit changed nothing, and the message says which edit and why.
-    let reason = regression(&before, &before, &plan).unwrap();
+    let reason = regression(&before, &before, &plan, &[]).unwrap();
     assert!(
         reason.contains("no edit had an effect")
             && reason.contains("`docs/README.md`")
@@ -344,7 +345,7 @@ fn a_rollback_names_the_measure_that_rose_or_the_edit_that_did_nothing() {
     let worse_dir = fixture(&more);
     let worse = analyze_repo_with_options(&worse_dir, "AGENTS.md", None, &[], None).unwrap();
     assert_eq!(
-        regression(&before, &worse, &plan).as_deref(),
+        regression(&before, &worse, &plan, &[]).as_deref(),
         Some("orphans rose from 1 to 2")
     );
     let _ = fs::remove_dir_all(&dir);

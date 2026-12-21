@@ -109,13 +109,9 @@ fn a_repository_map_is_not_a_route_table() {
         "{}",
         repo.validate()
     );
-    repo.run(&["fix", "--apply"]);
-    let fixed = repo.read("AGENTS.md");
-    assert!(fixed.starts_with(map), "the map is untouched: {fixed}");
-    assert!(
-        fixed.contains("| Question | Read first |") && fixed.contains("(docs/orphan.md)"),
-        "{fixed}"
-    );
+    let out = text(&repo.run(&["fix", "--apply"]));
+    assert_eq!(repo.read("AGENTS.md"), map, "the map is untouched");
+    assert!(out.contains("needs a row: `AGENTS.md`"), "{out}");
 }
 
 #[test]
@@ -304,7 +300,9 @@ fn fix_leaves_generated_files_and_tool_blocks_alone() {
     let repo = Repo::new(&[
         (
             "AGENTS.md",
-            &format!("# A\n\n[Dev](docs/README.md)\n\n{block}"),
+            &format!(
+                "# A\n\n[Dev](docs/README.md)\n\n| Question | Read first |\n| --- | --- |\n\n{block}"
+            ),
         ),
         ("t.md", "# T\n"),
         ("docs/README.md", generated),
@@ -410,7 +408,7 @@ fn a_partial_config_reports_no_built_in_exclusion_and_skips_excluded_mdx() {
 
 #[test]
 fn fix_ignores_tool_delimiters_in_fences_and_prose() {
-    let fenced = "# A\n\n[Seen](docs/seen.md)\n\nExample:\n\n```html\n<!-- BEGIN:tool -->\n```\n";
+    let fenced = "# A\n\n[Seen](docs/seen.md)\n\nExample:\n\n```html\n<!-- BEGIN:tool -->\n```\n\n| Question | Read first |\n| --- | --- |\n";
     let repo = Repo::new(&[
         ("AGENTS.md", fenced),
         ("docs/seen.md", "# Seen\n"),

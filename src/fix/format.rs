@@ -710,9 +710,11 @@ pub(super) fn escape_cell(text: &str) -> String {
 }
 
 /// The question as written in the router: marked as a draft unless it came from an existing route.
-fn question_text(insertion: &RouteInsertion) -> String {
+pub(super) fn question_text(insertion: &RouteInsertion) -> String {
     if insertion.draft {
         format!("{DRAFT_MARKER}{}", insertion.question)
+            .trim_end()
+            .to_string()
     } else {
         insertion.question.clone()
     }
@@ -910,12 +912,24 @@ fn list_entry(style: &ListStyle, insertion: &RouteInsertion) -> String {
             } else {
                 DRAFT_LINK_COMMENT
             };
-            format!(
-                "{bullet} {}{separator}{link}{marker}",
-                question_text(insertion)
-            )
+            let question = question_text(insertion);
+            // With nothing to say yet, a separator such as ": " would double the marker's colon.
+            let separator = if insertion.question.is_empty() {
+                " "
+            } else {
+                separator
+            };
+            format!("{bullet} {question}{separator}{link}{marker}")
         }
     }
+}
+
+/// Whether `original` has a table or list that `row` joins.
+pub(super) fn has_place(original: &str, router: &str, row: &RouteInsertion) -> bool {
+    let lines: Vec<&str> = original.lines().collect();
+    let router_dir = folder_of(router);
+    let containers = find_containers(&lines, &skipped_lines(&lines).0, router_dir);
+    choose_container(&containers, router_dir, row).is_some()
 }
 
 /// The text with `rows` added to the routes it already holds, or to a new section at its end.

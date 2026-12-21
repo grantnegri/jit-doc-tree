@@ -128,7 +128,10 @@ fn a_code_span_that_names_the_orphan_becomes_a_link_in_place() {
 fn a_mention_outside_the_lines_a_reader_sees_is_linked_only_after_the_index_is_routed_whole() {
     let body = "Filler line.\n".repeat(12);
     let repo = Repo::new(&[
-        ("AGENTS.md", "# A\n\n[Docs](docs/README.md#intro)\n"),
+        (
+            "AGENTS.md",
+            "# A\n\n[Docs](docs/README.md#intro)\n\n| Question | Read first |\n| --- | --- |\n",
+        ),
         (
             "docs/README.md",
             &format!("# Docs\n\n## Intro\n\nShort.\n\n## Later\n\n{body}Details in `deploy.md`.\n"),
@@ -166,7 +169,10 @@ fn the_declared_router_wins_over_the_nearest_index() {
             ".jit-doc-tree.toml",
             "[[subsystem]]\nname = \"API\"\nprefix = \"services/api/\"\nrouter = \"docs/handbook/api.md\"\n",
         ),
-        ("docs/handbook/api.md", "# Api handbook\n"),
+        (
+            "docs/handbook/api.md",
+            "# Api handbook\n\n| Question | Read first |\n| --- | --- |\n",
+        ),
         ("services/api/AGENTS.md", "# Api rules\n"),
         ("services/api/webhooks.md", "# Webhooks\n"),
     ]);
@@ -196,9 +202,15 @@ fn nested_hubs_take_their_own_orphans_and_the_startup_file_is_untouched() {
         ("docs/ops/README.md", "# Ops\n\n- [Backups](backups.md)\n"),
         ("docs/ops/backups.md", "# Backups\n"),
         ("docs/ops/restore.md", "# Restore\n"),
-        ("services/api/AGENTS.md", "# Api rules\n"),
+        (
+            "services/api/AGENTS.md",
+            "# Api rules\n\n| Question | Read first |\n| --- | --- |\n",
+        ),
         ("services/api/webhooks.md", "# Webhooks\n"),
-        ("skills/deploy/SKILL.md", "# Deploy\n"),
+        (
+            "skills/deploy/SKILL.md",
+            "# Deploy\n\n| Question | Read first |\n| --- | --- |\n",
+        ),
         ("skills/deploy/references/rollback.md", "# Rollback\n"),
     ]);
     let outcome = repo.fix(true);
@@ -385,9 +397,7 @@ fn a_drafted_question_carries_the_marker_and_is_counted_until_rewritten() {
     assert!(outcome.applied);
     let text = repo.read("docs/README.md");
     assert!(
-        text.contains(&format!(
-            "| {DRAFT_MARKER}Lost Guide | [Lost Guide](lost.md) |"
-        )),
+        text.contains("| DRAFT(jit): | [Lost Guide](lost.md) |"),
         "{text}"
     );
     assert_eq!(drafted_lines(&text), [6]);
@@ -400,10 +410,7 @@ fn a_drafted_question_carries_the_marker_and_is_counted_until_rewritten() {
     assert!(summary.contains("review 1 drafted route"), "{summary}");
     repo.write(
         "docs/README.md",
-        &text.replace(
-            &format!("{DRAFT_MARKER}Lost Guide"),
-            "Where did the lost guide go?",
-        ),
+        &text.replace("| DRAFT(jit): |", "| Where did the lost guide go? |"),
     );
     assert!(drafted_rows(&repo.0, None, &config).unwrap().is_empty());
 }
@@ -588,14 +595,10 @@ fn notes_and_preset_lists_are_not_router_containers() {
         ("docs/lost.md", "# Lost\n"),
     ]);
     let outcome = repo.fix(true);
-    assert!(outcome.applied, "{:?}", outcome.rollback_reason);
-    let text = repo.read("docs/index.md");
-    assert!(text.starts_with(original), "{text}");
-    assert!(
-        text.contains("## More routes\n\n| Question | Read first |"),
-        "{text}"
-    );
-    assert!(text.contains("[Lost](lost.md)"), "{text}");
+    assert_eq!(repo.read("docs/index.md"), original);
+    let out = render_outcome(&outcome).stdout;
+    assert!(out.contains("needs a row: `docs/index.md`"), "{out}");
+    assert!(out.contains("[Lost](lost.md)"), "{out}");
 }
 
 #[test]
@@ -677,7 +680,7 @@ fn an_aligned_table_stays_aligned_with_every_column_filled() {
     assert!(lines.iter().all(|l| l.chars().count() == width), "{text}");
     let added = lines[4];
     assert!(
-        added.contains(&format!("{DRAFT_MARKER}Lost Guide"))
+        added.starts_with("| DRAFT(jit): ")
             && added.contains("[Lost Guide](lost.md)")
             && added.contains(&format!("{DRAFT_MARKER}How to recover lost work.")),
         "every column filled: {added}"
@@ -709,7 +712,9 @@ fn the_row_goes_to_the_table_whose_rows_share_its_folder() {
         "the Api table is untouched: {text}"
     );
     assert!(
-        text.contains("| Backups? | [Backups](ops/backups.md) |\n| DRAFT(jit): Restore | [Restore](ops/restore.md) |"),
+        text.contains(
+            "| Backups? | [Backups](ops/backups.md) |\n| DRAFT(jit): | [Restore](ops/restore.md) |"
+        ),
         "{text}"
     );
 }
@@ -728,13 +733,13 @@ fn an_unrelated_table_is_never_appended_to() {
         ("docs/misc/other.md", "# Other\n"),
     ]);
     let outcome = repo.fix(true);
-    assert!(outcome.applied, "{:?}", outcome.rollback_reason);
     let text = repo.read("docs/README.md");
+    assert!(!text.contains("other.md"), "{text}");
+    let out = render_outcome(&outcome).stdout;
     assert!(
-        text.contains("| Backups? | [Backups](ops/backups.md) |\n\nSee also the [misc intro](misc/intro.md).\n\n## More routes"),
-        "{text}"
+        out.contains("needs a row: `docs/README.md`") && out.contains("[Other](misc/other.md)"),
+        "{out}"
     );
-    assert!(text.contains("[Other](misc/other.md)"), "{text}");
 }
 
 #[test]
@@ -828,7 +833,10 @@ fn only_unseen_rows_means_nothing_to_write_rather_than_a_rollback() {
 #[test]
 fn redirect_stubs_and_public_readmes_are_not_routed_into_the_startup_file() {
     let repo = Repo::new(&[
-        ("AGENTS.md", "# A\n\n[Seen](docs/seen.md)\n"),
+        (
+            "AGENTS.md",
+            "# A\n\n[Seen](docs/seen.md)\n\n| Question | Read first |\n| --- | --- |\n",
+        ),
         (
             "README.md",
             "# Product\n\nA fast widget library. Install it from the registry.\n",
@@ -959,7 +967,10 @@ fn a_folders_own_readme_is_its_index_even_before_it_lists_anything() {
             "# Docs\n\n| Question | Read first |\n| --- | --- |\n| Setup? | [Setup](setup.md) |\n",
         ),
         ("docs/setup.md", "# Setup\n"),
-        ("docs/cua/README.md", "# Cua\n\nThe cua driver docs.\n"),
+        (
+            "docs/cua/README.md",
+            "# Cua\n\nThe cua driver docs.\n\n| Question | Read first |\n| --- | --- |\n",
+        ),
         ("docs/cua/install.md", "# Install\n"),
         ("docs/cua/usage.md", "# Usage\n"),
     ]);
@@ -1189,7 +1200,10 @@ fn an_index_above_a_folder_does_not_take_all_of_its_documents() {
 #[test]
 fn an_orphan_index_is_routed_once_and_takes_its_folder() {
     let mut files = vec![
-        ("AGENTS.md".to_string(), "# A\n".to_string()),
+        (
+            "AGENTS.md".to_string(),
+            "# A\n\n| Question | Read first |\n| --- | --- |\n".to_string(),
+        ),
         ("doc/INDEX.md".to_string(), {
             let mut text = "# Index\n\n".to_string();
             for n in 0..14 {

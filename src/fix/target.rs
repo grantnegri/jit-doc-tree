@@ -124,17 +124,17 @@ pub(super) struct Drafted {
     pub(super) label: String,
     pub(super) question: String,
     pub(super) summary: Option<String>,
+    pub(super) about: String,
 }
 
 pub(super) fn drafted(repo_root: &Path, rel: &str) -> Drafted {
     let (label, question) = doc_label_and_question(repo_root, rel);
-    let summary = fs::read_to_string(repo_root.join(rel))
-        .ok()
-        .and_then(|text| first_prose_summary(&text));
+    let text = fs::read_to_string(repo_root.join(rel)).ok();
     Drafted {
         label,
         question,
-        summary,
+        summary: text.as_deref().and_then(first_prose_summary),
+        about: text.as_deref().map(about).unwrap_or_default(),
     }
 }
 
@@ -181,11 +181,207 @@ pub(super) fn first_sentence(text: &str) -> String {
     let end = text
         .match_indices(['.', '?', '!', '。'])
         .find(|(at, mark)| {
+            let before = &text[..*at];
             let after = &text[at + mark.len()..];
-            *mark == "。" || after.is_empty() || after.starts_with(' ')
+            *mark == "。"
+                || after.is_empty()
+                || after.starts_with(' ')
+                    && !after.trim_start().starts_with(|c: char| c.is_lowercase())
+                    && !["e.g", "i.e", "vs", "cf"].iter().any(|abbreviation| {
+                        before
+                            .strip_suffix(abbreviation)
+                            .is_some_and(|rest| !rest.ends_with(|c: char| c.is_alphanumeric()))
+                    })
         })
         .map_or(text.len(), |(at, mark)| at + mark.len());
     text[..end].trim().to_string()
+}
+
+fn sentences(text: &str) -> Vec<String> {
+    let mut rest = text.trim();
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        let sentence = first_sentence(rest);
+        rest = rest[sentence.len()..].trim_start();
+        out.push(sentence);
+    }
+    out
+}
+
+/// `sentence` when it tells a reader when to open its page: "Read this before…", "Use when…", "When to read: …".
+fn trigger(sentence: &str) -> Option<String> {
+    let text = sentence
+        .trim_start_matches(['>', '*', '_', ' '])
+        .replace("**", "");
+    let lower = text.to_ascii_lowercase();
+    for label in ["when to read", "when to use", "read when", "use when"] {
+        if let Some(rest) = lower.strip_prefix(label)
+            && rest.starts_with(':')
+        {
+            let rest = text[label.len() + 1..].trim();
+            return (!rest.is_empty()).then(|| rest.to_string());
+        }
+    }
+    let opens = [
+        "read this",
+        "read it ",
+        "read before ",
+        "read when ",
+        "use this",
+        "use it ",
+        "use when ",
+        "use whenever ",
+        "use for ",
+        "use before ",
+        "use after ",
+        "use if ",
+        "load this",
+        "consult this",
+        "open this",
+        "start here",
+        "this skill should be used",
+    ];
+    // "Read this first." names no occasion.
+    let occasion = [" when", " before ", " after ", " if ", " to ", " for "];
+    (opens.iter().any(|open| lower.starts_with(open))
+        && (occasion.iter().any(|word| lower.contains(word))
+            || lower.starts_with("use when")
+            || lower.starts_with("read when")))
+    .then_some(text)
+}
+
+/// What the page itself says about when to read it: its frontmatter, its opening, or a "When to use" section. A title
+/// says what a page is, which is another thing, so it is never offered as a question.
+fn when_to_read(text: &str) -> Option<String> {
+    if let Some(description) = frontmatter_description(text) {
+        let all = sentences(&strip_md_links_and_code(&description));
+        let stated = all.iter().find_map(|sentence| trigger(sentence));
+        // A skill or agent definition names itself, and its description is what a client matches a task against.
+        let definition = frontmatter_lines(text)
+            .is_some_and(|fm| fm.lines().any(|line| line.starts_with("name:")));
+        if definition {
+            let first = all.first()?;
+            let conditional = [" when ", " before ", " after "]
+                .iter()
+                .any(|word| first.contains(word));
+            return if conditional {
+                Some(first.clone())
+            } else {
+                stated.or_else(|| Some(first.clone()))
+            };
+        }
+        if stated.is_some() {
+            return stated;
+        }
+    }
+    let mut heading_says_when = false;
+    let mut opening = true;
+    for (heading, paragraph) in blocks(text) {
+        if let Some((level, title)) = heading {
+            opening &= level == 1;
+            let title = title.to_ascii_lowercase();
+            heading_says_when = ["when to use", "when to read"]
+                .iter()
+                .any(|words| title.starts_with(words));
+            continue;
+        }
+        if !(opening || heading_says_when) {
+            continue;
+        }
+        let all = sentences(&strip_md_links_and_code(&paragraph));
+        if let Some(stated) = all.iter().find_map(|sentence| trigger(sentence)) {
+            return Some(stated);
+        }
+        if heading_says_when {
+            return all.into_iter().next();
+        }
+    }
+    None
+}
+
+/// A heading with its level, or nothing for a paragraph of prose.
+type Block = (Option<(usize, String)>, String);
+
+/// The headings and paragraphs of prose of a page, in order.
+fn blocks(text: &str) -> Vec<Block> {
+    let mut out = Vec::new();
+    let mut paragraph: Vec<&str> = Vec::new();
+    let mut starts_block = true;
+    let mut skipping = false;
+    let lines = markdown_lines(body_after_frontmatter(text));
+    for line in &lines {
+        let trimmed = line.text.trim();
+        let heading = parse_atx_heading(trimmed);
+        if trimmed.is_empty() || heading.is_some() {
+            if !paragraph.is_empty() {
+                out.push((None, paragraph.join(" ")));
+                paragraph.clear();
+            }
+            starts_block = true;
+            skipping = false;
+            if let Some((level, title)) = heading {
+                out.push((Some((level, title.to_string())), String::new()));
+            }
+            continue;
+        }
+        // A quote carries notices as often as it carries "read this when", so its marker is dropped and kept in play.
+        let prose = trimmed.trim_start_matches(['>', ' ']);
+        if starts_block {
+            skipping = !is_prose(prose);
+        }
+        starts_block = false;
+        if !skipping {
+            paragraph.push(prose);
+        }
+    }
+    if !paragraph.is_empty() {
+        out.push((None, paragraph.join(" ")));
+    }
+    out
+}
+
+/// A header block such as "Status: Ready" or "Last reviewed: 2026-04-28", which is no sentence about the page.
+fn is_metadata(paragraph: &str) -> bool {
+    !paragraph.ends_with(['.', '?', '!', '。'])
+        && paragraph
+            .split_once(": ")
+            .is_some_and(|(key, _)| key.split_whitespace().count() <= 3)
+}
+
+/// What an author needs to see of a target to say when to read it, without opening it.
+fn about(text: &str) -> String {
+    let subject = after_signpost(text);
+    let subject = subject.as_deref().unwrap_or(text);
+    let blocks = blocks(subject);
+    let mut out = Vec::new();
+    let described = frontmatter_description(text).map(|d| first_sentence(&d));
+    let opening = described.or_else(|| {
+        blocks
+            .iter()
+            .find(|(heading, paragraph)| {
+                heading.is_none() && !paragraph.starts_with(['[', '!']) && !is_metadata(paragraph)
+            })
+            .map(|(_, paragraph)| first_sentence(&strip_md_links_and_code(paragraph)))
+    });
+    if let Some(opening) = opening {
+        out.push(format!("says: {opening}"));
+    }
+    // The sections of the shallowest level below the title.
+    let level = blocks
+        .iter()
+        .filter_map(|(heading, _)| heading.as_ref().map(|(level, _)| *level))
+        .filter(|&level| level > 1)
+        .min();
+    let sections: Vec<String> = blocks
+        .iter()
+        .filter_map(|(heading, _)| heading.as_ref())
+        .filter(|(found, _)| Some(*found) == level)
+        .map(|(_, title)| strip_md_links_and_code(title))
+        .collect();
+    if !sections.is_empty() {
+        out.push(format!("sections: {}", sections.join("; ")));
+    }
+    out.join("\n")
 }
 
 /// The level-1 heading that titles the page: the first heading in it. A later `#` heading, such as a closing
@@ -233,33 +429,10 @@ pub(super) fn doc_label_and_question(repo_root: &Path, rel: &str) -> (String, St
     } else {
         stem.clone()
     };
-
-    let Ok(text) = fs::read_to_string(repo_root.join(rel)) else {
-        let q = match &parent_name {
-            Some(parent) => format!("Working in {parent}: TODO summarize {fallback_label}"),
-            None => format!("TODO summarize {fallback_label}"),
-        };
-        return (fallback_label, q);
-    };
-
+    let text = fs::read_to_string(repo_root.join(rel)).unwrap_or_default();
     let title = page_title(&text).or_else(|| frontmatter_title(&text));
-    // Frontmatter `description` is where skills and agent guides say when to read them.
-    if let Some(description) = frontmatter_description(&text) {
-        let description = first_sentence(&strip_md_links_and_code(&description));
-        if !description.is_empty() {
-            return (title.unwrap_or(fallback_label), description);
-        }
-    }
-    if let Some(title) = title {
-        return (title.clone(), title);
-    }
-
-    let subject = after_signpost(&text);
-    let question = first_prose_summary(subject.as_deref().unwrap_or(&text)).unwrap_or_else(|| {
-        match &parent_name {
-            Some(parent) => format!("Working in {parent}: TODO summarize {fallback_label}"),
-            None => format!("TODO summarize {fallback_label}"),
-        }
-    });
-    (fallback_label, question)
+    (
+        title.unwrap_or(fallback_label),
+        when_to_read(&text).unwrap_or_default(),
+    )
 }

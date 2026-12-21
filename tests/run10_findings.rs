@@ -200,7 +200,10 @@ fn a_table_cell_that_names_a_folder_in_one_word_is_linked() {
 fn a_nested_instruction_file_takes_its_folders_readme() {
     let repo = Repo::new(&[
         ("AGENTS.md", "# A\n"),
-        ("site/AGENTS.md", "# Site\n"),
+        (
+            "site/AGENTS.md",
+            "# Site\n\n| Question | Read first |\n| --- | --- |\n",
+        ),
         ("site/package.json", "{}\n"),
         (
             "site/README.md",
@@ -217,7 +220,10 @@ fn a_nested_instruction_file_takes_its_folders_readme() {
 fn a_hub_that_names_a_folder_owns_it() {
     let repo = Repo::new(&[
         ("AGENTS.md", "# A\n\n[Eng](eng/AGENTS.md)\n"),
-        ("eng/AGENTS.md", "# Eng\n\nDecisions live in `adr/`.\n"),
+        (
+            "eng/AGENTS.md",
+            "# Eng\n\nDecisions live in `adr/`.\n\n| Question | Read first |\n| --- | --- |\n",
+        ),
         ("eng/adr/0001.md", "# Use it\n"),
     ]);
     let out = repo.run(&["fix"]);
@@ -282,7 +288,10 @@ fn a_hub_in_a_folder_startup_routes_into_gets_its_own_startup_row() {
 #[test]
 fn a_declared_hub_reached_only_through_prose_gets_a_startup_row() {
     let repo = Repo::new(&[
-        ("AGENTS.md", "# A\n\n[Modules](MODULES.md)\n"),
+        (
+            "AGENTS.md",
+            "# A\n\n[Modules](MODULES.md)\n\n| Question | Read first |\n| --- | --- |\n",
+        ),
         ("MODULES.md", "# M\n\nRead the [handbook](dev/README.md).\n"),
         (
             "dev/README.md",
@@ -344,10 +353,10 @@ fn a_filled_table_of_build_targets_is_not_written_to() {
         ("app/README.md", &format!("# App\n\n{table}")),
         ("app/lost.md", "# Lost\n"),
     ]);
-    repo.run(&["fix", "--apply"]);
+    let out = repo.run(&["fix", "--apply"]);
     let text = repo.read("app/README.md");
     assert!(text.contains(table), "{text}");
-    assert!(text.contains("## More routes"), "{text}");
+    assert!(out.contains("needs a row: `app/README.md`"), "{out}");
 }
 
 #[test]
@@ -393,7 +402,7 @@ fn a_new_section_beside_aligned_tables_is_aligned() {
         ("tools/t.md", "# T\n"),
         ("tools/flows.md", "# Flows\n"),
     ]);
-    repo.run(&["fix", "--apply"]);
+    repo.run(&["fix", "--apply", "--folder-indexes"]);
     let text = repo.read("AGENTS.md");
     let section: Vec<&str> = text
         .split("## More routes")
@@ -519,16 +528,25 @@ fn the_front_page_readme_takes_no_loose_file_and_names_it() {
 fn a_nested_folders_readme_is_listed_by_the_folder_above_it_not_by_startup() {
     let repo = Repo::new(&[
         ("AGENTS.md", "# A\n\n[Libs](libs/README.md)\n"),
-        ("libs/README.md", "# Libs\n"),
-        ("libs/vm/README.md", "# VM\n"),
+        (
+            "libs/README.md",
+            "# Libs\n\n| Question | Read first |\n| --- | --- |\n",
+        ),
+        (
+            "libs/vm/README.md",
+            "# VM\n\n| Question | Read first |\n| --- | --- |\n",
+        ),
         ("libs/vm/linux/README.md", "# Linux image\n"),
         ("tools/deep/one/README.md", "# One\n"),
         ("tools/deep/one/notes.md", "# Notes\n"),
     ]);
     let out = repo.run(&["fix"]);
-    assert!(out.contains("libs/README.md: | DRAFT(jit): VM |"), "{out}");
     assert!(
-        out.contains("libs/vm/README.md: | DRAFT(jit): Linux image |"),
+        out.contains("libs/README.md: | DRAFT(jit): | [VM](vm/README.md) |"),
+        "{out}"
+    );
+    assert!(
+        out.contains("libs/vm/README.md: | DRAFT(jit): | [Linux image](linux/README.md) |"),
         "{out}"
     );
     assert!(!out.contains("AGENTS.md: |"), "{out}");
@@ -695,19 +713,18 @@ fn a_row_joins_the_table_or_list_that_already_lists_its_folder() {
 
 #[test]
 fn a_new_section_beside_compact_tables_is_compact() {
-    let text = applied(
-        &[
-            (
-                "AGENTS.md",
-                "# A\n\n| Ab | Cd |\n|----|----|\n\n| Task | Read |\n| --- | --- |\n| Ship? | [Ship](ops/s.md) |\n\n| Task | Read |\n| --- | --- |\n| Go? | [Go](ops/g.md) |\n\n[Tools](tools/t.md)\n",
-            ),
-            ("ops/s.md", "# S\n"),
-            ("ops/g.md", "# G\n"),
-            ("tools/t.md", "# T\n"),
-            ("tools/flows.md", "# Flows\n"),
-        ],
-        "AGENTS.md",
-    );
+    let repo = Repo::new(&[
+        (
+            "AGENTS.md",
+            "# A\n\n| Ab | Cd |\n|----|----|\n\n| Task | Read |\n| --- | --- |\n| Ship? | [Ship](ops/s.md) |\n\n| Task | Read |\n| --- | --- |\n| Go? | [Go](ops/g.md) |\n\n[Tools](tools/t.md)\n",
+        ),
+        ("ops/s.md", "# S\n"),
+        ("ops/g.md", "# G\n"),
+        ("tools/t.md", "# T\n"),
+        ("tools/flows.md", "# Flows\n"),
+    ]);
+    repo.run(&["fix", "--apply", "--folder-indexes"]);
+    let text = repo.read("AGENTS.md");
     assert!(
         text.contains("| Question | Read first |\n| --- | --- |"),
         "{text}"
@@ -716,31 +733,102 @@ fn a_new_section_beside_compact_tables_is_compact() {
 
 // ---- questions, readers and hints ----
 
+/// The drafted line of `out` that links `target`.
+fn drafted_row<'a>(out: &'a str, target: &str) -> &'a str {
+    out.lines()
+        .find(|line| line.contains(&format!("]({target})")))
+        .unwrap_or_else(|| panic!("no row for {target}: {out}"))
+}
+
 #[test]
-fn a_question_comes_from_a_description_and_from_whole_prose_without_emoji() {
+fn a_question_is_only_what_a_page_says_about_when_to_read_it() {
     let repo = Repo::new(&[
         ("AGENTS.md", "# A\n\n[Guides](guides/README.md)\n"),
-        ("guides/README.md", "# Guides\n"),
+        (
+            "guides/README.md",
+            "# Guides\n\n| Question | Read first |\n| --- | --- |\n",
+        ),
         (
             "guides/release.md",
-            "---\ndescription: Use when cutting a release. Covers tags.\n---\n\n# Release\n",
+            "---\ndescription: Covers tags. Use when cutting a release.\n---\n\n# Release\n",
         ),
-        ("guides/hosting.md", "# 🌍 Self-Hosting\n"),
         (
-            "guides/notes.md",
-            "## Today\n\n- Moved the row\n  above the local workspace row.\n\nThe build notes\nfor the archive. More.\n",
+            "guides/cache.md",
+            "# Cache\n\nThe layers, e.g. L1 and L2. Read this before changing\nthe cache, e.g. Redis keys. Then more.\n",
+        ),
+        (
+            "guides/state.md",
+            "# State\n\n**When to read**: Before writing a capability.\n",
+        ),
+        (
+            "guides/docker.md",
+            "# Docker\n\nImages.\n\n## When to use\n\nThe host cannot install a browser.\n",
+        ),
+        (
+            "guides/shape.md",
+            "---\nname: shape\ndescription: Shape a page. Use after a review.\n---\n",
+        ),
+        (
+            "guides/site.md",
+            "---\ntitle: Site\ndescription: The public site.\n---\n\nRead this first.\n",
+        ),
+        (
+            "guides/hosting.md",
+            "# 🌍 Self-Hosting\n\nRuns on your own machine,\nwith one binary. More.\n\n## Install\n\n## Upgrade\n",
         ),
     ]);
     let out = repo.run(&["fix"]);
+    for (target, question) in [
+        ("release.md", "Use when cutting a release."),
+        (
+            "cache.md",
+            "Read this before changing the cache, e.g. Redis keys.",
+        ),
+        ("state.md", "Before writing a capability."),
+        ("docker.md", "The host cannot install a browser."),
+        ("shape.md", "Use after a review."),
+    ] {
+        let row = drafted_row(&out, target);
+        assert!(
+            row.contains(&format!("| DRAFT(jit): {question} |")),
+            "{row}"
+        );
+    }
+    // A title, a description of what a page is and a bare "read this first" leave the question to the author, who
+    // is shown the page.
+    for target in ["site.md", "hosting.md"] {
+        let row = drafted_row(&out, target);
+        assert!(row.contains("| DRAFT(jit): |"), "{row}");
+    }
+    assert!(out.contains("[Self-Hosting](hosting.md)"), "{out}");
+    assert!(!out.contains("title:"), "{out}");
     assert!(
-        out.contains("DRAFT(jit): Use when cutting a release. |"),
+        out.contains("says: Runs on your own machine, with one binary."),
         "{out}"
     );
-    assert!(out.contains("DRAFT(jit): Self-Hosting |"), "{out}");
+    assert!(out.contains("sections: Install; Upgrade"), "{out}");
+    assert!(out.contains("says: The public site."), "{out}");
+}
+
+#[test]
+fn an_empty_question_is_still_a_draft_in_a_list() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Docs](docs/README.md)\n"),
+        (
+            "docs/README.md",
+            "# Docs\n\n- How do I start?: [Start](start.md)\n",
+        ),
+        ("docs/start.md", "# Start\n"),
+        ("docs/lost.md", "# Lost\n"),
+    ]);
+    repo.run(&["fix", "--apply"]);
+    let applied = repo.read("docs/README.md");
     assert!(
-        out.contains("DRAFT(jit): The build notes for the archive. |"),
-        "{out}"
+        applied.contains("- DRAFT(jit): [Lost](lost.md)"),
+        "{applied}"
     );
+    let out = repo.run(&["validate"]);
+    assert!(out.contains("drafted_rows=1"), "{out}");
 }
 
 #[test]
@@ -756,7 +844,7 @@ fn a_package_readme_that_lists_its_documents_is_an_index_and_a_bare_one_is_publi
     ]);
     let out = repo.run(&["fix"]);
     assert!(out.contains("](proof/README.md)"), "{out}");
-    assert!(!out.contains("AGENTS.md: | DRAFT(jit): Kit |"), "{out}");
+    assert!(!out.contains("](kit/README.md)"), "{out}");
 }
 
 #[test]
@@ -838,10 +926,21 @@ fn neither_a_quoted_notice_nor_a_one_off_mention_is_offered() {
         ("tools/one/README.md", "# One\n"),
     ]);
     let out = repo.run(&["fix"]);
-    assert!(
-        out.contains("DRAFT(jit): How to build the old core. |"),
-        "{out}"
-    );
+    assert!(out.contains("says: How to build the old core."), "{out}");
     assert!(!out.contains("check audit.md"), "{out}");
     assert!(!out.contains("check README.md"), "{out}");
+}
+
+#[test]
+fn a_link_in_a_file_that_waits_for_a_listed_row_is_still_written() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n"),
+        ("guides/README.md", "# Guides\n\nSigning is in `sign.md`.\n"),
+        ("guides/sign.md", "# Sign\n"),
+    ]);
+    let out = repo.run(&["fix", "--apply"]);
+    assert!(out.contains("needs a row: `AGENTS.md`"), "{out}");
+    assert!(!out.contains("rolled back"), "{out}");
+    let guides = repo.read("guides/README.md");
+    assert!(guides.contains("](sign.md)"), "{out}\n{guides}");
 }

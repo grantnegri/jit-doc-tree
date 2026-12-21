@@ -180,6 +180,8 @@ pub struct RouteInsertion {
     pub draft: bool,
     /// The target's first sentence, for a description column.
     pub summary: Option<String>,
+    /// The target's opening and sections, shown with a row that has no question so the author can write it.
+    pub about: String,
     pub placement: Placement,
 }
 
@@ -200,6 +202,7 @@ impl RouteInsertion {
             reason,
             draft: true,
             summary: d.summary,
+            about: d.about,
             placement: Placement::Entry,
         }
     }
@@ -214,6 +217,7 @@ impl RouteInsertion {
             reason,
             draft: true,
             summary: None,
+            about: String::new(),
             placement: Placement::InPlace { line, named },
         }
     }
@@ -229,18 +233,21 @@ impl RouteInsertion {
     pub fn describe(&self) -> String {
         match &self.placement {
             Placement::Entry => {
-                let question = if self.draft {
-                    format!("{DRAFT_MARKER}{}", self.question)
-                } else {
-                    self.question.clone()
-                };
-                format!(
-                    "{}: | {question} | [{}]({}) |  ({})",
+                let mut out = format!(
+                    "{}: | {} | [{}]({}) |  ({})",
                     self.router,
+                    format::question_text(self),
                     self.label,
                     self.link_target(),
                     self.reason
-                )
+                );
+                if self.question.is_empty() {
+                    for line in self.about.lines() {
+                        out.push_str("\n    ");
+                        out.push_str(line);
+                    }
+                }
+                out
             }
             Placement::InPlace { line, named } => format!(
                 "{}:{line}: {DRAFT_MARKER}link `{named}` to {} in place  ({})",
@@ -263,6 +270,8 @@ pub struct NeedsRoute {
 #[derive(Debug, Clone)]
 pub struct FixPlan {
     pub rows: Vec<RouteInsertion>,
+    /// Rows whose file has no table or list they fit, which the author places.
+    pub unplaced: Vec<RouteInsertion>,
     pub needs_route: Vec<NeedsRoute>,
     /// What `fix` declined to write and why: oversized files, stubs, public READMEs, bypasses with no owner.
     pub notes: Vec<String>,
@@ -273,6 +282,7 @@ pub struct FixOutcome {
     /// The startup file of the run.
     pub root_doc: String,
     pub plan: Vec<RouteInsertion>,
+    pub unplaced: Vec<RouteInsertion>,
     pub needs_route: Vec<NeedsRoute>,
     pub notes: Vec<String>,
     pub applied: bool,
@@ -565,8 +575,22 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
             &b.placement_line(),
         ))
     });
+    // A section of its own is a layout the file's author did not choose. Only the unattended batch mode adds one.
+    let mut unplaced = Vec::new();
+    if !opts.folder_indexes {
+        let mut texts: BTreeMap<String, String> = BTreeMap::new();
+        (rows, unplaced) = rows.into_iter().partition(|row| {
+            row.placement != Placement::Entry || {
+                let text = texts.entry(row.router.clone()).or_insert_with(|| {
+                    fs::read_to_string(repo_root.join(&row.router)).unwrap_or_default()
+                });
+                format::has_place(text, &row.router, row)
+            }
+        });
+    }
     FixPlan {
         rows,
+        unplaced,
         needs_route,
         notes,
     }
@@ -869,6 +893,7 @@ fn regression(
     before: &AnalysisBundle,
     after: &AnalysisBundle,
     plan: &[RouteInsertion],
+    unplaced: &[RouteInsertion],
 ) -> Option<String> {
     let b = &before.reduced.metrics;
     let a = &after.reduced.metrics;
@@ -924,7 +949,29 @@ fn regression(
             "coverage gaps rose from {gap_before} to {gap_after}"
         ));
     }
+    // A link in a file that a listed row will route takes effect once the author adds that row.
+    let mut opened: BTreeSet<&str> = unplaced.iter().map(|row| row.target.as_str()).collect();
+    loop {
+        let count = opened.len();
+        for edge in &after.repo.edges {
+            if opened.contains(edge.from.as_str()) {
+                opened.insert(&edge.to);
+            }
+        }
+        if opened.len() == count {
+            break;
+        }
+    }
+    let waits = |row: &RouteInsertion| {
+        opened.contains(row.router.as_str())
+            && after
+                .repo
+                .edges
+                .iter()
+                .any(|e| e.from == row.router && e.to == row.target)
+    };
     if gap_after >= gap_before
+        && !plan.iter().all(waits)
         && weight(after) >= weight(before)
         && a.strict_jit_reachable_docs <= b.strict_jit_reachable_docs
     {
@@ -987,12 +1034,14 @@ pub fn run_fix_with(
     )?;
     let FixPlan {
         rows: plan,
+        unplaced,
         needs_route,
         notes,
     } = plan_fixes_with(repo_root, &before, opts);
     let outcome = |plan, applied, files_changed, rollback_reason| FixOutcome {
         root_doc: before.repo.root_doc.clone(),
         plan,
+        unplaced: unplaced.clone(),
         needs_route: needs_route.clone(),
         notes: notes.clone(),
         applied,
@@ -1011,7 +1060,7 @@ pub fn run_fix_with(
         config_path,
     );
     let verdict = match &after {
-        Ok(after) => regression(&before, after, &plan),
+        Ok(after) => regression(&before, after, &plan, &unplaced),
         Err(e) => Some(format!("re-analysis failed: {e}")),
     };
     if let Some(reason) = verdict {

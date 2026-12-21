@@ -119,6 +119,7 @@ pub(super) fn mirror_rows(
                 reason: "root index".to_string(),
                 draft: true,
                 summary: None,
+                about: String::new(),
                 placement: Placement::Entry,
             };
             let in_startup: Vec<&RouteInsertion> =
@@ -199,6 +200,7 @@ pub(super) fn compact_startup_sections(
         reason: "root index".to_string(),
         draft: true,
         summary: None,
+        about: String::new(),
         placement: Placement::Entry,
     };
     if !index_planned
@@ -285,6 +287,7 @@ pub(super) fn route_folder(
             reason: "folder index".to_string(),
             draft: true,
             summary: None,
+            about: String::new(),
             placement: Placement::Entry,
         };
         let listed = row_tokens(&rows.iter().collect::<Vec<_>>());

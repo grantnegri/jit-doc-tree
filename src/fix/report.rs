@@ -17,6 +17,32 @@ pub fn render_outcome(outcome: &FixOutcome) -> Rendered {
         out.push_str(&insertion.describe());
         out.push('\n');
     }
+    let mut router = "";
+    for row in &outcome.unplaced {
+        if row.router != router {
+            router = &row.router;
+            out.push_str(&format!(
+                "needs a row: `{router}` has no table or list that fits; add one where its reader would look:\n"
+            ));
+        }
+        out.push_str(&format!(
+            "  [{}]({})  ({})\n",
+            row.label,
+            row.link_target(),
+            row.reason
+        ));
+        if !row.question.is_empty() {
+            out.push_str(&format!("    when: {}\n", row.question));
+        }
+        // A question taken from the opening is not shown twice.
+        for line in row
+            .about
+            .lines()
+            .filter(|line| *line != format!("says: {}", row.question))
+        {
+            out.push_str(&format!("    {line}\n"));
+        }
+    }
     for group in &outcome.needs_route {
         if group.folder.is_empty() && group.existing_indexes.is_empty() {
             // Few enough to name: these are the files beside the startup file.
@@ -46,9 +72,12 @@ pub fn render_outcome(outcome: &FixOutcome) -> Rendered {
     }
     if outcome.plan.is_empty() {
         out.push_str(
-            if outcome.needs_route.is_empty() && outcome.notes.is_empty() {
+            if outcome.needs_route.is_empty()
+                && outcome.unplaced.is_empty()
+                && outcome.notes.is_empty()
+            {
                 "fix: nothing to repair (no orphans or fat-hub bypasses)\n"
-            } else if outcome.needs_route.is_empty() {
+            } else if outcome.needs_route.is_empty() && outcome.unplaced.is_empty() {
                 "fix: nothing written; see the notes above\n"
             } else {
                 "fix: nothing written; review the remaining routes above\n"
