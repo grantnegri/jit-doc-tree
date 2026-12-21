@@ -98,11 +98,11 @@ fn with_many(files: &[(&str, &str)], folder: &str) -> Repo {
 
 #[test]
 fn a_repository_map_is_not_a_route_table() {
-    let map = "# A\n\n| Path | Purpose |\n| --- | --- |\n| [src](src.md) | Source |\n";
+    let map = "# A\n\n| Path | Purpose |\n| --- | --- |\n| [src](docs/src.md) | Source |\n";
     let repo = Repo::new(&[
         ("AGENTS.md", map),
-        ("src.md", "# S\n"),
-        ("orphan.md", "# O\n"),
+        ("docs/src.md", "# S\n"),
+        ("docs/orphan.md", "# O\n"),
     ]);
     assert!(
         repo.validate().contains("strict_jit=1,"),
@@ -113,7 +113,7 @@ fn a_repository_map_is_not_a_route_table() {
     let fixed = repo.read("AGENTS.md");
     assert!(fixed.starts_with(map), "the map is untouched: {fixed}");
     assert!(
-        fixed.contains("| Question | Read first |") && fixed.contains("(orphan.md)"),
+        fixed.contains("| Question | Read first |") && fixed.contains("(docs/orphan.md)"),
         "{fixed}"
     );
 }
@@ -410,25 +410,29 @@ fn a_partial_config_reports_no_built_in_exclusion_and_skips_excluded_mdx() {
 
 #[test]
 fn fix_ignores_tool_delimiters_in_fences_and_prose() {
-    let fenced = "# A\n\nExample:\n\n```html\n<!-- BEGIN:tool -->\n```\n";
-    let repo = Repo::new(&[("AGENTS.md", fenced), ("orphan.md", "# O\n")]);
+    let fenced = "# A\n\n[Seen](docs/seen.md)\n\nExample:\n\n```html\n<!-- BEGIN:tool -->\n```\n";
+    let repo = Repo::new(&[
+        ("AGENTS.md", fenced),
+        ("docs/seen.md", "# Seen\n"),
+        ("docs/orphan.md", "# O\n"),
+    ]);
     let out = text(&repo.run(&["fix", "--apply"]));
     assert!(
         out.contains("applied") && !out.contains("rolled back"),
         "{out}"
     );
-    assert!(repo.read("AGENTS.md").contains("(orphan.md)"), "{out}");
+    assert!(repo.read("AGENTS.md").contains("(docs/orphan.md)"), "{out}");
     assert!(repo.validate().contains("orphans=0,"), "{out}");
 
-    let prose = "# A\n\n<!-- Begin routing table -->\n\n| Task | Read |\n| --- | --- |\n| t | [T](t.md) |\n";
+    let prose = "# A\n\n<!-- Begin routing table -->\n\n| Task | Read |\n| --- | --- |\n| t | [T](docs/t.md) |\n";
     let repo = Repo::new(&[
         ("AGENTS.md", prose),
-        ("t.md", "# T\n"),
-        ("orphan.md", "# O\n"),
+        ("docs/t.md", "# T\n"),
+        ("docs/orphan.md", "# O\n"),
     ]);
     repo.run(&["fix", "--apply"]);
     let fixed = repo.read("AGENTS.md");
-    assert!(fixed.contains("(orphan.md)"), "{fixed}");
+    assert!(fixed.contains("(docs/orphan.md)"), "{fixed}");
     assert!(!fixed.contains("## More routes"), "{fixed}");
 }
 

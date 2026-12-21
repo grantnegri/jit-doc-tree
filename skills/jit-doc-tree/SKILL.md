@@ -52,7 +52,7 @@ scripts/jit-doc-tree validate --repo . --root AGENTS.md
 scripts/jit-doc-tree report --repo . --root AGENTS.md --out-json "$audit/before.json"
 ```
 
-Inspect the branches before repairing gaps. A full read of a hub can expose links that a section read leaves out. Preview with `scripts/jit-doc-tree fix --repo . --root AGENTS.md` and use `--apply` to write suitable edits. List upstream and generated files in `read_only_files` first. A read-only index can still own a branch and receive an incoming link. If the tool prints `needs a domain route`, check whether a scoped read, an unresolved path or a missing owner explains the gap before adding any new index.
+Inspect the branches before repairing gaps. A full read of a hub can expose links that a section read leaves out. Preview with `scripts/jit-doc-tree fix --repo . --root AGENTS.md` and use `--apply` to write suitable edits. List upstream and generated files in `read_only_files` first. A read-only index can still own a branch and receive an incoming link. `fix` adds no startup row for a document beside the startup file that nothing names: route the ones a task needs and mark the rest unrouted. If the tool prints `needs a domain route`, check whether a scoped read, an unresolved path or a missing owner explains the gap before adding any new index.
 
 Drafted rows and converted path mentions carry `DRAFT(jit):`. Open the exact target, check the intended document and read scope, and confirm the edit belongs in its navigation section. `fix` cannot tell what programs parse a file, so before keeping an edit to any file, search tests and scripts for code that reads it. For new rows, use the question a fresh agent would ask. Remove the marker after review. Validate fails while any drafts remain.
 

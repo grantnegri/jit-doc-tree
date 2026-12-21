@@ -255,6 +255,81 @@ fn a_folder_index_reached_only_through_prose_is_reported() {
     assert!(out.contains("dev/README.md"), "{out}");
 }
 
+#[test]
+fn a_hub_in_a_folder_startup_routes_into_gets_its_own_startup_row() {
+    let repo = Repo::new(&[
+        (
+            "AGENTS.md",
+            "# A\n\n| Task | Read |\n| --- | --- |\n| Modules? | [Modules](dev/modules.md) |\n",
+        ),
+        (
+            "dev/modules.md",
+            "# Modules\n\nRead the [handbook](README.md).\n",
+        ),
+        ("dev/README.md", "# Handbook\n\n[Guide](guide.md)\n"),
+        ("dev/guide.md", "# Guide\n"),
+    ]);
+    let out = repo.run(&["fix", "--apply"]);
+    assert!(out.contains("applied 1 routes"), "{out}");
+    assert!(repo.read("AGENTS.md").contains("](dev/README.md)"));
+    let again = repo.run(&["fix"]);
+    assert!(again.contains("nothing to repair"), "{again}");
+}
+
+#[test]
+fn a_declared_hub_reached_only_through_prose_gets_a_startup_row() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Modules](MODULES.md)\n"),
+        ("MODULES.md", "# M\n\nRead the [handbook](dev/README.md).\n"),
+        (
+            "dev/README.md",
+            "# Handbook\n\n<!-- jit-role: hub -->\n\n[Guide](guide.md)\n",
+        ),
+        ("dev/guide.md", "# Guide\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(out.contains("](dev/README.md) |"), "{out}");
+}
+
+#[test]
+fn a_pointer_elsewhere_does_not_title_a_question() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Seen](guides/seen.md)\n"),
+        ("guides/seen.md", "# Seen\n"),
+        (
+            "guides/api.md",
+            "# :ledger: Looking for the docs?\n\nYou find them [on the website](https://docs.example.com/api).\n\n## Generating\n\nAdd a config file for each new module.\n",
+        ),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(!out.contains("Looking for the docs"), "{out}");
+    assert!(
+        out.contains("Add a config file for each new module."),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_top_folder_document_nothing_names_is_listed_and_not_added_to_startup() {
+    let repo = Repo::new(&[
+        (
+            "AGENTS.md",
+            "# A\n\n[Setup](SETUP.md)\n\nDeploys follow `DEPLOY.md`.\n",
+        ),
+        ("SETUP.md", "# Setup\n"),
+        ("DEPLOY.md", "# Deploy\n"),
+        ("CHANGELOG.md", "# Changes\n"),
+        ("SECURITY.md", "# Security\n\n[Setup](SETUP.md)\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(!out.contains("AGENTS.md: |"), "{out}");
+    assert!(out.contains("link `DEPLOY.md` to DEPLOY.md"), "{out}");
+    assert!(
+        out.contains("nothing was added to `AGENTS.md` for CHANGELOG.md, SECURITY.md"),
+        "{out}"
+    );
+}
+
 // ---- where a row is written ----
 
 #[test]
@@ -277,15 +352,16 @@ fn a_files_only_route_table_takes_rows_from_other_folders() {
     let repo = Repo::new(&[
         (
             "AGENTS.md",
-            "# A\n\n| Task     | Read                 |\n| -------- | -------------------- |\n| Release? | [Release](docs/r.md) |\n",
+            "# A\n\n| Task     | Read                 |\n| -------- | -------------------- |\n| Release? | [Release](docs/r.md) |\n\n[Ops](ops/s.md)\n",
         ),
         ("docs/r.md", "# R\n"),
-        ("flows.md", "# Flows\n"),
+        ("ops/s.md", "# S\n"),
+        ("ops/flows.md", "# Flows\n"),
     ]);
     repo.run(&["fix", "--apply"]);
     let text = repo.read("AGENTS.md");
     assert!(!text.contains("More routes"), "{text}");
-    assert!(text.contains("[Flows](flows.md)"), "{text}");
+    assert!(text.contains("[Flows](ops/flows.md)"), "{text}");
 }
 
 #[test]
@@ -307,11 +383,12 @@ fn a_new_section_beside_aligned_tables_is_aligned() {
     let repo = Repo::new(&[
         (
             "AGENTS.md",
-            "# A\n\n| Task     | Read                 |\n| -------- | -------------------- |\n| Release? | [Release](docs/r.md) |\n\n| Task  | Read              |\n| ----- | ----------------- |\n| Ship? | [Ship](ops/s.md) |\n",
+            "# A\n\n| Task     | Read                 |\n| -------- | -------------------- |\n| Release? | [Release](docs/r.md) |\n\n| Task  | Read              |\n| ----- | ----------------- |\n| Ship? | [Ship](ops/s.md) |\n\n[Tools](tools/t.md)\n",
         ),
         ("docs/r.md", "# R\n"),
         ("ops/s.md", "# S\n"),
-        ("flows.md", "# Flows\n"),
+        ("tools/t.md", "# T\n"),
+        ("tools/flows.md", "# Flows\n"),
     ]);
     repo.run(&["fix", "--apply"]);
     let text = repo.read("AGENTS.md");
@@ -403,10 +480,14 @@ fn a_refused_conversion_names_the_line_to_edit_by_hand() {
 #[test]
 fn a_question_is_not_taken_from_a_list_item_or_a_later_heading() {
     let repo = Repo::new(&[
-        ("AGENTS.md", "# A\n"),
-        ("template.md", "## Related\n\n- fixes #issue-number\n"),
+        ("AGENTS.md", "# A\n\n[Seen](guides/seen.md)\n"),
+        ("guides/seen.md", "# Seen\n"),
         (
-            "docker.md",
+            "guides/template.md",
+            "## Related\n\n- fixes #issue-number\n",
+        ),
+        (
+            "guides/docker.md",
             "## Images\n\nBuild the images with the script.\n\n# License\n",
         ),
     ]);

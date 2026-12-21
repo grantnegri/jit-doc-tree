@@ -8,12 +8,14 @@
 //! 2. the declared `[[subsystem]]` router;
 //! 3. the nearest existing index in the orphan's folder or above it: a nested `AGENTS.md`, the `SKILL.md` of the skill
 //!    that holds the file, a marked or inferred hub, the folder's own README or `index.md`, or a README above it that
-//!    already links the files below it. The startup file owns the repository's top folder, and a deeper folder it
-//!    already routes into document by document, or whose orphan is itself an index (routed once; a README with nothing
-//!    to list is not one). The same holds for any index above the orphan's folder, except the `SKILL.md` that holds
-//!    the file, and a nested index also owns a folder it names in a code span. Even then, when listing the
-//!    folder's documents in it would cost more tokens than an index for the folder (the saving `fix` computes for a
-//!    folder index), the folder is reported as a group, whatever the index already links into it;
+//!    already links the files below it. The startup file owns a deeper folder that it already routes into document by
+//!    document, or whose orphan is itself an index (routed once; a README with nothing to list is not one). The same
+//!    holds for any index above the orphan's folder, except the `SKILL.md` that holds the file, and a nested index
+//!    also owns a folder it names in a code span. Beside the startup file, it takes only an index: every session
+//!    reads it, so another orphan there is the author's to route unless a code span or a subsystem rule names it.
+//!    For every owner above a folder, when listing the folder's documents in it would cost more tokens than an index
+//!    for the folder (the saving `fix` computes for a folder index), the folder is reported as a group, whatever the
+//!    index already links into it;
 //! 4. otherwise nobody: the orphans of that folder need a domain route that a person names.
 //!
 //! An orphan is routed only through a file that a reader can reach, or through an orphan that is itself routed. Orphans
@@ -403,7 +405,7 @@ impl<'a> OwnerSearch<'a> {
                     && self.class(target) == 9
                     && crowded.contains(&(candidate.to_string(), own.to_string()));
                 if !crowded_out
-                    && self.owns_folder_of(candidate, folder, own, target)
+                    && self.owns_folder_of(candidate, folder, own, target, avoid_hub.is_some())
                     && self.accepts_entry(candidate, target, routed, avoid_hub)
                 {
                     return Owner::Router(candidate.to_string());
@@ -457,7 +459,20 @@ impl<'a> OwnerSearch<'a> {
     /// document or names the folder, or the orphan is itself an index (it is routed once, and its folder follows),
     /// or the index is the `SKILL.md` that holds the file. Linking one other folder's documents does not make an
     /// index the owner of this one, and the startup file's map of folders does not either.
-    fn owns_folder_of(&self, index: &str, index_folder: &str, own: &str, target: &str) -> bool {
+    fn owns_folder_of(
+        &self,
+        index: &str,
+        index_folder: &str,
+        own: &str,
+        target: &str,
+        bypass: bool,
+    ) -> bool {
+        // Every session pays for the startup file, so a document beside it that opens nothing and that no one names
+        // is the author's to route: such a file is as often a changelog or a policy as a guide.
+        // A fat-hub bypass is different: the reader already has the document and asked for a shorter way.
+        if !bypass && index == self.repo.root_doc && index_folder == own && own.is_empty() {
+            return self.indexes_something(target);
+        }
         index_folder == own
             || self.indexes_something(target)
             || file_name(index).eq_ignore_ascii_case("SKILL.md")

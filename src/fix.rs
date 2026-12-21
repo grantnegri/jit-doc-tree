@@ -14,9 +14,9 @@ use std::process::Command;
 use crate::config::{CoveragePolicy, RepoConfig};
 use crate::entries::lists_folder;
 use crate::graph::{AGENTS_MD_MAX_BYTES, CompiledGraph, RouteIndex, compile_paths};
-use crate::guard::{GuardExpr, ReadMode};
+use crate::guard::{DocRole, GuardExpr, ReadMode};
 use crate::parser::{
-    DocEdge, EdgeKind, ParsedRepo, already_linked_span, code_span_targets,
+    DocEdge, EdgeKind, ParsedRepo, already_linked_span, code_span_targets, implicit_client_load,
     is_client_instruction_file, read_documents,
 };
 use crate::tokens::{
@@ -37,6 +37,9 @@ const INDEX_NAME: &str = "DOC-INDEX.md";
 
 /// The reason of a row that gives an index a whole-file route: readers reach it only through one section of it.
 const PARTIAL_READ: &str = "reached only in part";
+
+/// The reason of a startup row for a hub that only sentences in other documents lead to.
+const PROSE_ONLY: &str = "reached only through prose";
 
 /// Starts every question (and every unknown column) that `fix` wrote from a title or a guess. `validate` fails while a
 /// table cell or list entry carries it, so a drafted row is rewritten before it ships.
@@ -437,6 +440,8 @@ pub struct FixPlan {
 
 #[derive(Debug, Clone)]
 pub struct FixOutcome {
+    /// The startup file of the run.
+    pub root_doc: String,
     pub plan: Vec<RouteInsertion>,
     pub needs_route: Vec<NeedsRoute>,
     pub notes: Vec<String>,
@@ -463,9 +468,45 @@ fn drafted(repo_root: &Path, rel: &str) -> Drafted {
     }
 }
 
+/// The text after a signpost: an opening section headed by a question whose every paragraph links to another site,
+/// such as "Looking for the docs?". It says where else to go, not what this page is. `None` for any other opening.
+fn after_signpost(text: &str) -> Option<String> {
+    let lines = markdown_lines(body_after_frontmatter(text));
+    let mut headings = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| parse_atx_heading(&line.text).map(|(_, title)| (i, title)));
+    let (start, title) = headings.next()?;
+    let end = headings.next().map_or(lines.len(), |(i, _)| i);
+    let paragraphs: Vec<String> = lines[start + 1..end]
+        .split(|line| line.text.trim().is_empty())
+        .map(|block| {
+            let text: Vec<&str> = block.iter().map(|line| line.text.trim()).collect();
+            text.join(" ")
+        })
+        // A badge row is decoration, not a paragraph.
+        .filter(|block| {
+            !block.is_empty() && !block.starts_with(['<', '!']) && !block.starts_with("[![")
+        })
+        .collect();
+    let elsewhere = title.ends_with('?')
+        && !paragraphs.is_empty()
+        && paragraphs.iter().all(|block| block.contains("://"));
+    elsewhere.then(|| {
+        lines[end..]
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
 /// The level-1 heading that titles the page: the first heading in it. A later `#` heading, such as a closing
 /// `# License`, names a section.
 fn page_title(text: &str) -> Option<String> {
+    if after_signpost(text).is_some() {
+        return None;
+    }
     let first = markdown_lines(body_after_frontmatter(text))
         .into_iter()
         .find_map(|line| {
@@ -514,9 +555,12 @@ fn doc_label_and_question(repo_root: &Path, rel: &str) -> (String, String) {
         return (title.clone(), title);
     }
 
-    let question = first_prose_summary(&text).unwrap_or_else(|| match &parent_name {
-        Some(parent) => format!("Working in {parent}: TODO summarize {fallback_label}"),
-        None => format!("TODO summarize {fallback_label}"),
+    let subject = after_signpost(&text);
+    let question = first_prose_summary(subject.as_deref().unwrap_or(&text)).unwrap_or_else(|| {
+        match &parent_name {
+            Some(parent) => format!("Working in {parent}: TODO summarize {fallback_label}"),
+            None => format!("TODO summarize {fallback_label}"),
+        }
     });
     (fallback_label, question)
 }
@@ -857,7 +901,9 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
                     folder: folder.to_string(),
                     existing_indexes: existing
                         .into_iter()
+                        // The startup file owns no top-folder document that it does not name.
                         .filter(|index| !documents.iter().any(|doc| doc == index))
+                        .filter(|index| !(folder.is_empty() && **index == repo.root_doc))
                         .map(str::to_string)
                         .collect(),
                     documents,
@@ -867,7 +913,34 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
     }
     let siblings = column_siblings(repo_root, repo, &rows, &mut gate);
     rows.extend(siblings);
-    notes.extend(prose_only_indexes(repo, &bundle.compiled));
+    // An index that readers meet only in passing gets a startup row when its author declared it a hub, or when the
+    // startup file already routes to documents in its folder and passes the folder's index by. Any other index may
+    // well be a component's own page, which its neighbors are right to own.
+    let root = &repo.root_doc;
+    let (hubs, hidden): (Vec<&str>, Vec<&str>) = prose_only_indexes(repo, &bundle.compiled)
+        .into_iter()
+        .partition(|path| {
+            repo.config.coverage == CoveragePolicy::Startup
+                && writable(root)
+                && (repo.docs[*path].role == DocRole::Hub || links_into_folder(repo, root, path))
+        });
+    for hub in hubs {
+        if rows.iter().all(|row| row.target != hub) && gate.allows(root, hub, &Placement::Entry) {
+            rows.push(RouteInsertion::entry(
+                root,
+                hub,
+                None,
+                PROSE_ONLY.to_string(),
+                drafted(repo_root, hub),
+            ));
+        }
+    }
+    if !hidden.is_empty() {
+        notes.push(format!(
+            "no route names these folder indexes, which startup reaches only through prose links: {}; link from the startup file the ones a task should open first",
+            hidden.join(", ")
+        ));
+    }
     notes.extend(gate.notes(opts.max_startup_bytes));
     distinguish_labels(&mut rows);
     rows.sort_by(|a, b| {
@@ -952,11 +1025,18 @@ fn column_siblings(
     out
 }
 
-/// Folder indexes that startup reaches only through sentences in other documents. Coverage passes, so nothing is
-/// drafted, but no route says when to open them.
-fn prose_only_indexes(repo: &ParsedRepo, compiled: &CompiledGraph) -> Option<String> {
-    let hidden: Vec<&str> = repo
-        .docs
+/// Whether `from` itself links a document inside the folder of `index`.
+fn links_into_folder(repo: &ParsedRepo, from: &str, index: &str) -> bool {
+    let prefix = format!("{}/", folder_of(index));
+    repo.edges.iter().any(|edge| {
+        edge.from == from && !implicit_client_load(edge) && edge.to.starts_with(&prefix)
+    })
+}
+
+/// Folder indexes that startup reaches only through sentences in other documents, so no route says when to open
+/// them.
+fn prose_only_indexes<'a>(repo: &'a ParsedRepo, compiled: &CompiledGraph) -> Vec<&'a str> {
+    repo.docs
         .keys()
         .map(String::as_str)
         .filter(|path| {
@@ -973,13 +1053,7 @@ fn prose_only_indexes(repo: &ParsedRepo, compiled: &CompiledGraph) -> Option<Str
                     .iter()
                     .any(|e| e.from == repo.root_doc && e.to == *path)
         })
-        .collect();
-    (!hidden.is_empty()).then(|| {
-        format!(
-            "no route names these folder indexes, which startup reaches only through prose links: {}; link from the startup file the ones a task should open first",
-            hidden.join(", ")
-        )
-    })
+        .collect()
 }
 
 /// Extend startup visibility only for repositories that chose alternate entries as their coverage contract.
@@ -1792,7 +1866,10 @@ fn regression(
             "coverage gaps rose from {gap_before} to {gap_after}"
         ));
     }
-    if gap_after >= gap_before && weight(after) >= weight(before) {
+    if gap_after >= gap_before
+        && weight(after) >= weight(before)
+        && a.strict_jit_reachable_docs <= b.strict_jit_reachable_docs
+    {
         let shown: Vec<String> = plan
             .iter()
             .take(3)
@@ -1856,6 +1933,7 @@ pub fn run_fix_with(
         notes,
     } = plan_fixes_with(repo_root, &before, opts);
     let outcome = |plan, applied, files_changed, rollback_reason| FixOutcome {
+        root_doc: before.repo.root_doc.clone(),
         plan,
         needs_route: needs_route.clone(),
         notes: notes.clone(),
@@ -1912,6 +1990,15 @@ pub fn render_outcome(outcome: &FixOutcome) -> Rendered {
         out.push('\n');
     }
     for group in &outcome.needs_route {
+        if group.folder.is_empty() && group.existing_indexes.is_empty() {
+            // Few enough to name: these are the files beside the startup file.
+            out.push_str(&format!(
+                "needs a route: no document names these, and nothing was added to `{}` for {}; add a route there for each one a task needs, or mark it `jit-unrouted`\n",
+                outcome.root_doc,
+                group.documents.join(", ")
+            ));
+            continue;
+        }
         let folder = if group.folder.is_empty() {
             "."
         } else {

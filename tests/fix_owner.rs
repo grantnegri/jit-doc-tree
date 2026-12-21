@@ -768,9 +768,13 @@ fn labels_that_collide_in_one_router_name_their_paths() {
 #[test]
 fn a_startup_file_over_its_limit_gets_nothing_and_the_run_says_so() {
     let padding = "Rule text that fills the startup file.\n".repeat(700);
-    let startup = format!("# A\n\n{padding}");
+    let startup = format!("# A\n\n[Seen](docs/seen.md)\n\n{padding}");
     assert!(startup.len() > 24_000);
-    let repo = Repo::new(&[("AGENTS.md", &startup), ("lost.md", "# Lost\n")]);
+    let repo = Repo::new(&[
+        ("AGENTS.md", &startup),
+        ("docs/seen.md", "# Seen\n"),
+        ("docs/lost.md", "# Lost\n"),
+    ]);
     let outcome = repo.fix(true);
     assert!(outcome.plan.is_empty() && !outcome.applied);
     assert_eq!(repo.read("AGENTS.md"), startup);
@@ -824,17 +828,18 @@ fn only_unseen_rows_means_nothing_to_write_rather_than_a_rollback() {
 #[test]
 fn redirect_stubs_and_public_readmes_are_not_routed_into_the_startup_file() {
     let repo = Repo::new(&[
-        ("AGENTS.md", "# A\n"),
+        ("AGENTS.md", "# A\n\n[Seen](docs/seen.md)\n"),
         (
             "README.md",
             "# Product\n\nA fast widget library. Install it from the registry.\n",
         ),
-        ("AGENT_INSTRUCTIONS.md", "# Moved\n\nSee AGENTS.md.\n"),
-        ("real.md", "# Real guide\n\nHow the release works.\n"),
+        ("docs/seen.md", "# Seen\n"),
+        ("docs/AGENT_INSTRUCTIONS.md", "# Moved\n\nSee AGENTS.md.\n"),
+        ("docs/real.md", "# Real guide\n\nHow the release works.\n"),
     ]);
     let outcome = repo.fix(true);
     assert!(outcome.applied, "{:?}", outcome.rollback_reason);
-    assert_eq!(routed(&outcome), [("real.md", "AGENTS.md")]);
+    assert_eq!(routed(&outcome), [("docs/real.md", "AGENTS.md")]);
     let startup = repo.read("AGENTS.md");
     assert!(
         !startup.contains("README.md") && !startup.contains("AGENT_INSTRUCTIONS.md"),
