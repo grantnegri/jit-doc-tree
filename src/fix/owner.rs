@@ -528,7 +528,8 @@ impl<'a> OwnerSearch<'a> {
         listed
             .iter()
             .filter(|((_, folder), paths)| {
-                super::rows_cost(paths) > super::folder_index_cost(folder, paths.len())
+                super::indexes::rows_cost(paths)
+                    > super::indexes::folder_index_cost(folder, paths.len())
             })
             .map(|((router, folder), _)| ((*router).to_string(), (*folder).to_string()))
             .collect()

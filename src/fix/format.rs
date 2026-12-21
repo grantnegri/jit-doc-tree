@@ -6,6 +6,27 @@ use super::{DRAFT_LINK_COMMENT, DRAFT_MARKER, RouteInsertion};
 use crate::parser::{already_linked_span, is_table_separator, route_columns};
 use crate::tokens::{fence_marker, inline_code_spans, parse_atx_heading};
 
+/// Whether `trimmed` opens, continues or closes a code fence, keeping track of the fence that is open.
+fn in_fence(fence: &mut Option<(char, usize)>, trimmed: &str) -> bool {
+    let Some((marker, width)) = *fence else {
+        *fence = fence_marker(trimmed);
+        return fence.is_some();
+    };
+    if let Some((c, n)) = fence_marker(trimmed)
+        && c == marker
+        && n >= width
+        && trimmed[n..].trim().is_empty()
+    {
+        *fence = None;
+    }
+    true
+}
+
+/// The line ending that `text` uses.
+fn newline_of(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
 /// Lines a tool owns between its `BEGIN`/`END` (or `name:start`/`name:end`) comments, and where an unclosed block starts.
 /// Delimiters inside code fences are examples. A prose `<!-- Begin … -->` closed by an `End` comment is managed, but an
 /// unclosed one is prose; only a structured opener (`BEGIN:`, `START:`, `:begin`, `:start`) owns text to the end.
@@ -16,19 +37,7 @@ fn managed_lines(lines: &[&str]) -> (Vec<bool>, Option<usize>) {
     let mut fence: Option<(char, usize)> = None;
     for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if let Some((marker, width)) = fence {
-            if let Some((c, n)) = fence_marker(trimmed)
-                && c == marker
-                && n >= width
-                && trimmed[n..].trim().is_empty()
-            {
-                fence = None;
-            }
-            managed[index] = open.is_some();
-            continue;
-        }
-        if let Some(opened) = fence_marker(trimmed) {
-            fence = Some(opened);
+        if in_fence(&mut fence, trimmed) {
             managed[index] = open.is_some();
             continue;
         }
@@ -71,24 +80,10 @@ fn skipped_lines(lines: &[&str]) -> (Vec<bool>, Option<usize>) {
     let mut comment = false;
     for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if let Some((marker, width)) = fence {
-            skip[index] = true;
-            if let Some((c, n)) = fence_marker(trimmed)
-                && c == marker
-                && n >= width
-                && trimmed[n..].trim().is_empty()
-            {
-                fence = None;
-            }
-            continue;
-        }
         if comment {
             skip[index] = true;
             comment = !trimmed.contains("-->");
-            continue;
-        }
-        if let Some(opened) = fence_marker(trimmed) {
-            fence = Some(opened);
+        } else if in_fence(&mut fence, trimmed) {
             skip[index] = true;
         } else if trimmed.starts_with("<!--") && !trimmed.contains("-->") {
             skip[index] = true;
@@ -891,7 +886,7 @@ pub(super) fn realign_tables(before: &str, after: &str) -> String {
         }
         index += 1;
     }
-    let newline = if after.contains("\r\n") { "\r\n" } else { "\n" };
+    let newline = newline_of(after);
     let mut text = out.join(newline);
     if after.ends_with('\n') {
         text.push_str(newline);
@@ -925,11 +920,7 @@ fn list_entry(style: &ListStyle, insertion: &RouteInsertion) -> String {
 
 /// The text with `rows` added to the routes it already holds, or to a new section at its end.
 pub(super) fn insert_rows(original: &str, router: &str, rows: &[&RouteInsertion]) -> String {
-    let newline = if original.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
+    let newline = newline_of(original);
     let lines: Vec<&str> = original.lines().collect();
     let (skip, unclosed) = skipped_lines(&lines);
     let router_dir = folder_of(router);
@@ -1029,11 +1020,7 @@ pub(super) fn link_in_place(
     named: &str,
     link: &str,
 ) -> Option<String> {
-    let newline = if original.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
+    let newline = newline_of(original);
     let mut lines: Vec<String> = original.lines().map(str::to_string).collect();
     let text = lines.get(line.checked_sub(1)?)?.clone();
     if !editable_line(original, line) {
