@@ -99,6 +99,8 @@ pub struct RepoConfig {
     pub read_in_full_files: Vec<String>,
     pub read_only_files: Vec<String>,
     pub startup_files: Vec<String>,
+    /// Pages whose `#fragments` a docs site defines by its own slug rules and a check of the repository verifies.
+    pub site_checked_anchors: Vec<String>,
     pub hub_files: Vec<String>,
     pub evidence_prefixes: Vec<String>,
     pub sealed_prefixes: Vec<String>,
@@ -122,6 +124,7 @@ impl Default for RepoConfig {
             read_in_full_files: Vec::new(),
             read_only_files: Vec::new(),
             startup_files: Vec::new(),
+            site_checked_anchors: Vec::new(),
             hub_files: Vec::new(),
             evidence_prefixes: Vec::new(),
             sealed_prefixes: Vec::new(),
@@ -254,6 +257,10 @@ impl RepoConfig {
 
     pub fn is_explicit_startup(&self, path: &str) -> bool {
         eval_rule_list(path, &self.startup_files, false)
+    }
+
+    pub fn is_site_checked(&self, path: &str) -> bool {
+        eval_rule_list(path, &self.site_checked_anchors, false)
     }
 
     pub fn is_sealed_evidence(&self, path: &str) -> bool {
@@ -552,6 +559,7 @@ fn apply_root_kv(
         "read_in_full_files" => cfg.read_in_full_files = expect_str_list(line_no, key, val)?,
         "read_only_files" => cfg.read_only_files = expect_str_list(line_no, key, val)?,
         "startup_files" => cfg.startup_files = expect_str_list(line_no, key, val)?,
+        "site_checked_anchors" => cfg.site_checked_anchors = expect_str_list(line_no, key, val)?,
         "hub_files" => cfg.hub_files = expect_str_list(line_no, key, val)?,
         "evidence_prefixes" => cfg.evidence_prefixes = expect_str_list(line_no, key, val)?,
         "sealed_prefixes" => cfg.sealed_prefixes = expect_str_list(line_no, key, val)?,

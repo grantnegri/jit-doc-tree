@@ -1624,6 +1624,19 @@ fn parse_repo_with_source(
     dead_links.sort_by(|a, b| a.from.cmp(&b.from).then_with(|| a.line.cmp(&b.line)));
     dead_anchors.sort_by(|a, b| a.from.cmp(&b.from).then_with(|| a.line.cmp(&b.line)));
 
+    let found = dead_anchors.len();
+    dead_anchors.retain(|dead| {
+        let page = dead.resolved.split('#').next().unwrap_or_default();
+        !config.is_site_checked(page)
+    });
+    let left = found - dead_anchors.len();
+    if left > 0 {
+        notes.push(format!(
+            "{left} anchor{} not found under GitHub's slug rules, into pages that `site_checked_anchors` leaves to the site's own check",
+            if left == 1 { " was" } else { "s were" }
+        ));
+    }
+
     Ok(ParsedRepo {
         repo_root: repo_root.to_path_buf(),
         root_doc: root_doc.to_string(),

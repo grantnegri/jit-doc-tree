@@ -244,6 +244,9 @@ unrouted_files = ["**/README.md", "!docs/README.md"]
 read_in_full_files = ["docs/SYSTEM.md"]
 # Upstream or generated files that `fix` must not edit, or folders where it must not add an index
 read_only_files = ["packages/upstream/"]
+# Pages whose #fragments a docs site slugs by its own rules (Mintlify keeps "&" and em dashes, for one) and a
+# check in this repository verifies. `validate` counts them in a note instead of failing on them.
+site_checked_anchors = ["docs/**"]
 startup_files = [".github/copilot-instructions.md"]
 
 # Mark domain routers as hubs without needing HTML comments in each file

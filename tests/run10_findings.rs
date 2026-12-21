@@ -944,3 +944,28 @@ fn a_link_in_a_file_that_waits_for_a_listed_row_is_still_written() {
     let guides = repo.read("guides/README.md");
     assert!(guides.contains("](sign.md)"), "{out}\n{guides}");
 }
+
+#[test]
+fn anchors_into_pages_the_site_checks_are_left_to_the_site() {
+    let files = [
+        ("AGENTS.md", "# A\n\n[Docs](docs/a.md)\n[Guide](guide.md)\n"),
+        (
+            "docs/a.md",
+            "# A\n\n[B](b.md#one-%E2%80%94-two)\n[Self](#nowhere)\n",
+        ),
+        ("docs/b.md", "# B\n\n## One, two\n"),
+        ("guide.md", "# Guide\n\n[Gone](#gone)\n"),
+    ];
+    let repo = Repo::new(&files);
+    let out = repo.run(&["validate"]);
+    assert!(out.contains("active_dead_anchors=3"), "{out}");
+    let mut declared = files.to_vec();
+    declared.push((
+        ".jit-doc-tree.toml",
+        "site_checked_anchors = [\"docs/**\"]\n",
+    ));
+    let repo = Repo::new(&declared);
+    let out = repo.run(&["validate"]);
+    assert!(out.contains("active_dead_anchors=1"), "{out}");
+    assert!(out.contains("Note: 2 anchors were not found"), "{out}");
+}
