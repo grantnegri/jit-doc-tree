@@ -255,7 +255,7 @@ fn is_prose(trimmed: &str) -> bool {
     let number = trimmed.trim_start_matches(|c: char| c.is_ascii_digit());
     !(trimmed.is_empty()
         || trimmed == "---"
-        || trimmed.starts_with(['#', '|', '<'])
+        || trimmed.starts_with(['#', '|', '<', '>'])
         || trimmed.starts_with("```")
         || trimmed.starts_with("~~~")
         || ["- ", "* ", "+ "]
@@ -999,7 +999,8 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
             existing.extend(
                 named
                     .into_iter()
-                    .filter(|(_, docs)| docs.len() == documents.len())
+                    // Naming one file is a passing mention; naming every file of a group is a list of them.
+                    .filter(|(_, docs)| docs.len() == documents.len() && documents.len() > 1)
                     .map(|(source, _)| source),
             );
             // A folder named in passing by a changelog or a report says nothing about who owns it.
@@ -1015,9 +1016,13 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
                 folder: folder.to_string(),
                 existing_indexes: existing
                     .into_iter()
-                    // The startup file owns no top-folder document that it does not name.
+                    // The front page owns no top-folder document that it does not name.
                     .filter(|index| !documents.iter().any(|doc| doc == index))
-                    .filter(|index| !(folder.is_empty() && **index == repo.root_doc))
+                    .filter(|index| {
+                        !(folder.is_empty()
+                            && (**index == repo.root_doc
+                                || index.eq_ignore_ascii_case("README.md")))
+                    })
                     .map(str::to_string)
                     .collect(),
                 documents,

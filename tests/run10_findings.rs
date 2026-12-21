@@ -819,3 +819,29 @@ fn a_group_is_checked_against_the_page_that_names_its_files_not_one_that_names_i
         "{out}"
     );
 }
+
+#[test]
+fn neither_a_quoted_notice_nor_a_one_off_mention_is_offered() {
+    let repo = Repo::new(&[
+        (
+            "AGENTS.md",
+            "# A\n\n[Audit](audit.md)\n[Guides](guides/README.md)\n",
+        ),
+        ("README.md", "# Product\n"),
+        ("CHANGELOG.md", "# Changelog\n"),
+        ("audit.md", "# Audit\n\nChecked `tools/one/README.md`.\n"),
+        ("guides/README.md", "# Guides\n"),
+        (
+            "guides/old.md",
+            "> [!WARNING]\n> Deprecated.\n\nHow to build the old core.\n",
+        ),
+        ("tools/one/README.md", "# One\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(
+        out.contains("DRAFT(jit): How to build the old core. |"),
+        "{out}"
+    );
+    assert!(!out.contains("check audit.md"), "{out}");
+    assert!(!out.contains("check README.md"), "{out}");
+}
