@@ -1088,3 +1088,17 @@ fn translations_copies_fixtures_and_legal_texts_are_named_not_drafted() {
         );
     }
 }
+
+#[test]
+fn a_listed_page_is_described_by_its_prose_not_its_menu() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Docs](docs/README.md)\n"),
+        ("docs/README.md", "# Docs\n\nProse only.\n"),
+        (
+            "docs/guide.md",
+            "# Guide\n\nEnglish | [Deutsch](guide.html)\n\n&nbsp;\n\nRuns the nightly build.\n",
+        ),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(out.contains("says: Runs the nightly build."), "{out}");
+}

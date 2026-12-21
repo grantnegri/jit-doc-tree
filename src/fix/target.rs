@@ -349,6 +349,17 @@ fn is_metadata(paragraph: &str) -> bool {
 }
 
 /// What an author needs to see of a target to say when to read it, without opening it.
+/// A row of links, such as a language switcher, or a spacer: it says nothing about the page.
+fn is_furniture(paragraph: &str) -> bool {
+    let menu = paragraph.contains("](")
+        && paragraph.contains(['|', '·', '•'])
+        && !paragraph.ends_with(['.', '?', '!', '。']);
+    let spacer = paragraph
+        .split_whitespace()
+        .all(|word| word.starts_with('&') && word.ends_with(';'));
+    menu || spacer
+}
+
 fn about(text: &str) -> String {
     let subject = after_signpost(text);
     let subject = subject.as_deref().unwrap_or(text);
@@ -359,7 +370,10 @@ fn about(text: &str) -> String {
         blocks
             .iter()
             .find(|(heading, paragraph)| {
-                heading.is_none() && !paragraph.starts_with(['[', '!']) && !is_metadata(paragraph)
+                heading.is_none()
+                    && !paragraph.starts_with(['[', '!'])
+                    && !is_metadata(paragraph)
+                    && !is_furniture(paragraph)
             })
             .map(|(_, paragraph)| first_sentence(&strip_md_links_and_code(paragraph)))
     });
