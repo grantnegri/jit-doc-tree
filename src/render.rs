@@ -5,7 +5,9 @@ use std::fmt::Write as _;
 
 use crate::config::CoveragePolicy;
 use crate::entries::{Coverage, DocumentCoverage, coverage};
-use crate::graph::{CompiledGraph, EntryRoute, NodeTreeRole, PathHop, minimum_read_tokens};
+use crate::graph::{
+    CompiledGraph, EntryRoute, NodeTreeRole, PathHop, RouteIndex, minimum_read_tokens,
+};
 use crate::guard::{CompiledConstraint, ReadMode};
 use crate::json_min::json_escape;
 use crate::parser::{DocNode, ParsedRepo};
@@ -101,6 +103,7 @@ fn render_entry_points(
         "    \"startup_documents\": [\n      {}\n    ],",
         render_entry_documents(&result.startup, repo)
     );
+    let index = RouteIndex::new(repo);
     s.push_str("    \"entries\": [\n");
     for (idx, entry) in result.entries.iter().enumerate() {
         let comma = if idx + 1 == result.entries.len() {
@@ -115,7 +118,7 @@ fn render_entry_points(
             json_escape(entry.kind.as_str()),
             json_escape(&entry.scope),
             repo.docs[&entry.path].metrics.full_tokens,
-            render_entry_documents(&entry.documents, repo)
+            render_entry_documents(&index.alternate(&entry.path), repo)
         );
     }
     s.push_str("    ],\n    \"documents\": [\n");
@@ -790,12 +793,12 @@ fn render_markdown_with_entries(
             };
             let beyond_startup = entry
                 .documents
-                .keys()
+                .iter()
                 .filter(|path| result.documents[*path] == DocumentCoverage::OtherEntry)
                 .count();
             let shared = entry
                 .documents
-                .keys()
+                .iter()
                 .filter(|path| result.memberships[*path].len() > 1)
                 .count();
             let _ = writeln!(

@@ -273,6 +273,25 @@ impl<'a> RouteIndex<'a> {
         self.entry_routes(root, ClientLoads::None)
     }
 
+    /// The documents `alternate` would route from `root`, without building the routes: a large repository has
+    /// hundreds of entries that each reach thousands of documents, and their routes do not fit in memory together.
+    pub(crate) fn reached(&self, root: &str) -> BTreeSet<String> {
+        let search = search_routes(self, root, false, ClientLoads::None);
+        let mut result = BTreeSet::from([root.to_string()]);
+        for (target, candidates) in &search.arrivals {
+            let open = candidates.iter().any(|(_, source, edge)| {
+                search.chain(target, source, edge).is_some_and(|chain| {
+                    chain.iter().all(|edge| edge.guard == GuardExpr::True)
+                        || route_constraint(&chain).satisfiable
+                })
+            });
+            if open {
+                result.insert((*target).to_string());
+            }
+        }
+        result
+    }
+
     fn entry_routes(&self, root: &str, loads: ClientLoads) -> BTreeMap<String, EntryRoute> {
         let startup = self.repo.docs[root].metrics.full_tokens;
         let mut search = search_routes(self, root, false, loads);

@@ -47,6 +47,11 @@ pub(super) fn needs_routes(
             .or_default()
             .push((*orphan).to_string());
     }
+    // Indexed once: scanning every edge for every group and document takes minutes on a large repository.
+    let mut linked: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for edge in &repo.edges {
+        linked.entry(&edge.from).or_default().insert(&edge.to);
+    }
     // A folder's own README is no index for itself.
     group_lone_siblings(by_folder, |folder, documents| {
         search
@@ -60,10 +65,10 @@ pub(super) fn needs_routes(
         let mut existing: BTreeSet<&str> = search.existing_indexes(folder).into_iter().collect();
         // A page anywhere that already links or names the whole group is the one to route.
         existing.extend(
-            repo.edges
+            linked
                 .iter()
-                .filter(|edge| documents.iter().all(|doc| has_edge(repo, &edge.from, doc)))
-                .map(|edge| edge.from.as_str()),
+                .filter(|(_, to)| documents.iter().all(|doc| to.contains(doc.as_str())))
+                .map(|(from, _)| *from),
         );
         // Also a page whose code spans name every document, including by a path written from another folder.
         let mut named: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();

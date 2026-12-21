@@ -56,7 +56,7 @@ fn is_translation(path: &str, exists: &impl Fn(&str) -> bool) -> bool {
 
 /// Whether the file is named for a date, `2026-11-03.md` or `tier-audit-2026-09-15.md`, or for a release, `v2.4.1.md`:
 /// a record that a task opens by looking through the series rather than through a row of its own.
-pub(super) fn is_record(path: &str) -> bool {
+fn is_record(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     let is_date = |text: &[u8]| {

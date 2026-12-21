@@ -1,6 +1,6 @@
 //! Scoped routes from places where a reader can enter the documentation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::graph::{CompiledGraph, EntryRoute, RouteIndex};
 use crate::parser::{DocNode, ParsedRepo, is_client_instruction_file, is_standard_skill_file};
@@ -50,7 +50,8 @@ pub struct EntryPoint {
     pub path: String,
     pub kind: EntryKind,
     pub scope: String,
-    pub documents: BTreeMap<String, EntryRoute>,
+    /// The documents this entry reaches. Their routes are built only where they are printed or merged.
+    pub documents: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +110,13 @@ pub(crate) fn lists_folder(repo: &ParsedRepo, path: &str) -> bool {
     })
 }
 
+impl EntryPoint {
+    /// The route from this entry to each of its documents.
+    pub fn routes(&self, repo: &ParsedRepo) -> BTreeMap<String, EntryRoute> {
+        RouteIndex::new(repo).alternate(&self.path)
+    }
+}
+
 impl Coverage {
     /// Documents counted under another entry that startup coverage still reaches, because the agent client loads a
     /// nested instruction file or skill on the way. They are why `docs=` can exceed the repository-wide count.
@@ -128,17 +136,45 @@ impl Coverage {
 pub fn coverage(repo: &ParsedRepo) -> Coverage {
     let index = RouteIndex::new(repo);
     let startup = index.startup();
+    let candidates: Vec<(&DocNode, EntryKind, _)> = repo
+        .docs
+        .values()
+        .filter(|doc| doc.path != repo.root_doc)
+        .filter_map(|doc| {
+            let (kind, scope) = entry_kind(repo, doc)?;
+            (kind != EntryKind::DirectoryIndex || lists_folder(repo, &doc.path))
+                .then_some((doc, kind, scope))
+        })
+        .collect();
+    // Each entry is searched on its own, and a large repository has hundreds, so they share the processors.
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let share = candidates.len().div_ceil(workers).max(1);
+    let routes: Vec<_> = std::thread::scope(|threads| {
+        let started: Vec<_> = candidates
+            .chunks(share)
+            .map(|chunk| {
+                let index = &index;
+                threads.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|(doc, ..)| index.reached(&doc.path))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        started
+            .into_iter()
+            .flat_map(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|p| std::panic::resume_unwind(p))
+            })
+            .collect()
+    });
     let mut memberships = BTreeMap::<String, Vec<String>>::new();
     let mut entries = Vec::new();
-    for doc in repo.docs.values().filter(|doc| doc.path != repo.root_doc) {
-        let Some((kind, scope)) = entry_kind(repo, doc) else {
-            continue;
-        };
-        if kind == EntryKind::DirectoryIndex && !lists_folder(repo, &doc.path) {
-            continue;
-        }
-        let documents = index.alternate(&doc.path);
-        for path in documents.keys() {
+    for ((doc, kind, scope), documents) in candidates.into_iter().zip(routes) {
+        for path in &documents {
             memberships
                 .entry(path.clone())
                 .or_default()

@@ -253,6 +253,14 @@ mod tests {
         track_fixture(&dir);
         let analysis = analyze_repo(&dir, "AGENTS.md", None).unwrap();
         let _ = fs::remove_dir_all(&dir);
+        // The cheap reach used for coverage agrees with the routes it stands in for, guards and scopes included.
+        let index = graph::RouteIndex::new(&analysis.repo);
+        for root in analysis.repo.docs.keys() {
+            assert!(
+                index.alternate(root).into_keys().eq(index.reached(root)),
+                "{root}"
+            );
+        }
         let paths = analysis.compiled.paths;
         let inside = &paths["inside.md"];
         assert_eq!(inside.hops.len(), 2);

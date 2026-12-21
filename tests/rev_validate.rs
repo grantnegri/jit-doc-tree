@@ -132,7 +132,7 @@ fn entry_reports_preserve_read_scopes_and_keep_shared_documents_once() {
         .iter()
         .find(|entry| entry.path == "README.md")
         .unwrap()
-        .documents["rattle/related.md"];
+        .routes(&bundle.repo)["rattle/related.md"];
     assert_eq!(path.hops[0].read_mode.as_str(), "full");
     assert_eq!(
         coverage.startup["rattle/build.md"].hops[0]

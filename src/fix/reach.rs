@@ -13,9 +13,13 @@ pub(super) fn coverage_paths(repo: &ParsedRepo, mut compiled: CompiledGraph) -> 
         path.hops.clear();
         path.alt_paths.clear();
     }
-    for routes in std::iter::once(coverage.startup)
-        .chain(coverage.entries.into_iter().map(|entry| entry.documents))
-    {
+    let index = RouteIndex::new(repo);
+    for routes in std::iter::once(coverage.startup).chain(
+        coverage
+            .entries
+            .iter()
+            .map(|entry| index.alternate(&entry.path)),
+    ) {
         for (target, route) in routes {
             let path = compiled
                 .paths
