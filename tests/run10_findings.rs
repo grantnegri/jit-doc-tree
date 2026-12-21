@@ -173,7 +173,10 @@ fn a_leaf_readme_is_not_routed_from_the_startup_file() {
     ]);
     let out = repo.run(&["fix"]);
     assert!(!out.contains("AGENTS.md: |"), "{out}");
-    assert!(out.contains("needs a domain route: packages/one"), "{out}");
+    assert!(
+        out.contains("packages/one/README.md, packages/two/README.md"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -495,4 +498,88 @@ fn a_question_is_not_taken_from_a_list_item_or_a_later_heading() {
     assert!(!out.contains("fixes #issue-number"), "{out}");
     assert!(!out.contains("License"), "{out}");
     assert!(out.contains("Build the images"), "{out}");
+}
+
+// ---- where a row belongs ----
+
+#[test]
+fn the_front_page_readme_takes_no_loose_file_and_names_it() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Readme](README.md)\n"),
+        ("README.md", "# Product\n"),
+        ("SECURITY.md", "# Security\n"),
+        ("TODO.md", "# Todo\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(!out.contains("DRAFT"), "{out}");
+    assert!(out.contains("SECURITY.md, TODO.md"), "{out}");
+}
+
+#[test]
+fn a_nested_folders_readme_is_listed_by_the_folder_above_it_not_by_startup() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Libs](libs/README.md)\n"),
+        ("libs/README.md", "# Libs\n"),
+        ("libs/vm/README.md", "# VM\n"),
+        ("libs/vm/linux/README.md", "# Linux image\n"),
+        ("tools/deep/one/README.md", "# One\n"),
+        ("tools/deep/one/notes.md", "# Notes\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(out.contains("libs/README.md: | DRAFT(jit): VM |"), "{out}");
+    assert!(
+        out.contains("libs/vm/README.md: | DRAFT(jit): Linux image |"),
+        "{out}"
+    );
+    assert!(!out.contains("AGENTS.md: |"), "{out}");
+    assert!(out.contains("tools/deep/one/README.md"), "{out}");
+}
+
+#[test]
+fn records_named_for_their_date_are_listed_not_drafted() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Snapshots](snapshots/README.md)\n"),
+        ("snapshots/README.md", "# Snapshots\n"),
+        ("snapshots/2026-11-03.md", "# Snapshot\n"),
+        ("snapshots/tier-audit-2026-11-10.md", "# Audit\n"),
+        ("snapshots/method.md", "# Method\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(out.contains("](method.md)"), "{out}");
+    assert!(!out.contains("](2026-11-03.md)"), "{out}");
+    assert!(
+        out.contains("snapshots/2026-11-03.md, snapshots/tier-audit-2026-11-10.md"),
+        "{out}"
+    );
+}
+
+#[test]
+fn lone_documents_in_sibling_folders_are_one_group_that_names_them() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n"),
+        ("examples/plugins/one/README.md", "# One\n"),
+        ("examples/plugins/two/README.md", "# Two\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(
+        out.contains("needs a domain route: examples/plugins (2 documents)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("examples/plugins/one/README.md, examples/plugins/two/README.md"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_withheld_route_names_its_document() {
+    let long = "x".repeat(25_000);
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Sub](sub/AGENTS.md)\n"),
+        ("sub/AGENTS.md", &format!("# Sub\n\n{long}\n")),
+        ("sub/guide/README.md", "# Guide\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(out.contains("1 route was not added"), "{out}");
+    assert!(out.contains("add by hand: sub/guide/README.md"), "{out}");
 }

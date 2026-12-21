@@ -242,6 +242,22 @@ fn first_prose_summary(text: &str) -> Option<String> {
     None
 }
 
+/// Whether the file is named for a date, `2026-11-03.md` or `tier-audit-2026-09-15.md`: a record of one day, which a
+/// task opens by looking through the series rather than through a row of its own.
+fn is_dated_record(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let is_date = |text: &[u8]| {
+        text.len() == 10
+            && text.iter().enumerate().all(|(i, b)| match i {
+                4 | 7 => *b == b'-',
+                _ => b.is_ascii_digit(),
+            })
+    };
+    let bytes = stem.as_bytes();
+    bytes.len() >= 10 && (is_date(&bytes[..10]) || is_date(&bytes[bytes.len() - 10..]))
+}
+
 /// A document that only points at another one: a few lines saying it moved, or to read the other file.
 fn is_redirect_stub(text: &str) -> bool {
     let prose: Vec<&str> = body_after_frontmatter(text)
@@ -610,8 +626,8 @@ struct Gate<'a> {
     repo_root: &'a Path,
     bundle: &'a AnalysisBundle,
     opts: &'a FixOptions,
-    /// Per file over its limit: its size, the routes refused, and the code spans to link by hand.
-    oversized: BTreeMap<String, (usize, usize, Vec<String>)>,
+    /// Per file over its limit: its size, and each refused route as the code span to link or the document to add.
+    oversized: BTreeMap<String, (usize, BTreeSet<String>)>,
     stubs: Vec<String>,
     public_readmes: Vec<String>,
 }
@@ -648,11 +664,11 @@ impl<'a> Gate<'a> {
             let refused = self
                 .oversized
                 .entry(file.to_string())
-                .or_insert((bytes, 0, Vec::new()));
-            refused.1 += 1;
-            if let Placement::InPlace { line, named } = placement {
-                refused.2.push(format!("{file}:{line} `{named}`"));
-            }
+                .or_insert((bytes, BTreeSet::new()));
+            refused.1.insert(match placement {
+                Placement::InPlace { line, named } => format!("{file}:{line} `{named}`"),
+                Placement::Entry => target.to_string(),
+            });
             return false;
         }
         if *placement == Placement::Entry {
@@ -672,14 +688,12 @@ impl<'a> Gate<'a> {
 
     fn notes(&self, limit: usize) -> Vec<String> {
         let mut notes = Vec::new();
-        for (file, (bytes, count, by_hand)) in &self.oversized {
-            let by_hand = if by_hand.is_empty() {
-                String::new()
-            } else {
-                format!("; once it fits, link by hand: {}", by_hand.join(", "))
-            };
+        for (file, (bytes, refused)) in &self.oversized {
             notes.push(format!(
-                "`{file}` is {bytes} bytes, over its {limit}-byte limit: {count} routes were not added to it{by_hand}"
+                "`{file}` is {bytes} bytes, over its {limit}-byte limit: {} route{} not added to it; once it fits, add by hand: {}",
+                refused.len(),
+                if refused.len() == 1 { " was" } else { "s were" },
+                refused.iter().cloned().collect::<Vec<_>>().join(", ")
             ));
         }
         if !self.stubs.is_empty() {
@@ -729,6 +743,7 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
     let mut gate = Gate::new(repo_root, bundle, opts);
     let mut rows: Vec<RouteInsertion> = Vec::new();
     let mut unowned: Vec<&str> = Vec::new();
+    let mut records: Vec<&str> = Vec::new();
 
     for (orphan, owner) in &owners {
         let owner = match owner {
@@ -752,6 +767,14 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
             }
             other => other.clone(),
         };
+        if !opts.folder_indexes
+            && is_dated_record(orphan)
+            && orphan_set.contains(orphan.as_str())
+            && !matches!(owner, Owner::Mention { .. })
+        {
+            records.push(orphan);
+            continue;
+        }
         match owner {
             Owner::Router(router) => {
                 let partial = !orphan_set.contains(orphan.as_str());
@@ -868,6 +891,7 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
     } else {
         let (covered, route_notes) = prioritize_branches(repo, compiled.clone(), &mut rows);
         notes.extend(route_notes);
+        records.retain(|record| !covered.contains(*record));
         let mut by_folder: BTreeMap<&str, Vec<String>> = BTreeMap::new();
         for orphan in &unowned {
             if covered.contains(*orphan) {
@@ -878,38 +902,51 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
                 .or_default()
                 .push((*orphan).to_string());
         }
-        needs_route = by_folder
-            .into_iter()
-            .map(|(folder, documents)| {
-                let mut existing: BTreeSet<&str> =
-                    search.existing_indexes(folder).into_iter().collect();
-                // A page anywhere that already links or names the whole group is the one to route.
-                existing.extend(
-                    repo.edges
-                        .iter()
-                        .filter(|edge| documents.iter().all(|doc| has_edge(&edge.from, doc)))
-                        .map(|edge| edge.from.as_str()),
-                );
-                existing.extend(
-                    repo.folder_mentions
-                        .get(folder)
-                        .into_iter()
-                        .flatten()
-                        .map(String::as_str),
-                );
-                NeedsRoute {
-                    folder: folder.to_string(),
-                    existing_indexes: existing
-                        .into_iter()
-                        // The startup file owns no top-folder document that it does not name.
-                        .filter(|index| !documents.iter().any(|doc| doc == index))
-                        .filter(|index| !(folder.is_empty() && **index == repo.root_doc))
-                        .map(str::to_string)
-                        .collect(),
-                    documents,
-                }
-            })
-            .collect();
+        // A folder's own README is no index for itself.
+        needs_route = group_lone_siblings(by_folder, |folder, documents| {
+            search
+                .existing_indexes(folder)
+                .iter()
+                .all(|index| documents.iter().any(|doc| doc == index))
+        })
+        .into_iter()
+        .map(|(folder, documents)| {
+            let folder = folder.as_str();
+            let mut existing: BTreeSet<&str> =
+                search.existing_indexes(folder).into_iter().collect();
+            // A page anywhere that already links or names the whole group is the one to route.
+            existing.extend(
+                repo.edges
+                    .iter()
+                    .filter(|edge| documents.iter().all(|doc| has_edge(&edge.from, doc)))
+                    .map(|edge| edge.from.as_str()),
+            );
+            existing.extend(
+                repo.folder_mentions
+                    .get(folder)
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str),
+            );
+            NeedsRoute {
+                folder: folder.to_string(),
+                existing_indexes: existing
+                    .into_iter()
+                    // The startup file owns no top-folder document that it does not name.
+                    .filter(|index| !documents.iter().any(|doc| doc == index))
+                    .filter(|index| !(folder.is_empty() && **index == repo.root_doc))
+                    .map(str::to_string)
+                    .collect(),
+                documents,
+            }
+        })
+        .collect();
+    }
+    if !records.is_empty() {
+        notes.push(format!(
+            "not drafted, because each is a record named for its date: {}; route the folder that holds them, or mark them `jit-unrouted`",
+            records.join(", ")
+        ));
     }
     let siblings = column_siblings(repo_root, repo, &rows, &mut gate);
     rows.extend(siblings);
@@ -956,6 +993,34 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
         needs_route,
         notes,
     }
+}
+
+/// Folders that each hold one unrouted document and no index are one decision for the author when they sit side by
+/// side: a list of examples, packages or plugins. They are reported as one group under the folder that holds them.
+fn group_lone_siblings(
+    by_folder: BTreeMap<&str, Vec<String>>,
+    unindexed: impl Fn(&str, &[String]) -> bool,
+) -> BTreeMap<String, Vec<String>> {
+    let lone = |folder: &str, docs: &[String]| {
+        !folder_of(folder).is_empty() && docs.len() == 1 && unindexed(folder, docs)
+    };
+    let mut siblings: BTreeMap<&str, usize> = BTreeMap::new();
+    for (folder, docs) in &by_folder {
+        if lone(folder, docs) {
+            *siblings.entry(folder_of(folder)).or_default() += 1;
+        }
+    }
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (folder, docs) in by_folder {
+        let parent = folder_of(folder);
+        let key = if lone(folder, &docs) && siblings[parent] > 1 {
+            parent
+        } else {
+            folder
+        };
+        grouped.entry(key.to_string()).or_default().extend(docs);
+    }
+    grouped
 }
 
 /// A table column that gets one link gets them all: the other code spans in it that name a document, which would
@@ -1221,7 +1286,7 @@ fn prioritize_branches(
         compiled = after;
     }
     let search = OwnerSearch::new(&staged, &compiled, &|_| true);
-    let mut waiting: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut waiting: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut retained = Vec::new();
     let covered: BTreeSet<String> = compiled
         .paths
@@ -1236,14 +1301,14 @@ fn prioritize_branches(
             if row_visible(&search, row) {
                 retained.push(row.clone());
             } else {
-                *waiting.entry(&row.router).or_default() += 1;
+                waiting
+                    .entry(row.router.clone())
+                    .or_default()
+                    .push(row.target.clone());
             }
         }
     }
-    notes.extend(waiting.into_iter().map(|(router, count)| format!(
-        "`{router}` is not reached in full, so {count} route{} in it would go unseen: link it first, then run fix again",
-        if count == 1 { "" } else { "s" },
-    )));
+    notes.extend(unseen_notes(waiting));
     *rows = retained;
     (covered, notes)
 }
@@ -1278,20 +1343,30 @@ fn drop_unseen(
             break;
         }
     }
-    let mut waiting: BTreeMap<String, usize> = BTreeMap::new();
+    let mut waiting: BTreeMap<String, Vec<String>> = BTreeMap::new();
     rows.retain(|row| {
         let keep = visible(row, &live);
         if !keep {
-            *waiting.entry(row.router.clone()).or_default() += 1;
+            waiting
+                .entry(row.router.clone())
+                .or_default()
+                .push(row.target.clone());
         }
         keep
     });
+    unseen_notes(waiting)
+}
+
+/// One note per index whose rows were withheld, naming what each would have routed.
+fn unseen_notes(waiting: BTreeMap<String, Vec<String>>) -> Vec<String> {
     waiting
         .into_iter()
-        .map(|(router, count)| {
+        .map(|(router, targets)| {
             format!(
-                "`{router}` is not reached in full, so {count} route{} in it would go unseen: link it first, then run fix again",
-                if count == 1 { "" } else { "s" }
+                "`{router}` is not reached in full, so {} route{} in it would go unseen: {}; link it first, then run fix again",
+                targets.len(),
+                if targets.len() == 1 { "" } else { "s" },
+                targets.join(", ")
             )
         })
         .collect()
@@ -2005,10 +2080,12 @@ pub fn render_outcome(outcome: &FixOutcome) -> Rendered {
             &group.folder
         };
         let plural = if group.documents.len() == 1 { "" } else { "s" };
+        let count = group.documents.len();
+        let names = group.documents.join(", ");
         if group.existing_indexes.is_empty() {
-            out.push_str(&format!("needs a domain route: {folder} ({} document{plural}); name an index for them and link it from its owner\n", group.documents.len()));
+            out.push_str(&format!("needs a domain route: {folder} ({count} document{plural}); name an index for them and link it from its owner: {names}\n"));
         } else {
-            out.push_str(&format!("needs a route through an existing index: {folder} ({} document{plural}); check {}\n", group.documents.len(), group.existing_indexes.join(", ")));
+            out.push_str(&format!("needs a route through an existing index: {folder} ({count} document{plural}); check {}: {names}\n", group.existing_indexes.join(", ")));
         }
     }
     for note in &outcome.notes {

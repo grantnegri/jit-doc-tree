@@ -295,7 +295,11 @@ impl<'a> OwnerSearch<'a> {
                         .iter()
                         .any(|to| *to != path && *to != target && to.starts_with(&prefix))
                 });
-                if folder == own || lists_neighbors {
+                // A folder's index is also where the index pages of the folders below it are listed.
+                if folder == own
+                    || lists_neighbors
+                    || (!folder.is_empty() && self.class(target) == 3)
+                {
                     out.push(path);
                 }
             }
@@ -468,11 +472,26 @@ impl<'a> OwnerSearch<'a> {
         target: &str,
         bypass: bool,
     ) -> bool {
-        // Every session pays for the startup file, so a document beside it that opens nothing and that no one names
-        // is the author's to route: such a file is as often a changelog or a policy as a guide.
+        // Every session pays for the startup file, and visitors read the repository's README, so a document beside
+        // them that opens nothing and that no one names is the author's to route: such a file is as often a changelog
+        // or a policy as a guide. Below the top folders, a folder's index page belongs to the folders above it, not to
+        // the front page.
         // A fat-hub bypass is different: the reader already has the document and asked for a shorter way.
-        if !bypass && index == self.repo.root_doc && index_folder == own && own.is_empty() {
-            return self.indexes_something(target);
+        let front_page = index == self.repo.root_doc || index.eq_ignore_ascii_case("README.md");
+        if !bypass && front_page {
+            if own.is_empty() {
+                return self.indexes_something(target);
+            }
+            if self.class(target) == 3 && depth(own) > 1 {
+                return !self.links_into(index, own).is_empty() || self.names_folder(index, own);
+            }
+        }
+        // The index pages of nested folders belong to the closest index or instruction file above them.
+        if self.class(target) == 3
+            && !index_folder.is_empty()
+            && (self.class(index) == 0 || self.class(index) == 3)
+        {
+            return true;
         }
         index_folder == own
             || self.indexes_something(target)
