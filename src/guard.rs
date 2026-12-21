@@ -210,7 +210,7 @@ pub fn conjoin(guards: &[GuardExpr]) -> CompiledConstraint {
     if flat.is_empty() {
         return CompiledConstraint {
             formula: "always".to_string(),
-            clauses: vec!["Always loaded at startup".to_string()],
+            clauses: vec!["No conditions".to_string()],
             satisfiable: true,
             contradiction_reason: None,
         };

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use crate::config::CoveragePolicy;
 use crate::entries::{Coverage, DocumentCoverage, coverage};
 use crate::graph::{CompiledGraph, EntryRoute, NodeTreeRole, PathHop, minimum_read_tokens};
 use crate::guard::{CompiledConstraint, ReadMode};
@@ -139,7 +140,7 @@ fn render_entry_points(
         .code_mentions
         .iter()
         .flat_map(|(target, mentions)| {
-            mentions.iter().map(move |(source, line)| {
+            mentions.iter().map(move |(source, line, _)| {
                 format!(
                     "{{\"source\": {}, \"line\": {line}, \"target\": {}}}",
                     json_escape(source),
@@ -770,6 +771,13 @@ fn render_markdown_with_entries(
         result.uncovered.len(),
         result.documents.len()
     );
+    let loaded = result.loaded_by_client(compiled);
+    if loaded > 0 && repo.config.coverage == CoveragePolicy::Startup {
+        let _ = writeln!(
+            out,
+            "\n{loaded} of those from another entry also count in startup validation: the client loads a nested instruction file or skill that reaches them."
+        );
+    }
     if !result.entries.is_empty() {
         out.push_str("\nPaths in a branch start with a full read of its entry. Overlapping documents are counted once in the totals above.\n\n| Entry | How to find it | Documents | Beyond startup | Shared with other entries |\n| --- | --- | ---: | ---: | ---: |\n");
         for entry in &result.entries {

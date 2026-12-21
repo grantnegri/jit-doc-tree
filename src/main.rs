@@ -533,6 +533,12 @@ fn run_validate(
         entries.intentionally_local,
         entries.uncovered.len()
     ));
+    let loaded = entries.loaded_by_client(&bundle.compiled);
+    if loaded > 0 && policy == CoveragePolicy::Startup {
+        say(format!(
+            "{loaded} of those from another entry count in `docs=`: the client loads a nested instruction file or skill that reaches them."
+        ));
+    }
     for path in &entries.missing_entries {
         say(format!("Declared entry is outside the inventory: {path}"));
     }
@@ -569,12 +575,17 @@ fn run_validate(
             .collect();
         let owners = jit_doc_tree::fix::owners_for(&bundle.repo, &bundle.compiled, &names);
         for o in &bundle.reduced.orphan_plan {
-            let hint = match bundle
-                .repo
-                .code_mentions
-                .get(&o.orphan)
-                .and_then(|m| m.first())
-            {
+            // The line `fix` would convert, or else the first that names the orphan.
+            let named = match &owners[&o.orphan] {
+                jit_doc_tree::fix::Owner::Mention { doc, line } => Some((doc, *line)),
+                _ => bundle
+                    .repo
+                    .code_mentions
+                    .get(&o.orphan)
+                    .and_then(|m| m.first())
+                    .map(|(doc, line, _)| (doc, *line)),
+            };
+            let hint = match named {
                 Some((doc, line)) => format!(" (named in code at {doc}:{line}, not linked)"),
                 None => String::new(),
             };

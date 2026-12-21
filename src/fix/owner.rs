@@ -9,8 +9,9 @@
 //! 3. the nearest existing index in the orphan's folder or above it: a nested `AGENTS.md`, the `SKILL.md` of the skill
 //!    that holds the file, a marked or inferred hub, the folder's own README or `index.md`, or a README above it that
 //!    already links the files below it. The startup file owns the repository's top folder, and a deeper folder it
-//!    already routes into document by document, or whose orphan is itself an index (routed once). The same holds for
-//!    any index above the orphan's folder, except the `SKILL.md` that holds the file. Even then, when listing the
+//!    already routes into document by document, or whose orphan is itself an index (routed once; a README with nothing
+//!    to list is not one). The same holds for any index above the orphan's folder, except the `SKILL.md` that holds
+//!    the file, and a nested index also owns a folder it names in a code span. Even then, when listing the
 //!    folder's documents in it would cost more tokens than an index for the folder (the saving `fix` computes for a
 //!    folder index), the folder is reported as a group, whatever the index already links into it;
 //! 4. otherwise nobody: the orphans of that folder need a domain route that a person names.
@@ -20,12 +21,14 @@
 //! own when it already links them.
 
 use std::cell::RefCell;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::config::matches_scope_pattern;
+use crate::entries::lists_folder;
 use crate::graph::{CompiledGraph, CompiledPath};
 use crate::guard::{DocRole, ReadMode};
-use crate::parser::ParsedRepo;
+use crate::parser::{MentionForm, ParsedRepo};
 use crate::tokens::OVERVIEW_LINE_BUDGET;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -365,19 +368,22 @@ impl<'a> OwnerSearch<'a> {
         crowded: &BTreeSet<(String, String)>,
     ) -> Owner {
         if mentions
-            && let Some((doc, line)) = self
+            && let Some((doc, line, _)) = self
                 .repo
                 .code_mentions
                 .get(target)
                 .into_iter()
                 .flatten()
-                .filter(|(doc, _)| self.is_index_for(doc, target))
-                .filter(|(doc, line)| {
+                .filter(|(doc, _, form)| {
+                    *form != MentionForm::ProseFolder && self.is_index_for(doc, target)
+                })
+                .filter(|(doc, line, _)| {
                     self.editable(doc, target, routed)
                         && (routed.contains(doc) || self.shows_line(doc, *line))
                 })
-                // The index closest to the orphan names it best.
-                .max_by_key(|(doc, _)| depth(folder_of(doc)))
+                // The index closest to the orphan names it best, then the file's own path over its folder, then
+                // the first place that does.
+                .min_by_key(|(doc, line, form)| (Reverse(depth(folder_of(doc))), *form, *line))
         {
             return Owner::Mention {
                 doc: doc.clone(),
@@ -418,14 +424,45 @@ impl<'a> OwnerSearch<'a> {
         Owner::Unowned
     }
 
+    /// Whether `path` is an index that other documents are read through: an instruction file, `SKILL.md` or hub, or
+    /// a README or `index.md` that lists documents of its folder or has some beside or below it to take.
+    fn indexes_something(&self, path: &str) -> bool {
+        match self.class(path) {
+            3 => {
+                let folder = folder_of(path);
+                lists_folder(self.repo, path)
+                    || self.repo.docs.keys().any(|doc| {
+                        doc != path
+                            && (folder.is_empty()
+                                || doc
+                                    .strip_prefix(folder)
+                                    .is_some_and(|rest| rest.starts_with('/')))
+                    })
+            }
+            class => class < 3,
+        }
+    }
+
+    /// Whether `index`, below the repository's startup file, names `folder` in a code span.
+    fn names_folder(&self, index: &str, folder: &str) -> bool {
+        index != self.repo.root_doc
+            && self
+                .repo
+                .folder_mentions
+                .get(folder)
+                .is_some_and(|sources| sources.contains(index))
+    }
+
     /// An index above the orphan's folder owns it only when the index already routes into that folder document by
-    /// document, or the orphan is itself an index (it is routed once, and its folder follows), or the index is the
-    /// `SKILL.md` that holds the file. Linking one other folder's documents does not make an index the owner of this one.
+    /// document or names the folder, or the orphan is itself an index (it is routed once, and its folder follows),
+    /// or the index is the `SKILL.md` that holds the file. Linking one other folder's documents does not make an
+    /// index the owner of this one, and the startup file's map of folders does not either.
     fn owns_folder_of(&self, index: &str, index_folder: &str, own: &str, target: &str) -> bool {
         index_folder == own
-            || self.class(target) < 9
+            || self.indexes_something(target)
             || file_name(index).eq_ignore_ascii_case("SKILL.md")
             || !self.links_into(index, own).is_empty()
+            || self.names_folder(index, own)
     }
 
     /// Pairs of an index above a folder and that folder, where listing the folder's documents in the index costs more

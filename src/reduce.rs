@@ -924,6 +924,7 @@ mod tests {
             notes: Vec::new(),
             code_mentions: BTreeMap::new(),
             unresolved_code_mentions: Vec::new(),
+            folder_mentions: BTreeMap::new(),
         };
         let raw_adj = build_adjacency(&repo.edges, false);
         let idom = immediate_dominators("AGENTS.md", &raw_adj);
@@ -998,6 +999,7 @@ mod tests {
                 notes: Vec::new(),
                 code_mentions: BTreeMap::new(),
                 unresolved_code_mentions: Vec::new(),
+                folder_mentions: BTreeMap::new(),
             };
             let raw_adj = build_adjacency(&repo.edges, false);
             let idom = immediate_dominators("AGENTS.md", &raw_adj);
@@ -1132,6 +1134,7 @@ mod tests {
             notes: Vec::new(),
             code_mentions: BTreeMap::new(),
             unresolved_code_mentions: Vec::new(),
+            folder_mentions: BTreeMap::new(),
         };
 
         let start = Instant::now();
@@ -1180,6 +1183,7 @@ mod tests {
             notes: Vec::new(),
             code_mentions: BTreeMap::new(),
             unresolved_code_mentions: Vec::new(),
+            folder_mentions: BTreeMap::new(),
         };
         assert_eq!(recommended_router_for("docs/orphan.md", &repo), "AGENTS.md");
     }

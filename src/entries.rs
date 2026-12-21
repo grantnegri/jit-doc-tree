@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::graph::{EntryRoute, RouteIndex};
+use crate::graph::{CompiledGraph, EntryRoute, RouteIndex};
 use crate::parser::{DocNode, ParsedRepo, is_client_instruction_file, is_standard_skill_file};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +94,35 @@ fn entry_kind(repo: &ParsedRepo, doc: &DocNode) -> Option<(EntryKind, String)> {
     names().find_map(|path| infer(path))
 }
 
+/// Whether `path` links another document in its own folder or below it. A README or `index.md` that does not is a
+/// page about its folder, not an index of it, so reading it opens no branch.
+pub(crate) fn lists_folder(repo: &ParsedRepo, path: &str) -> bool {
+    let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+    repo.edges.iter().any(|edge| {
+        edge.from == path
+            && edge.to != path
+            && (folder.is_empty()
+                || edge
+                    .to
+                    .strip_prefix(folder)
+                    .is_some_and(|rest| rest.starts_with('/')))
+    })
+}
+
+impl Coverage {
+    /// Documents counted under another entry that startup coverage still reaches, because the agent client loads a
+    /// nested instruction file or skill on the way. They are why `docs=` can exceed the repository-wide count.
+    pub fn loaded_by_client(&self, compiled: &CompiledGraph) -> usize {
+        self.documents
+            .iter()
+            .filter(|(path, state)| {
+                **state == DocumentCoverage::OtherEntry
+                    && compiled.paths.get(*path).is_some_and(|p| p.reachable)
+            })
+            .count()
+    }
+}
+
 /// Start each branch with a full read of its entry and compile every continuation
 /// with the same scope and guard checks as a startup route.
 pub fn coverage(repo: &ParsedRepo) -> Coverage {
@@ -105,6 +134,9 @@ pub fn coverage(repo: &ParsedRepo) -> Coverage {
         let Some((kind, scope)) = entry_kind(repo, doc) else {
             continue;
         };
+        if kind == EntryKind::DirectoryIndex && !lists_folder(repo, &doc.path) {
+            continue;
+        }
         let documents = index.alternate(&doc.path);
         for path in documents.keys() {
             memberships

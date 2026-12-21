@@ -132,8 +132,40 @@ pub struct ParsedRepo {
     /// Findings to review that do not fail `validate`.
     pub notes: Vec<String>,
     /// Documents named in a code span, with every place that names each, in reading order.
-    pub code_mentions: BTreeMap<String, Vec<(String, usize)>>,
+    pub code_mentions: BTreeMap<String, Vec<(String, usize, MentionForm)>>,
     pub unresolved_code_mentions: Vec<UnresolvedCodeMention>,
+    /// Folders with no README or `index.md` that a code span names, with every document that names each.
+    pub folder_mentions: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// How a code span names a document, from the strongest sign that its line points there to the weakest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MentionForm {
+    /// The span is the file's path.
+    File,
+    /// The span is a folder, in a table row or list item.
+    ListedFolder,
+    /// The span is a folder in running text, where it more often says what a sentence covers than where to read.
+    ProseFolder,
+}
+
+/// Whether the code span at `start` is a whole table cell of a README or `index.md` holding one word, the way a
+/// folder table names its folders.
+fn names_folder_in_cell(source: &str, line: &str, start: usize, named: &str) -> bool {
+    let file = source.rsplit('/').next().unwrap_or(source);
+    if !(file.eq_ignore_ascii_case("README.md") || file.eq_ignore_ascii_case("index.md"))
+        || named.is_empty()
+        || named.contains(['/', '.'])
+    {
+        return false;
+    }
+    let Some(&(_, end)) = inline_code_spans(line).iter().find(|span| span.0 == start) else {
+        return false;
+    };
+    let after = line[end..].trim_start();
+    line.trim_start().starts_with('|')
+        && line[..start].trim_end().ends_with('|')
+        && (after.is_empty() || after.starts_with('|'))
 }
 
 pub fn discover_tracked_markdown(repo_root: &Path) -> Result<BTreeSet<String>, String> {
@@ -655,7 +687,8 @@ pub(crate) fn is_standard_skill_file(path: &str) -> bool {
         [root, "skills", dir, "SKILL.md"]
             if matches!(
                 *root,
-                ".agents" | ".codex" | ".claude" | ".gemini" | ".qwen" | ".omp"
+                // `.github/skills`: https://docs.github.com/en/copilot/concepts/agents/about-agent-skills
+                ".agents" | ".codex" | ".claude" | ".gemini" | ".github" | ".qwen" | ".omp"
             ) =>
         {
             !dir.is_empty()
@@ -1061,6 +1094,7 @@ fn parse_repo_with_source(
     let mut case_only_anchor_notes = Vec::new();
     let mut code_mentions = BTreeMap::new();
     let mut unresolved_code_mentions = Vec::new();
+    let mut folder_mentions = BTreeMap::new();
     let mut unverified_links = 0usize;
     // Links from startup and hub files into a folder the inventory leaves out by default, by file and folder.
     let mut excluded_links: BTreeMap<(String, &'static str), BTreeSet<String>> = BTreeMap::new();
@@ -1137,13 +1171,18 @@ fn parse_repo_with_source(
             }
             for (start, end) in inline_code_spans(line) {
                 let named = line[start..end].trim_matches(['`', ' ']);
+                let is_file = named.to_ascii_lowercase().ends_with(".md");
+                let bare_folder = names_folder_in_cell(source, line, start, named);
                 if already_linked_span(line, start, end)
-                    || (!named.to_ascii_lowercase().ends_with(".md") && !named.ends_with('/'))
+                    || (!is_file && !named.ends_with('/') && !bare_folder)
                     || named.contains(char::is_whitespace)
                 {
                     continue;
                 }
                 let candidates = code_span_targets(repo_root, &docs, source, line, start, named);
+                if candidates.is_empty() && bare_folder {
+                    continue;
+                }
                 if let [doc] = candidates.as_slice() {
                     if doc == source {
                         continue;
@@ -1151,17 +1190,59 @@ fn parse_repo_with_source(
                     if let Some((header_line, header)) = unrecognized_table.take() {
                         notes.push(unrecognized_table_note(source, header_line, header));
                     }
+                    let form = if is_file {
+                        MentionForm::File
+                    } else if trimmed.starts_with(['|', '-', '*', '+']) {
+                        MentionForm::ListedFolder
+                    } else {
+                        MentionForm::ProseFolder
+                    };
                     code_mentions
                         .entry(doc.clone())
                         .or_insert_with(Vec::new)
-                        .push((source.clone(), line_no));
-                } else if !named.ends_with('/') || !candidates.is_empty() {
+                        .push((source.clone(), line_no, form));
+                } else if !candidates.is_empty() {
                     unresolved_code_mentions.push(UnresolvedCodeMention {
                         source: source.clone(),
                         line: line_no,
                         reference: named.to_string(),
                         candidates,
                     });
+                } else {
+                    // The paths the span can mean: from its own folder, or from the repository root.
+                    let meant: Vec<String> = [source.as_str(), ""]
+                        .iter()
+                        .filter_map(|base| {
+                            resolve_local_target(repo_root, base, named.trim_end_matches('/'))
+                        })
+                        .map(|target| target.rel_path)
+                        .collect();
+                    if named.ends_with('/') {
+                        for folder in &meant {
+                            let prefix = format!("{folder}/");
+                            if docs.keys().any(|doc| doc.starts_with(&prefix)) {
+                                folder_mentions
+                                    .entry(folder.clone())
+                                    .or_insert_with(BTreeSet::new)
+                                    .insert(source.clone());
+                            }
+                        }
+                    } else if !meant.iter().any(|path| {
+                        !docs.contains_key(path) && repo_source.repo_target_exists(path)
+                    }) {
+                        // A path written from some other folder: offer the documents that end with it.
+                        let suffix = format!("/{named}");
+                        unresolved_code_mentions.push(UnresolvedCodeMention {
+                            source: source.clone(),
+                            line: line_no,
+                            reference: named.to_string(),
+                            candidates: docs
+                                .keys()
+                                .filter(|doc| *doc == named || doc.ends_with(&suffix))
+                                .cloned()
+                                .collect(),
+                        });
+                    }
                 }
             }
             if let Some(heading) = headings.get(&line_no) {
@@ -1509,6 +1590,7 @@ fn parse_repo_with_source(
         notes,
         code_mentions,
         unresolved_code_mentions,
+        folder_mentions,
     })
 }
 
@@ -1532,7 +1614,10 @@ pub(crate) fn code_span_targets(
     start: usize,
     named: &str,
 ) -> Vec<String> {
-    let named = named.replace('\\', "/");
+    let mut named = named.replace('\\', "/");
+    if names_folder_in_cell(source, line, start, &named) {
+        named.push('/');
+    }
     let row_folder = || {
         if named.contains('/') {
             return None;

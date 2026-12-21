@@ -12,13 +12,16 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use crate::config::{CoveragePolicy, RepoConfig};
+use crate::entries::lists_folder;
 use crate::graph::{AGENTS_MD_MAX_BYTES, CompiledGraph, RouteIndex, compile_paths};
 use crate::guard::{GuardExpr, ReadMode};
 use crate::parser::{
     DocEdge, EdgeKind, ParsedRepo, already_linked_span, code_span_targets,
     is_client_instruction_file, read_documents,
 };
-use crate::tokens::{estimate_tokens, inline_code_spans, markdown_lines, strip_md_links_and_code};
+use crate::tokens::{
+    estimate_tokens, inline_code_spans, markdown_lines, parse_atx_heading, strip_md_links_and_code,
+};
 use crate::{AnalysisBundle, analyze_repo_with_options};
 
 mod format;
@@ -215,11 +218,15 @@ fn first_prose_summary(text: &str) -> Option<String> {
             fenced = !fenced;
             continue;
         }
+        // A list item or table row is one part of the page, not what the page is about.
+        let number = trimmed.trim_start_matches(|c: char| c.is_ascii_digit());
         if fenced
             || trimmed.is_empty()
-            || trimmed.starts_with('#')
-            || trimmed.starts_with('|')
-            || trimmed.starts_with('<')
+            || trimmed.starts_with(['#', '|', '<'])
+            || ["- ", "* ", "+ "]
+                .iter()
+                .any(|bullet| trimmed.starts_with(bullet))
+            || (number.len() < trimmed.len() && number.starts_with(". "))
             || trimmed == "---"
         {
             continue;
@@ -364,6 +371,20 @@ impl RouteInsertion {
         }
     }
 
+    fn in_place(router: &str, target: &str, line: usize, named: String, reason: String) -> Self {
+        Self {
+            router: router.to_string(),
+            target: target.to_string(),
+            anchor: None,
+            question: String::new(),
+            label: named.clone(),
+            reason,
+            draft: true,
+            summary: None,
+            placement: Placement::InPlace { line, named },
+        }
+    }
+
     fn link_target(&self) -> String {
         let rel = encode_path(&relative_path(&self.router, &self.target));
         match &self.anchor {
@@ -442,6 +463,26 @@ fn drafted(repo_root: &Path, rel: &str) -> Drafted {
     }
 }
 
+/// The level-1 heading that titles the page: the first heading in it. A later `#` heading, such as a closing
+/// `# License`, names a section.
+fn page_title(text: &str) -> Option<String> {
+    let first = markdown_lines(body_after_frontmatter(text))
+        .into_iter()
+        .find_map(|line| {
+            parse_atx_heading(&line.text).map(|(level, title)| (level, title.to_string()))
+        })?;
+    let (1, title) = first else {
+        return None;
+    };
+    // An emoji shortcode is decoration.
+    let words = strip_md_links_and_code(&title)
+        .split_whitespace()
+        .filter(|word| !(word.len() > 2 && word.starts_with(':') && word.ends_with(':')))
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!words.is_empty()).then_some(words)
+}
+
 fn doc_label_and_question(repo_root: &Path, rel: &str) -> (String, String) {
     let stem = Path::new(rel)
         .file_stem()
@@ -469,37 +510,7 @@ fn doc_label_and_question(repo_root: &Path, rel: &str) -> (String, String) {
         return (fallback_label, q);
     };
 
-    let mut fenced = false;
-    let mut h1 = None;
-    let mut h2 = None;
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fenced = !fenced;
-            continue;
-        }
-        if fenced {
-            continue;
-        }
-        if h1.is_none()
-            && let Some(title) = trimmed.strip_prefix("# ")
-        {
-            let clean = strip_md_links_and_code(title);
-            if !clean.is_empty() {
-                h1 = Some(clean);
-                break;
-            }
-        } else if h2.is_none()
-            && let Some(title) = trimmed.strip_prefix("## ")
-        {
-            let clean = strip_md_links_and_code(title);
-            if !clean.is_empty() {
-                h2 = Some(clean);
-            }
-        }
-    }
-
-    if let Some(title) = h1.or_else(|| frontmatter_title(&text)).or(h2) {
+    if let Some(title) = page_title(&text).or_else(|| frontmatter_title(&text)) {
         return (title.clone(), title);
     }
 
@@ -524,12 +535,30 @@ fn mention_on_line(
     if visible.text != raw || !format::editable_line(&text, line) {
         return None;
     }
-    inline_code_spans(raw).into_iter().find_map(|(start, end)| {
-        let named = raw[start..end].trim_matches(['`', ' ']);
-        (!already_linked_span(raw, start, end)
-            && code_span_targets(repo_root, &repo.docs, doc, raw, start, named) == [target])
-        .then(|| named.to_string())
-    })
+    // A line can name the target twice, by its folder and by its path: the path says where to read, except a bare
+    // file name in a row headed by its folder, where the row's own name is the folder.
+    let row_named_by_folder = raw
+        .trim_start()
+        .strip_prefix('|')
+        .and_then(|row| row.split('|').next())
+        .is_some_and(|cell| cell.trim().ends_with("/`"));
+    inline_code_spans(raw)
+        .into_iter()
+        .filter_map(|(start, end)| {
+            let named = raw[start..end].trim_matches(['`', ' ']);
+            (!already_linked_span(raw, start, end)
+                && code_span_targets(repo_root, &repo.docs, doc, raw, start, named) == [target])
+            .then(|| named.to_string())
+        })
+        .min_by_key(|named| {
+            if !named.to_ascii_lowercase().ends_with(".md") {
+                1
+            } else if row_named_by_folder && !named.contains('/') {
+                2
+            } else {
+                0
+            }
+        })
 }
 
 /// Refuses an edit that the file's limits or the target's nature rule out, and remembers why.
@@ -537,7 +566,8 @@ struct Gate<'a> {
     repo_root: &'a Path,
     bundle: &'a AnalysisBundle,
     opts: &'a FixOptions,
-    oversized: BTreeMap<String, (usize, usize)>,
+    /// Per file over its limit: its size, the routes refused, and the code spans to link by hand.
+    oversized: BTreeMap<String, (usize, usize, Vec<String>)>,
     stubs: Vec<String>,
     public_readmes: Vec<String>,
 }
@@ -560,7 +590,7 @@ impl<'a> Gate<'a> {
     }
 
     /// Whether `file` may take a route (or link) for `target`.
-    fn allows(&mut self, file: &str, target: &str, entry: bool) -> bool {
+    fn allows(&mut self, file: &str, target: &str, placement: &Placement) -> bool {
         if !self.is_startup(file) {
             return true;
         }
@@ -571,14 +601,20 @@ impl<'a> Gate<'a> {
             .get(file)
             .map_or(0, |doc| doc.metrics.full_bytes);
         if bytes > self.opts.max_startup_bytes {
-            self.oversized
+            let refused = self
+                .oversized
                 .entry(file.to_string())
-                .or_insert((bytes, 0))
-                .1 += 1;
+                .or_insert((bytes, 0, Vec::new()));
+            refused.1 += 1;
+            if let Placement::InPlace { line, named } = placement {
+                refused.2.push(format!("{file}:{line} `{named}`"));
+            }
             return false;
         }
-        if entry {
-            if is_public_readme(self.repo_root, target) {
+        if *placement == Placement::Entry {
+            // A folder's own instruction file may point at the README beside it, whoever that README is for.
+            let beside = file != self.bundle.repo.root_doc && folder_of(file) == folder_of(target);
+            if !beside && is_public_readme(self.repo_root, target) {
                 self.public_readmes.push(target.to_string());
                 return false;
             }
@@ -592,9 +628,14 @@ impl<'a> Gate<'a> {
 
     fn notes(&self, limit: usize) -> Vec<String> {
         let mut notes = Vec::new();
-        for (file, (bytes, count)) in &self.oversized {
+        for (file, (bytes, count, by_hand)) in &self.oversized {
+            let by_hand = if by_hand.is_empty() {
+                String::new()
+            } else {
+                format!("; once it fits, link by hand: {}", by_hand.join(", "))
+            };
             notes.push(format!(
-                "`{file}` is {bytes} bytes, over its {limit}-byte limit: {count} routes were not added to it"
+                "`{file}` is {bytes} bytes, over its {limit}-byte limit: {count} routes were not added to it{by_hand}"
             ));
         }
         if !self.stubs.is_empty() {
@@ -650,18 +691,15 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
             Owner::Mention { doc, line } => {
                 match mention_on_line(repo_root, repo, doc, *line, orphan) {
                     Some(named) => {
-                        if gate.allows(doc, orphan, false) {
-                            rows.push(RouteInsertion {
-                                router: doc.clone(),
-                                target: orphan.clone(),
-                                anchor: None,
-                                question: String::new(),
-                                label: named.clone(),
-                                reason: format!("named in code at {doc}:{line}"),
-                                draft: true,
-                                summary: None,
-                                placement: Placement::InPlace { line: *line, named },
-                            });
+                        let row = RouteInsertion::in_place(
+                            doc,
+                            orphan,
+                            *line,
+                            named,
+                            format!("named in code at {doc}:{line}"),
+                        );
+                        if gate.allows(doc, orphan, &row.placement) {
+                            rows.push(row);
                         }
                         continue;
                     }
@@ -673,7 +711,9 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
         match owner {
             Owner::Router(router) => {
                 let partial = !orphan_set.contains(orphan.as_str());
-                if (!partial && has_edge(&router, orphan)) || !gate.allows(&router, orphan, true) {
+                if (!partial && has_edge(&router, orphan))
+                    || !gate.allows(&router, orphan, &Placement::Entry)
+                {
                     continue;
                 }
                 rows.push(RouteInsertion::entry(
@@ -739,7 +779,7 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
             };
             if has_edge(&router, child)
                 || !seen.insert((router.clone(), child.clone()))
-                || !gate.allows(&router, child, true)
+                || !gate.allows(&router, child, &Placement::Entry)
             {
                 continue;
             }
@@ -796,18 +836,38 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
         }
         needs_route = by_folder
             .into_iter()
-            .map(|(folder, documents)| NeedsRoute {
-                folder: folder.to_string(),
-                documents,
-                existing_indexes: search
-                    .existing_indexes(folder)
-                    .into_iter()
-                    .filter(|index| !index.is_empty())
-                    .map(str::to_string)
-                    .collect(),
+            .map(|(folder, documents)| {
+                let mut existing: BTreeSet<&str> =
+                    search.existing_indexes(folder).into_iter().collect();
+                // A page anywhere that already links or names the whole group is the one to route.
+                existing.extend(
+                    repo.edges
+                        .iter()
+                        .filter(|edge| documents.iter().all(|doc| has_edge(&edge.from, doc)))
+                        .map(|edge| edge.from.as_str()),
+                );
+                existing.extend(
+                    repo.folder_mentions
+                        .get(folder)
+                        .into_iter()
+                        .flatten()
+                        .map(String::as_str),
+                );
+                NeedsRoute {
+                    folder: folder.to_string(),
+                    existing_indexes: existing
+                        .into_iter()
+                        .filter(|index| !documents.iter().any(|doc| doc == index))
+                        .map(str::to_string)
+                        .collect(),
+                    documents,
+                }
             })
             .collect();
     }
+    let siblings = column_siblings(repo_root, repo, &rows, &mut gate);
+    rows.extend(siblings);
+    notes.extend(prose_only_indexes(repo, &bundle.compiled));
     notes.extend(gate.notes(opts.max_startup_bytes));
     distinguish_labels(&mut rows);
     rows.sort_by(|a, b| {
@@ -823,6 +883,103 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
         needs_route,
         notes,
     }
+}
+
+/// A table column that gets one link gets them all: the other code spans in it that name a document, which would
+/// otherwise stay plain because their documents are already reached some other way.
+fn column_siblings(
+    repo_root: &Path,
+    repo: &ParsedRepo,
+    rows: &[RouteInsertion],
+    gate: &mut Gate,
+) -> Vec<RouteInsertion> {
+    let mut seen: BTreeSet<(String, usize, String)> = BTreeSet::new();
+    let converted: Vec<(&str, usize, &str)> = rows
+        .iter()
+        .filter_map(|row| match &row.placement {
+            Placement::InPlace { line, named } => {
+                Some((row.router.as_str(), *line, named.as_str()))
+            }
+            Placement::Entry => None,
+        })
+        .collect();
+    seen.extend(
+        converted
+            .iter()
+            .map(|(file, line, named)| (file.to_string(), *line, named.to_string())),
+    );
+    let mut out = Vec::new();
+    for (file, line, named) in converted {
+        let Ok(text) = fs::read_to_string(repo_root.join(file)) else {
+            continue;
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        for (number, named) in format::column_spans(&lines, line, named) {
+            if !format::editable_line(&text, number)
+                || !seen.insert((file.to_string(), number, named.clone()))
+            {
+                continue;
+            }
+            let raw = lines[number - 1];
+            let target = inline_code_spans(raw)
+                .into_iter()
+                .filter(|&(start, end)| {
+                    raw[start..end].trim_matches(['`', ' ']) == named
+                        && !already_linked_span(raw, start, end)
+                })
+                .find_map(|(start, _)| {
+                    match code_span_targets(repo_root, &repo.docs, file, raw, start, &named)
+                        .as_slice()
+                    {
+                        [target] if target != file => Some(target.clone()),
+                        _ => None,
+                    }
+                });
+            if let Some(target) = target {
+                let row = RouteInsertion::in_place(
+                    file,
+                    &target,
+                    number,
+                    named,
+                    format!("same column as {file}:{line}"),
+                );
+                if gate.allows(file, &target, &row.placement) {
+                    out.push(row);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Folder indexes that startup reaches only through sentences in other documents. Coverage passes, so nothing is
+/// drafted, but no route says when to open them.
+fn prose_only_indexes(repo: &ParsedRepo, compiled: &CompiledGraph) -> Option<String> {
+    let hidden: Vec<&str> = repo
+        .docs
+        .keys()
+        .map(String::as_str)
+        .filter(|path| {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            path.contains('/')
+                && (name.eq_ignore_ascii_case("README.md") || name.eq_ignore_ascii_case("index.md"))
+                && lists_folder(repo, path)
+                && compiled
+                    .paths
+                    .get(*path)
+                    .is_some_and(|p| p.reachable && !p.strict_jit_reachable)
+                && !repo
+                    .edges
+                    .iter()
+                    .any(|e| e.from == repo.root_doc && e.to == *path)
+        })
+        .collect();
+    (!hidden.is_empty()).then(|| {
+        format!(
+            "no route names these folder indexes, which startup reaches only through prose links: {}; link from the startup file the ones a task should open first",
+            hidden.join(", ")
+        )
+    })
 }
 
 /// Extend startup visibility only for repositories that chose alternate entries as their coverage contract.
@@ -1202,7 +1359,7 @@ fn mirror_rows(
         }
         plan.extend(
             rows.into_iter()
-                .filter(|row| gate.allows(&row.router, &row.target, true)),
+                .filter(|row| gate.allows(&row.router, &row.target, &row.placement)),
         );
     }
     plan

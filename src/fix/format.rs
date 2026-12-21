@@ -145,6 +145,45 @@ fn split_cells(line: &str) -> Vec<String> {
     cells
 }
 
+/// The other code spans in the table column that holds the span `named` on `line`, as `(line, text)`. Nothing when
+/// that line is not a table row.
+pub(super) fn column_spans(lines: &[&str], line: usize, named: &str) -> Vec<(usize, String)> {
+    let at = line - 1;
+    let in_table = |i: usize| lines[i].trim_start().starts_with('|');
+    if !in_table(at) {
+        return Vec::new();
+    }
+    let spans_of = |cell: &str| -> Vec<String> {
+        inline_code_spans(cell)
+            .into_iter()
+            .map(|(start, end)| cell[start..end].trim_matches(['`', ' ']).to_string())
+            .collect()
+    };
+    let Some(column) = split_cells(lines[at])
+        .iter()
+        .position(|cell| spans_of(cell).iter().any(|span| span == named))
+    else {
+        return Vec::new();
+    };
+    let first = (0..at)
+        .rev()
+        .take_while(|&i| in_table(i))
+        .last()
+        .unwrap_or(at);
+    (first..lines.len())
+        .take_while(|&i| in_table(i))
+        .filter(|&i| i != at)
+        .flat_map(|i| {
+            split_cells(lines[i])
+                .get(column)
+                .map(|cell| spans_of(cell))
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |span| (i + 1, span))
+        })
+        .collect()
+}
+
 /// Local link targets of a line, without anchors, as written.
 fn link_targets(line: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -261,8 +300,24 @@ struct Container {
     kind: Kind,
     /// Last line of the table or list, inclusive.
     end: usize,
-    /// Folder of each linked row.
+    /// Folder of each document a row links.
     folders: Vec<String>,
+    /// A table with a header and no rows yet.
+    empty: bool,
+    /// The section `fix` itself opens for rows that fit nowhere else.
+    own_section: bool,
+}
+
+const NEW_SECTION: &str = "## More routes";
+
+/// Whether the last text before `start` is the heading of the section `fix` opens.
+fn under_new_section(lines: &[&str], start: usize) -> bool {
+    lines[..start]
+        .iter()
+        .rev()
+        .map(|line| line.trim())
+        .find(|line| !line.is_empty())
+        == Some(NEW_SECTION)
 }
 
 fn top_bullet(line: &str) -> Option<(char, &str)> {
@@ -342,7 +397,8 @@ fn navigation_list_context(lines: &[&str]) -> bool {
         words.any(|word| {
             matches!(
                 word,
-                "docs"
+                "contents"
+                    | "docs"
                     | "documentation"
                     | "guides"
                     | "index"
@@ -372,9 +428,14 @@ fn is_navigation_list(items: &[&str], before: &[&str]) -> bool {
 }
 
 fn find_containers(lines: &[&str], skip: &[bool], router_dir: &str) -> Vec<Container> {
+    // Links to code or assets say nothing about where documents are listed.
     let folders_of = |text: &str| -> Vec<String> {
         link_targets(text)
             .iter()
+            .filter(|target| {
+                let lower = target.to_ascii_lowercase();
+                lower.ends_with(".md") || lower.ends_with(".mdx") || lower.ends_with('/')
+            })
             .filter_map(|target| resolve(router_dir, target))
             .map(|path| folder_of(&path).to_string())
             .collect()
@@ -412,6 +473,8 @@ fn find_containers(lines: &[&str], skip: &[bool], router_dir: &str) -> Vec<Conta
                 },
                 end,
                 folders,
+                empty: end == index + 1,
+                own_section: under_new_section(lines, index),
             });
             index = end + 1;
             continue;
@@ -447,6 +510,8 @@ fn find_containers(lines: &[&str], skip: &[bool], router_dir: &str) -> Vec<Conta
                     kind: Kind::List(list_style(&items, bullet)),
                     end,
                     folders,
+                    empty: false,
+                    own_section: under_new_section(lines, index),
                 });
             }
             index = end + 1;
@@ -474,8 +539,9 @@ fn closeness(container: &Container, target_folder: &str) -> (usize, usize) {
 }
 
 /// The container to write `insertion` into, or None for a new section. Related rows share the
-/// target's folder or a folder path deeper than the router's own. An empty route table is an
-/// explicit invitation. A filled but unrelated container is not.
+/// target's folder or a folder path deeper than the router's own. With none related, the file's one
+/// route table or navigation list takes the row, as does the section `fix` opened earlier. A file
+/// with several has no way to choose between them, and a table that links no document is not one.
 fn choose_container(
     containers: &[Container],
     router_dir: &str,
@@ -490,11 +556,26 @@ fn choose_container(
         .max();
     match best {
         Some(((same, shared), std::cmp::Reverse(i))) if same > 0 || shared > floor => Some(i),
-        _ if matches!(containers, [Container { kind: Kind::Table { .. }, folders, .. }] if folders.is_empty()) => {
-            Some(0)
+        _ => {
+            let usable: Vec<usize> = (0..containers.len())
+                .filter(|&i| containers[i].empty || !containers[i].folders.is_empty())
+                .collect();
+            match usable.as_slice() {
+                [only] => Some(*only),
+                _ => usable.into_iter().find(|&i| containers[i].own_section),
+            }
         }
-        _ => None,
     }
+}
+
+/// Whether a table in the file is padded to common column widths, as a formatter leaves it.
+fn pads_tables(lines: &[&str], skip: &[bool]) -> bool {
+    lines.windows(2).zip(skip).any(|(pair, &skipped)| {
+        !skipped
+            && pair[0].contains('|')
+            && is_table_separator(pair[1].trim_start())
+            && display_width(pair[0].trim_end()) == display_width(pair[1].trim_end())
+    })
 }
 
 fn is_description_header(header: &str) -> bool {
@@ -737,7 +818,7 @@ pub(super) fn insert_rows(original: &str, router: &str, rows: &[&RouteInsertion]
         if out.last().is_some_and(|l| !l.trim().is_empty()) || unclosed.is_none() {
             out.push(String::new());
         }
-        out.push("## More routes".to_string());
+        out.push(NEW_SECTION.to_string());
         out.push(String::new());
         let lists_only =
             !containers.is_empty() && containers.iter().all(|c| matches!(c.kind, Kind::List(_)));
@@ -747,6 +828,10 @@ pub(super) fn insert_rows(original: &str, router: &str, rows: &[&RouteInsertion]
                 separator: ": ".to_string(),
             };
             out.extend(fresh.iter().map(|row| list_entry(&style, row)));
+        } else if pads_tables(&lines, &skip) {
+            // Header and separator of equal width, so the table is read as padded and built that way.
+            let empty = ["| Question | Read first |", "| -------- | ---------- |"];
+            out.extend(table_edit(&empty, 0, 1, (0, 1), &fresh).1);
         } else {
             out.push("| Question | Read first |".to_string());
             out.push("| --- | --- |".to_string());

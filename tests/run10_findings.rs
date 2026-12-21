@@ -1,0 +1,417 @@
+//! Defects seen in a targeted run on ten repositories, each reduced to a small Git checkout and run through the binary.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Repo(PathBuf);
+
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Repo {
+    fn new(files: &[(&str, &str)]) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let repo = Repo(std::env::temp_dir().join(format!(
+            "jit-run10-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::create_dir_all(&repo.0).unwrap();
+        repo.git(&["init", "-q"]);
+        for (path, text) in files {
+            let path = repo.0.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        repo.git(&["add", "-A", "--force"]);
+        repo
+    }
+
+    fn read(&self, path: &str) -> String {
+        fs::read_to_string(self.0.join(path)).unwrap()
+    }
+
+    fn git(&self, args: &[&str]) {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgsign=false", "-C"])
+            .arg(&self.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", text(&out));
+    }
+
+    fn run(&self, args: &[&str]) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_jit-doc-tree"))
+            .args(args)
+            .arg("--repo")
+            .arg(&self.0)
+            .output()
+            .unwrap();
+        text(&out)
+    }
+}
+
+fn text(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+// ---- entry points ----
+
+#[test]
+fn a_folder_readme_that_lists_nothing_in_its_folder_is_not_an_entry() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n"),
+        (
+            "test/README.md",
+            "# Test\n\nSee the [hub](../hub/all.md).\n",
+        ),
+        ("lone/README.md", "# Lone\n"),
+        ("hub/all.md", "# All\n"),
+        ("docs/README.md", "# Docs\n\n- [One](one.md)\n"),
+        ("docs/one.md", "# One\n"),
+    ]);
+    let out = repo.run(&["validate"]);
+    assert!(
+        out.contains("2 from another entry, 0 intentionally local, 3 with no known route"),
+        "{out}"
+    );
+}
+
+#[test]
+fn validate_says_which_other_entries_its_docs_count_includes() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n"),
+        ("sub/AGENTS.md", "# Sub\n\n[Guide](guide.md)\n"),
+        ("sub/guide.md", "# Guide\n"),
+    ]);
+    let out = repo.run(&["validate"]);
+    assert!(out.contains("docs=3/3"), "{out}");
+    assert!(
+        out.contains("2 of those from another entry count in `docs=`"),
+        "{out}"
+    );
+}
+
+#[test]
+fn an_unguarded_route_does_not_claim_to_be_loaded_at_startup() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n"),
+        ("README.md", "# R\n\n- [One](docs/one.md)\n"),
+        ("docs/one.md", "# One\n"),
+    ]);
+    let json = repo.0.join("report.json");
+    repo.run(&["report", "--out-json", json.to_str().unwrap()]);
+    assert!(
+        !repo
+            .read("report.json")
+            .contains("Always loaded at startup")
+    );
+}
+
+#[test]
+fn a_mention_of_an_excluded_file_is_not_unresolved_and_a_suffix_match_is_offered() {
+    let repo = Repo::new(&[
+        (
+            ".jit-doc-tree.toml",
+            "exclude_prefixes = [\"CHANGELOG.md\"]\n",
+        ),
+        ("AGENTS.md", "# A\n\n[Skill](skills/a/SKILL.md)\n"),
+        ("CHANGELOG.md", "# Changes\n"),
+        (
+            "skills/a/SKILL.md",
+            "# S\n\nRecords go in `CHANGELOG.md`, and see `docs/primer.md`.\n",
+        ),
+        ("antt/docs/primer.md", "# Primer\n"),
+    ]);
+    let json = repo.0.join("report.json");
+    repo.run(&["report", "--out-json", json.to_str().unwrap()]);
+    let report = repo.read("report.json");
+    assert!(
+        !report.contains("\"reference\": \"CHANGELOG.md\""),
+        "{report}"
+    );
+    assert!(
+        report.contains(
+            "\"reference\": \"docs/primer.md\", \"candidates\": [\"antt/docs/primer.md\"]"
+        ),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_github_skill_is_loaded_by_the_client() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n"),
+        (
+            ".github/skills/pr/SKILL.md",
+            "---\nname: pr\ndescription: review\n---\n# PR\n",
+        ),
+    ]);
+    let out = repo.run(&["validate"]);
+    assert!(out.contains("validate: PASS"), "{out}");
+}
+
+// ---- owners ----
+
+#[test]
+fn a_leaf_readme_is_not_routed_from_the_startup_file() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n"),
+        ("packages/one/README.md", "# One\n"),
+        ("packages/two/README.md", "# Two\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(!out.contains("AGENTS.md: |"), "{out}");
+    assert!(out.contains("needs a domain route: packages/one"), "{out}");
+}
+
+#[test]
+fn a_table_cell_that_names_a_folder_in_one_word_is_linked() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Examples](examples/README.md)\n"),
+        (
+            "examples/README.md",
+            "# Examples\n\n| Folder | What |\n| --- | --- |\n| `doom` | a game |\n\nRun `doom` to play.\n",
+        ),
+        ("examples/doom/README.md", "# Doom\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(
+        out.contains("examples/README.md:5: DRAFT(jit): link `doom` to doom/README.md in place"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_nested_instruction_file_takes_its_folders_readme() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n"),
+        ("site/AGENTS.md", "# Site\n"),
+        ("site/package.json", "{}\n"),
+        (
+            "site/README.md",
+            "# Site readme\n\n[Contributing](CONTRIBUTING.md)\n",
+        ),
+        ("site/CONTRIBUTING.md", "# Contributing\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(out.contains("site/AGENTS.md: |"), "{out}");
+    assert!(!out.contains("public README"), "{out}");
+}
+
+#[test]
+fn a_hub_that_names_a_folder_owns_it() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Eng](eng/AGENTS.md)\n"),
+        ("eng/AGENTS.md", "# Eng\n\nDecisions live in `adr/`.\n"),
+        ("eng/adr/0001.md", "# Use it\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(out.contains("eng/AGENTS.md: |"), "{out}");
+    assert!(!out.contains("needs a domain route"), "{out}");
+}
+
+#[test]
+fn a_page_that_links_a_whole_group_is_named_for_it() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n"),
+        (
+            "docs/slow.md",
+            "# Slow\n\n- [A](slow/a.md)\n- [B](slow/b.md)\n",
+        ),
+        ("docs/slow/a.md", "# A\n"),
+        ("docs/slow/b.md", "# B\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(
+        out.contains(
+            "needs a route through an existing index: docs/slow (2 documents); check docs/slow.md"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_folder_index_reached_only_through_prose_is_reported() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Modules](MODULES.md)\n"),
+        ("MODULES.md", "# M\n\nRead the [handbook](dev/README.md).\n"),
+        ("dev/README.md", "# Handbook\n\n[Guide](guide.md)\n"),
+        ("dev/guide.md", "# Guide\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(out.contains("no route names these folder indexes"), "{out}");
+    assert!(out.contains("dev/README.md"), "{out}");
+}
+
+// ---- where a row is written ----
+
+#[test]
+fn a_filled_table_of_build_targets_is_not_written_to() {
+    let table =
+        "| Target | Directory | Built on |\n| --- | --- | --- |\n| `mac` | `src/mac` | AppKit |\n";
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[App](app/README.md)\n"),
+        ("app/README.md", &format!("# App\n\n{table}")),
+        ("app/lost.md", "# Lost\n"),
+    ]);
+    repo.run(&["fix", "--apply"]);
+    let text = repo.read("app/README.md");
+    assert!(text.contains(table), "{text}");
+    assert!(text.contains("## More routes"), "{text}");
+}
+
+#[test]
+fn a_files_only_route_table_takes_rows_from_other_folders() {
+    let repo = Repo::new(&[
+        (
+            "AGENTS.md",
+            "# A\n\n| Task     | Read                 |\n| -------- | -------------------- |\n| Release? | [Release](docs/r.md) |\n",
+        ),
+        ("docs/r.md", "# R\n"),
+        ("flows.md", "# Flows\n"),
+    ]);
+    repo.run(&["fix", "--apply"]);
+    let text = repo.read("AGENTS.md");
+    assert!(!text.contains("More routes"), "{text}");
+    assert!(text.contains("[Flows](flows.md)"), "{text}");
+}
+
+#[test]
+fn a_contents_list_takes_new_entries() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Docs](docs/README.md)\n"),
+        ("docs/README.md", "# Docs\n\n## Contents\n\n- [A](a.md)\n"),
+        ("docs/a.md", "# A\n"),
+        ("docs/b.md", "# B\n"),
+    ]);
+    repo.run(&["fix", "--apply"]);
+    let text = repo.read("docs/README.md");
+    assert!(!text.contains("More routes"), "{text}");
+    assert!(text.contains("](b.md)"), "{text}");
+}
+
+#[test]
+fn a_new_section_beside_aligned_tables_is_aligned() {
+    let repo = Repo::new(&[
+        (
+            "AGENTS.md",
+            "# A\n\n| Task     | Read                 |\n| -------- | -------------------- |\n| Release? | [Release](docs/r.md) |\n\n| Task  | Read              |\n| ----- | ----------------- |\n| Ship? | [Ship](ops/s.md) |\n",
+        ),
+        ("docs/r.md", "# R\n"),
+        ("ops/s.md", "# S\n"),
+        ("flows.md", "# Flows\n"),
+    ]);
+    repo.run(&["fix", "--apply"]);
+    let text = repo.read("AGENTS.md");
+    let section: Vec<&str> = text
+        .split("## More routes")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .filter(|line| line.starts_with('|'))
+        .collect();
+    assert!(
+        section.iter().all(|line| line.len() == section[0].len()),
+        "{text}"
+    );
+}
+
+// ---- in-place conversions ----
+
+#[test]
+fn a_file_span_is_preferred_to_a_folder_span_and_validate_cites_the_same_line() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Sub](sub/AGENTS.md)\n"),
+        (
+            "sub/AGENTS.md",
+            "# Sub\n\n- Read `guide/index.md` first.\n- Notes under `guide/` are old.\n",
+        ),
+        ("sub/guide/index.md", "# Guide\n"),
+    ]);
+    let fix = repo.run(&["fix"]);
+    assert!(fix.contains("sub/AGENTS.md:3:"), "{fix}");
+    let validate = repo.run(&["validate"]);
+    assert!(
+        validate.contains("named in code at sub/AGENTS.md:3"),
+        "{validate}"
+    );
+}
+
+#[test]
+fn a_folder_named_in_prose_is_a_scope_not_a_link() {
+    let repo = Repo::new(&[
+        (
+            "AGENTS.md",
+            "# A\n\nThe code in `workers/` is under another licence.\n",
+        ),
+        ("workers/README.md", "# Workers\n\n[One](one.md)\n"),
+        ("workers/one.md", "# One\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(!out.contains("link `workers/`"), "{out}");
+}
+
+#[test]
+fn a_linked_column_is_linked_to_its_end() {
+    let repo = Repo::new(&[
+        (
+            "AGENTS.md",
+            "# A\n\n[Docs](docs/README.md)\n[Seen](docs/seen.md)\n",
+        ),
+        (
+            "docs/README.md",
+            "# Docs\n\n| Question | Read |\n| --- | --- |\n| Lost? | `lost.md` |\n| Seen? | `seen.md` |\n",
+        ),
+        ("docs/lost.md", "# Lost\n"),
+        ("docs/seen.md", "# Seen\n"),
+    ]);
+    repo.run(&["fix", "--apply"]);
+    let text = repo.read("docs/README.md");
+    assert!(text.contains("[`lost.md`](lost.md)"), "{text}");
+    assert!(text.contains("[`seen.md`](seen.md)"), "{text}");
+}
+
+#[test]
+fn a_refused_conversion_names_the_line_to_edit_by_hand() {
+    let long = "x".repeat(25_000);
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Sub](sub/AGENTS.md)\n"),
+        (
+            "sub/AGENTS.md",
+            &format!("# Sub\n\nRead `guide.md`.\n\n{long}\n"),
+        ),
+        ("sub/guide.md", "# Guide\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(out.contains("sub/AGENTS.md:3 `guide.md`"), "{out}");
+}
+
+// ---- drafted questions ----
+
+#[test]
+fn a_question_is_not_taken_from_a_list_item_or_a_later_heading() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n"),
+        ("template.md", "## Related\n\n- fixes #issue-number\n"),
+        (
+            "docker.md",
+            "## Images\n\nBuild the images with the script.\n\n# License\n",
+        ),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(!out.contains("fixes #issue-number"), "{out}");
+    assert!(!out.contains("License"), "{out}");
+    assert!(out.contains("Build the images"), "{out}");
+}
