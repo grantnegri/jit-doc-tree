@@ -86,8 +86,16 @@ fn opens(text: &str, tail: &str, doc: &str) -> bool {
     for literal in literals(tail) {
         // A directory held in a variable comes before the literal that follows the variable.
         let offset = literal.as_ptr() as usize - tail.as_ptr() as usize;
-        for name in identifiers(&tail[at..offset.saturating_sub(1)]) {
-            segments.extend(assigned(text, name).map(pieces).unwrap_or_default());
+        let gap = &tail[at..offset.saturating_sub(1)];
+        for name in identifiers(gap) {
+            match assigned(text, name) {
+                Some(value) => segments.extend(pieces(value)),
+                // `join(modes, dir, "README.md")` reads a file one level further down.
+                None if !segments.is_empty() && gap.contains(&format!("{name},")) => {
+                    segments.push("?".to_string())
+                }
+                None => {}
+            }
         }
         at = offset + literal.len() + 1;
         segments.extend(pieces(&tail[offset - 1..at]));
@@ -190,6 +198,9 @@ mod tests {
         let catalog = "const MODES = join(ROOT, 'modes');\nconst README = readFileSync(join(MODES, 'README.md'), 'utf-8');\n";
         assert_eq!(reading_line(catalog, "modes/README.md"), Some(2));
         assert_eq!(reading_line(catalog, "docs/README.md"), None);
+        let nested =
+            "const MODES = join(ROOT, 'modes');\nreadFileSync(join(MODES, dir, 'README.md'));\n";
+        assert_eq!(reading_line(nested, "modes/README.md"), None);
         let listed =
             "CASES = [(\"skills/pdf/SKILL.md\", 1)]\ntext = (REPO_ROOT / case).read_text()\n";
         assert_eq!(reading_line(listed, "skills/pdf/SKILL.md"), Some(1));
