@@ -969,3 +969,46 @@ fn anchors_into_pages_the_site_checks_are_left_to_the_site() {
     assert!(out.contains("active_dead_anchors=1"), "{out}");
     assert!(out.contains("Note: 2 anchors were not found"), "{out}");
 }
+
+#[test]
+fn a_startup_file_takes_only_the_rows_that_fit_its_limit() {
+    // About 100 bytes of room: one link and its marker fit, six do not.
+    let names = ["a.md", "b.md", "c.md", "d.md", "e.md", "f.md"];
+    let mentions: String = names.map(|name| format!("Read `{name}`.\n")).concat();
+    let filler = "x".repeat(23_900 - mentions.len() - 6);
+    let agents = format!("# A\n\n{filler}\n{mentions}");
+    let mut files = vec![("AGENTS.md", agents.as_str())];
+    files.extend(names.map(|name| (name, "# Page\n")));
+    let repo = Repo::new(&files);
+    let out = repo.run(&["fix", "--apply"]);
+    assert!(!out.contains("rolled back"), "{out}");
+    let written = repo.read("AGENTS.md");
+    assert!(
+        written.len() <= 24_000 && written.contains("](a.md)"),
+        "{out}"
+    );
+    assert!(out.contains("every route would not fit"), "{out}");
+}
+
+#[test]
+fn a_vitepress_home_page_is_left_out_and_the_rest_is_written() {
+    let repo = Repo::new(&[
+        (
+            "AGENTS.md",
+            "# A\n\n[Home](docs/index.md)\n[Guides](guides/README.md)\n",
+        ),
+        (
+            "docs/index.md",
+            "---\nlayout: home\n---\n\nSee `page.md`.\n",
+        ),
+        ("docs/page.md", "# Page\n"),
+        ("guides/README.md", "# Guides\n\nSigning is in `sign.md`.\n"),
+        ("guides/sign.md", "# Sign\n"),
+    ]);
+    let out = repo.run(&["fix", "--apply"]);
+    assert!(out.contains("VitePress home page"), "{out}");
+    assert!(
+        repo.read("guides/README.md").contains("](sign.md)"),
+        "{out}"
+    );
+}

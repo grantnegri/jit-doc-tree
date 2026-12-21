@@ -89,6 +89,7 @@ pub(super) struct Gate<'a> {
     oversized: BTreeMap<String, (usize, BTreeSet<String>)>,
     stubs: Vec<String>,
     public_readmes: Vec<String>,
+    home_pages: BTreeSet<String>,
 }
 
 impl<'a> Gate<'a> {
@@ -104,6 +105,7 @@ impl<'a> Gate<'a> {
             oversized: BTreeMap::new(),
             stubs: Vec::new(),
             public_readmes: Vec::new(),
+            home_pages: BTreeSet::new(),
         }
     }
 
@@ -114,6 +116,11 @@ impl<'a> Gate<'a> {
 
     /// Whether `file` may take a route (or link) for `target`.
     pub(super) fn allows(&mut self, file: &str, target: &str, placement: &Placement) -> bool {
+        if fs::read_to_string(self.repo_root.join(file)).is_ok_and(|text| is_vitepress_home(&text))
+        {
+            self.home_pages.insert(file.to_string());
+            return false;
+        }
         if !self.is_startup(file) {
             return true;
         }
@@ -150,14 +157,69 @@ impl<'a> Gate<'a> {
         true
     }
 
+    /// `rows` without those that would take an instruction file over its limit. Links made in place are kept first,
+    /// since each replaces a mention the file already pays for.
+    pub(super) fn fit(&mut self, rows: Vec<RouteInsertion>) -> Vec<RouteInsertion> {
+        let mut refused = vec![false; rows.len()];
+        let routers: BTreeSet<&str> = rows.iter().map(|row| row.router.as_str()).collect();
+        for file in routers {
+            if !self.is_startup(file) {
+                continue;
+            }
+            let Ok(original) = fs::read_to_string(self.repo_root.join(file)) else {
+                continue;
+            };
+            let mut order: Vec<usize> = (0..rows.len())
+                .filter(|&i| rows[i].router == file)
+                .collect();
+            order.sort_by_key(|&i| rows[i].placement == Placement::Entry);
+            let mut kept: Vec<&RouteInsertion> = Vec::new();
+            for i in order {
+                kept.push(&rows[i]);
+                if edited(&original, file, &kept).len() > self.opts.max_startup_bytes {
+                    kept.pop();
+                    refused[i] = true;
+                    let target = match &rows[i].placement {
+                        Placement::InPlace { line, named } => format!("{file}:{line} `{named}`"),
+                        Placement::Entry => rows[i].target.clone(),
+                    };
+                    self.oversized
+                        .entry(file.to_string())
+                        .or_insert((original.len(), BTreeSet::new()))
+                        .1
+                        .insert(target);
+                }
+            }
+        }
+        rows.into_iter()
+            .zip(refused)
+            .filter_map(|(row, refused)| (!refused).then_some(row))
+            .collect()
+    }
+
     pub(super) fn notes(&self, limit: usize) -> Vec<String> {
         let mut notes = Vec::new();
         for (file, (bytes, refused)) in &self.oversized {
+            let size = if *bytes > limit {
+                format!("is {bytes} bytes, over its {limit}-byte limit")
+            } else {
+                format!("is {bytes} bytes of its {limit}-byte limit, and every route would not fit")
+            };
             notes.push(format!(
-                "`{file}` is {bytes} bytes, over its {limit}-byte limit: {} route{} not added to it; once it fits, add by hand: {}",
+                "`{file}` {size}: {} route{} not added to it; once it fits, add by hand: {}",
                 refused.len(),
                 if refused.len() == 1 { " was" } else { "s were" },
                 refused.iter().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !self.home_pages.is_empty() {
+            notes.push(format!(
+                "not edited, because each is a VitePress home page (`layout: home`): {}",
+                self.home_pages
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
         if !self.stubs.is_empty() {

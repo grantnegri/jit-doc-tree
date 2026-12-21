@@ -565,7 +565,6 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
             hidden.join(", ")
         ));
     }
-    notes.extend(gate.notes(opts.max_startup_bytes));
     distinguish_labels(&mut rows);
     rows.sort_by(|a, b| {
         (&a.router, &a.target, &a.anchor, &a.placement_line()).cmp(&(
@@ -588,6 +587,8 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
             }
         });
     }
+    let rows = gate.fit(rows);
+    notes.extend(gate.notes(opts.max_startup_bytes));
     FixPlan {
         rows,
         unplaced,
@@ -762,6 +763,27 @@ fn encode_path(path: &str) -> String {
     out
 }
 
+/// `original`, the text of `file`, with `rows` written into it.
+fn edited(original: &str, file: &str, rows: &[&RouteInsertion]) -> String {
+    let mut text = original.to_string();
+    let mut entries: Vec<&RouteInsertion> = Vec::new();
+    for row in rows {
+        match &row.placement {
+            Placement::InPlace { line, named } => {
+                if let Some(linked) = link_in_place(&text, *line, named, &row.link_target()) {
+                    text = linked;
+                }
+            }
+            Placement::Entry => entries.push(row),
+        }
+    }
+    text = realign_tables(original, &text);
+    if !entries.is_empty() {
+        text = insert_rows(&text, file, &entries);
+    }
+    text
+}
+
 pub fn apply_fixes(
     repo_root: &Path,
     plan: &[RouteInsertion],
@@ -787,23 +809,8 @@ pub fn apply_fixes(
             }
         };
         let mut text = original.clone().unwrap_or_else(|| new_index(file));
-        let mut entries: Vec<&RouteInsertion> = Vec::new();
-        for row in plan.iter().filter(|p| p.router == file) {
-            match &row.placement {
-                Placement::InPlace { line, named } => {
-                    if let Some(linked) = link_in_place(&text, *line, named, &row.link_target()) {
-                        text = linked;
-                    }
-                }
-                Placement::Entry => entries.push(row),
-            }
-        }
-        if let Some(before) = &original {
-            text = realign_tables(before, &text);
-        }
-        if !entries.is_empty() {
-            text = insert_rows(&text, file, &entries);
-        }
+        let rows: Vec<&RouteInsertion> = plan.iter().filter(|p| p.router == file).collect();
+        text = edited(&text, file, &rows);
         let created = original.is_none();
         originals.push((path.clone(), original));
         if let Err(e) = fs::write(&path, &text) {
