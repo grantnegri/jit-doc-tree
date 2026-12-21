@@ -3,22 +3,6 @@
 use super::target::body_after_frontmatter;
 use super::*;
 
-/// Whether the file is named for a date, `2026-11-03.md` or `tier-audit-2026-09-15.md`: a record of one day, which a
-/// task opens by looking through the series rather than through a row of its own.
-pub(super) fn is_dated_record(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
-    let is_date = |text: &[u8]| {
-        text.len() == 10
-            && text.iter().enumerate().all(|(i, b)| match i {
-                4 | 7 => *b == b'-',
-                _ => b.is_ascii_digit(),
-            })
-    };
-    let bytes = stem.as_bytes();
-    bytes.len() >= 10 && (is_date(&bytes[..10]) || is_date(&bytes[bytes.len() - 10..]))
-}
-
 /// A document that only points at another one: a few lines saying it moved, or to read the other file.
 pub(super) fn is_redirect_stub(text: &str) -> bool {
     let prose: Vec<&str> = body_after_frontmatter(text)

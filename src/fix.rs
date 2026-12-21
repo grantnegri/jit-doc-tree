@@ -33,16 +33,18 @@ mod publish;
 mod reach;
 mod readers;
 mod report;
+mod routeless;
 mod target;
 
 use format::{escape_cell, insert_rows, link_in_place, realign_tables};
-use gate::{Gate, is_dated_record};
+use gate::Gate;
 use indexes::{compact_startup_sections, mirror_rows, new_index};
 use needs::needs_routes;
 use owner::folder_of;
 pub use owner::{Owner, OwnerSearch, bypass_router, owners_for};
 use reach::{coverage_paths, drop_unseen, prioritize_branches, usable};
 pub use report::{Rendered, drafted_lines, drafted_rows, render_outcome};
+use routeless::routeless;
 use target::{Drafted, drafted, frontmatter_lines};
 
 /// Not `index.md` or `README.md`: documentation sites and package registries publish those names.
@@ -450,7 +452,15 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
     let mut gate = Gate::new(repo_root, bundle, opts);
     let mut rows: Vec<RouteInsertion> = Vec::new();
     let mut unowned: Vec<&str> = Vec::new();
-    let mut records: Vec<&str> = Vec::new();
+    let (set_aside, routeless_notes) = if opts.folder_indexes {
+        Default::default()
+    } else {
+        routeless(
+            repo_root,
+            &orphans,
+            &repo.docs.keys().map(String::as_str).collect(),
+        )
+    };
 
     for (orphan, owner) in &owners {
         let owner = match owner {
@@ -474,12 +484,8 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
             }
             other => other.clone(),
         };
-        if !opts.folder_indexes
-            && is_dated_record(orphan)
-            && orphan_set.contains(orphan.as_str())
-            && !matches!(owner, Owner::Mention { .. })
-        {
-            records.push(orphan);
+        // A document that already names one of these still gets its link: that adds no row.
+        if set_aside.contains(orphan.as_str()) && !matches!(owner, Owner::Mention { .. }) {
             continue;
         }
         match owner {
@@ -527,15 +533,9 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
     } else {
         let (covered, route_notes) = prioritize_branches(repo, compiled.clone(), &mut rows);
         notes.extend(route_notes);
-        records.retain(|record| !covered.contains(*record));
         needs_route = needs_routes(repo, &search, &unowned, &covered);
     }
-    if !records.is_empty() {
-        notes.push(format!(
-            "not drafted, because each is a record named for its date: {}; route the folder that holds them, or mark them `jit-unrouted`",
-            records.join(", ")
-        ));
-    }
+    notes.extend(routeless_notes);
     let siblings = column_siblings(repo_root, repo, &rows, &mut gate);
     rows.extend(siblings);
     // An index that readers meet only in passing gets a startup row when its author declared it a hub, or when the

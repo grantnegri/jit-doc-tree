@@ -1056,3 +1056,35 @@ fn neither_a_bare_shared_name_nor_a_folder_named_elsewhere_is_a_hint() {
     assert!(!out.contains("check theory.md"), "{out}");
     assert!(!out.contains("check skills/arch/SKILL.md"), "{out}");
 }
+
+#[test]
+fn translations_copies_fixtures_and_legal_texts_are_named_not_drafted() {
+    let table = "# Docs\n\n| Question | Read first |\n| --- | --- |\n";
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Docs](docs/README.md)\n"),
+        ("docs/README.md", table),
+        ("docs/guide.md", "# Guide\n"),
+        ("docs/ja/guide.md", "# ガイド\n"),
+        ("docs/again.md", "# Again\n\nThe same text.\n"),
+        ("docs/twice/again.md", "# Again\n\nThe same text.\n"),
+        ("docs/fixtures/input.md", "# Input\n"),
+        ("docs/LICENSE.md", "# License\n"),
+        ("docs/2.4.0.md", "# Release\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    for drafted in ["](guide.md)", "](again.md)"] {
+        assert!(out.contains(drafted), "{drafted}: {out}");
+    }
+    for (kind, path) in [
+        ("translation", "docs/ja/guide.md"),
+        ("copy of another document", "docs/twice/again.md"),
+        ("test fixture", "docs/fixtures/input.md"),
+        ("legal text", "docs/LICENSE.md"),
+        ("record named for its date or release", "docs/2.4.0.md"),
+    ] {
+        assert!(
+            out.contains(&format!("is a {kind}: {path};")),
+            "{kind}: {out}"
+        );
+    }
+}
