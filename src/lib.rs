@@ -13,6 +13,7 @@ pub mod parser;
 pub mod reduce;
 pub mod render;
 pub mod tokens;
+mod unicode_tables;
 
 use std::path::{Path, PathBuf};
 

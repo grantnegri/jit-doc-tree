@@ -1,7 +1,9 @@
 //! Deterministic token estimator and Markdown section/anchor analyzer.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
+
+use crate::unicode_tables::{CONNECTORS, MARKS, OTHER_NUMBERS};
 
 /// The `head9` read mode exposes the first nine source lines.
 pub const OVERVIEW_LINE_BUDGET: usize = 9;
@@ -101,67 +103,19 @@ pub fn strip_md_links_and_code(s: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn is_unicode_mark(ch: char) -> bool {
+fn in_table(ch: char, table: &[(u32, u32)]) -> bool {
     let cp = ch as u32;
-    matches!(
-        cp,
-        0x0300..=0x036F // Combining Diacritical Marks
-        | 0x0591..=0x05BD
-        | 0x05BF
-        | 0x05C1..=0x05C2
-        | 0x05C4..=0x05C5
-        | 0x05C7
-        | 0x0610..=0x061A
-        | 0x064B..=0x065F
-        | 0x0670
-        | 0x06D6..=0x06DC
-        | 0x06DF..=0x06E4
-        | 0x06E7..=0x06E8
-        | 0x06EA..=0x06ED
-        | 0x0900..=0x0903 // Devanagari signs
-        | 0x093A..=0x093C
-        | 0x093E..=0x094F
-        | 0x0951..=0x0957
-        | 0x0962..=0x0963
-        | 0x0981..=0x0983 // Bengali signs
-        | 0x09BC
-        | 0x09BE..=0x09C4
-        | 0x09C7..=0x09C8
-        | 0x09CB..=0x09CD
-        | 0x09D7
-        | 0x09E2..=0x09E3
-        | 0x0A01..=0x0A03 // Gurmukhi/Gujarati/Oriya/Tamil/Telugu/Kannada/Malayalam marks
-        | 0x0A3C..=0x0A4D
-        | 0x0A70..=0x0A71
-        | 0x0A81..=0x0A83
-        | 0x0ABC..=0x0ACD
-        | 0x0AE2..=0x0AE3
-        | 0x0B01..=0x0B03
-        | 0x0B3C..=0x0B4D
-        | 0x0B82
-        | 0x0BBE..=0x0BCD
-        | 0x0BD7
-        | 0x0C00..=0x0C04
-        | 0x0C3E..=0x0C56
-        | 0x0C62..=0x0C63
-        | 0x0C81..=0x0C83
-        | 0x0CBC..=0x0CD6
-        | 0x0CE2..=0x0CE3
-        | 0x0D00..=0x0D03
-        | 0x0D3E..=0x0D4D
-        | 0x0D57
-        | 0x0D62..=0x0D63
-        | 0x0E31 // Thai marks
-        | 0x0E34..=0x0E3A
-        | 0x0E47..=0x0E4E
-        | 0x0EB1 // Lao marks
-        | 0x0EB4..=0x0EBC
-        | 0x0EC8..=0x0ECD
-        | 0x1AB0..=0x1AFF
-        | 0x1DC0..=0x1DFF
-        | 0x20D0..=0x20FF
-        | 0xFE20..=0xFE2F
-    )
+    table
+        .binary_search_by(|&(first, last)| {
+            if last < cp {
+                std::cmp::Ordering::Less
+            } else if first > cp {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
 }
 
 fn decode_html_entity(entity: &str) -> Option<char> {
@@ -177,7 +131,7 @@ fn decode_html_entity(entity: &str) -> Option<char> {
         return char::from_u32(code);
     }
     match entity {
-        "nbsp" => Some(' '),
+        "nbsp" => Some('\u{a0}'),
         "amp" => Some('&'),
         "lt" => Some('<'),
         "gt" => Some('>'),
@@ -185,46 +139,6 @@ fn decode_html_entity(entity: &str) -> Option<char> {
         "apos" => Some('\''),
         _ => None,
     }
-}
-
-fn decode_html_entities_and_strip_tags(s: &str) -> String {
-    let mut no_tags = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(open) = rest.find('<') {
-        no_tags.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        let is_tag = after.starts_with('/')
-            || after.starts_with('!')
-            || after.starts_with(|c: char| c.is_ascii_alphabetic());
-        if is_tag && let Some(close) = after.find('>') {
-            rest = &after[close + 1..];
-        } else {
-            no_tags.push('<');
-            rest = after;
-        }
-    }
-    no_tags.push_str(rest);
-
-    let mut decoded = String::with_capacity(no_tags.len());
-    let mut cur = no_tags.as_str();
-    while let Some(amp) = cur.find('&') {
-        decoded.push_str(&cur[..amp]);
-        let after = &cur[amp + 1..];
-        if let Some(semi) = after.find(';')
-            && semi > 0
-            && semi <= 12
-            && !after[..semi].contains(char::is_whitespace)
-            && let Some(ch) = decode_html_entity(&after[..semi])
-        {
-            decoded.push(ch);
-            cur = &after[semi + 1..];
-            continue;
-        }
-        decoded.push('&');
-        cur = after;
-    }
-    decoded.push_str(cur);
-    decoded
 }
 
 fn strip_custom_heading_id(heading: &str) -> (&str, Option<String>) {
@@ -250,147 +164,278 @@ fn strip_custom_heading_id(heading: &str) -> (&str, Option<String>) {
     (trimmed, None)
 }
 
-/// Drop `_emphasis_` markers and keep underscores inside words.
-fn strip_underscore_emphasis(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    let mut drop = vec![false; chars.len()];
-    let mut open: Vec<(usize, usize)> = Vec::new();
+/// One character of a heading as a reader sees it, and whether it is literal text (escaped, code or an entity) that
+/// cannot be an emphasis marker.
+type Shown = (char, bool);
+
+/// Where the run of backticks at `at` closes: the content's end and the position after the closing run.
+fn code_close(chars: &[char], at: usize) -> Option<(usize, usize, usize)> {
+    let run = |from: usize| chars[from..].iter().take_while(|&&c| c == '`').count();
+    let ticks = run(at);
+    let mut i = at + ticks;
+    while i < chars.len() {
+        if chars[i] == '`' {
+            let width = run(i);
+            if width == ticks {
+                return Some((at + ticks, i, i + width));
+            }
+            i += width;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// The position after the `close` that matches the `open` at `at`, skipping escapes, code spans and quoted values.
+fn balanced_end(chars: &[char], at: usize, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = at;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            '`' => {
+                if let Some((_, _, end)) = code_close(chars, i) {
+                    i = end;
+                    continue;
+                }
+            }
+            c if c == open => depth += 1,
+            c if c == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The position after the HTML tag or comment that opens at `at`.
+fn tag_end(chars: &[char], at: usize) -> Option<usize> {
+    let next = *chars.get(at + 1)?;
+    if !(next.is_ascii_alphabetic() || matches!(next, '/' | '!' | '?')) {
+        return None;
+    }
+    let mut quote = None;
+    for (i, &c) in chars.iter().enumerate().skip(at + 1) {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if matches!(c, '"' | '\'') => quote = Some(c),
+            None if c == '>' => return Some(i + 1),
+            None => {}
+        }
+    }
+    None
+}
+
+/// The text of an autolink `<scheme:...>` or `<user@host>` that opens at `at`, and the position after it.
+fn autolink(chars: &[char], at: usize) -> Option<(&[char], usize)> {
+    let end = at + chars[at..].iter().position(|&c| c == '>')?;
+    let inner = &chars[at + 1..end];
+    if inner.iter().any(|&c| c.is_whitespace() || c == '<') {
+        return None;
+    }
+    let scheme = inner
+        .iter()
+        .take_while(|&&c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+        .count();
+    let uri = scheme >= 2 && inner[0].is_ascii_alphabetic() && inner.get(scheme) == Some(&':');
+    let email = inner.contains(&'@') && !inner.contains(&':') && !inner.contains(&'/');
+    (uri || email).then_some((inner, end + 1))
+}
+
+/// A link reference label as CommonMark compares it.
+fn reference_label(label: &[char]) -> String {
+    label
+        .iter()
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Append what GitHub shows of the inline Markdown in `chars`: link labels without their targets, code and escapes
+/// as literal text, and nothing for images, tags and comments.
+fn render_inline(chars: &[char], refs: &BTreeSet<String>, out: &mut Vec<Shown>) {
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] != '_' {
+        let c = chars[i];
+        match c {
+            '\\' if chars.get(i + 1).is_some_and(char::is_ascii_punctuation) => {
+                out.push((chars[i + 1], true));
+                i += 2;
+                continue;
+            }
+            '`' => {
+                if let Some((start, end, after)) = code_close(chars, i) {
+                    let mut code = &chars[start..end];
+                    if code.len() > 1
+                        && code.first() == Some(&' ')
+                        && code.last() == Some(&' ')
+                        && code.iter().any(|&c| c != ' ')
+                    {
+                        code = &code[1..code.len() - 1];
+                    }
+                    out.extend(code.iter().map(|&c| (c, true)));
+                    i = after;
+                    continue;
+                }
+                while chars.get(i) == Some(&'`') {
+                    out.push(('`', true));
+                    i += 1;
+                }
+                continue;
+            }
+            '<' => {
+                if let Some((text, after)) = autolink(chars, i) {
+                    out.extend(text.iter().map(|&c| (c, true)));
+                    i = after;
+                    continue;
+                }
+                if let Some(after) = tag_end(chars, i) {
+                    i = after;
+                    continue;
+                }
+            }
+            '&' => {
+                if let Some(semi) = chars[i + 1..].iter().take(13).position(|&c| c == ';') {
+                    let name: String = chars[i + 1..i + 1 + semi].iter().collect();
+                    if let Some(decoded) = decode_html_entity(&name) {
+                        out.push((decoded, true));
+                        i += semi + 2;
+                        continue;
+                    }
+                }
+            }
+            '!' | '[' => {
+                let image = c == '!';
+                let open = i + usize::from(image);
+                if chars.get(open) == Some(&'[')
+                    && let Some(label_end) = balanced_end(chars, open, '[', ']')
+                {
+                    let label = &chars[open + 1..label_end - 1];
+                    let after = match chars.get(label_end) {
+                        Some('(') => balanced_end(chars, label_end, '(', ')'),
+                        Some('[') => balanced_end(chars, label_end, '[', ']').filter(|&end| {
+                            let named = &chars[label_end + 1..end - 1];
+                            let named = if named.is_empty() { label } else { named };
+                            refs.contains(&reference_label(named))
+                        }),
+                        _ => None,
+                    };
+                    if let Some(after) = after {
+                        if !image {
+                            render_inline(label, refs, out);
+                        }
+                        i = after;
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        out.push((c, false));
+        i += 1;
+    }
+}
+
+/// Drop `_emphasis_` markers and keep underscores inside words and literal ones.
+fn strip_underscore_emphasis(shown: &[Shown]) -> Vec<char> {
+    let mut drop = vec![false; shown.len()];
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let marker = |i: usize| shown.get(i) == Some(&('_', false));
+    let mut i = 0;
+    while i < shown.len() {
+        if !marker(i) {
             i += 1;
             continue;
         }
         let start = i;
-        while i < chars.len() && chars[i] == '_' {
+        while marker(i) {
             i += 1;
         }
-        let before = start.checked_sub(1).map(|p| chars[p]);
-        let after = chars.get(i).copied();
+        let before = start.checked_sub(1).map(|p| shown[p].0);
+        let after = shown.get(i).map(|&(c, _)| c);
         let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
         let space = |c: Option<char>| c.is_none_or(char::is_whitespace);
-        if !word(after) && !space(before) {
-            if let Some(at) = open.iter().rposition(|&(_, len)| len == i - start) {
-                let (from, len) = open[at];
-                open.truncate(at);
-                drop[from..from + len].fill(true);
-                drop[start..i].fill(true);
-                continue;
-            }
+        if !word(after)
+            && !space(before)
+            && let Some(at) = open.iter().rposition(|&(_, len)| len == i - start)
+        {
+            let (from, len) = open[at];
+            open.truncate(at);
+            drop[from..from + len].fill(true);
+            drop[start..i].fill(true);
+            continue;
         }
         if !word(before) && !space(after) {
             open.push((start, i - start));
         }
     }
-    chars
-        .into_iter()
+    shown
+        .iter()
         .zip(drop)
-        .filter_map(|(c, gone)| (!gone).then_some(c))
+        .filter_map(|(&(c, _), gone)| (!gone).then_some(c))
         .collect()
 }
 
-fn strip_md_links_and_stars(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let chars: Vec<char> = strip_underscore_emphasis(s).chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        if chars[i] == '[' {
-            let mut j = i + 1;
-            while j < chars.len() && chars[j] != ']' {
-                j += 1;
-            }
-            if j + 1 < chars.len() && chars[j + 1] == '(' {
-                let mut k = j + 2;
-                while k < chars.len() && chars[k] != ')' {
-                    k += 1;
-                }
-                if k < chars.len() {
-                    for ch in &chars[i + 1..j] {
-                        out.push(*ch);
-                    }
-                    i = k + 1;
-                    continue;
-                }
-            }
-        }
-        if chars[i] != '*' {
-            out.push(chars[i]);
-        }
-        i += 1;
+/// The heading without an ATX closing sequence, which needs a space before it.
+fn without_closing_sequence(heading: &str) -> &str {
+    let text = heading.trim();
+    let rest = text.trim_end_matches('#');
+    if rest.is_empty() || rest.ends_with([' ', '\t']) {
+        rest.trim_end()
+    } else {
+        text
     }
-    out
 }
 
-fn render_heading_text_for_slug(heading: &str) -> String {
-    let mut out = String::with_capacity(heading.len());
-    let bytes = heading.as_bytes();
-    let mut i = 0usize;
-    let mut plain_start = 0usize;
-
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            let open_start = i;
-            let mut ticks = 0usize;
-            while i < bytes.len() && bytes[i] == b'`' {
-                ticks += 1;
-                i += 1;
-            }
-            // Find matching closing run of exact length `ticks`.
-            let code_start = i;
-            let mut j = code_start;
-            let mut found_close = None;
-            while j < bytes.len() {
-                if bytes[j] == b'`' {
-                    let close_start = j;
-                    let mut close_ticks = 0usize;
-                    while j < bytes.len() && bytes[j] == b'`' {
-                        close_ticks += 1;
-                        j += 1;
-                    }
-                    if close_ticks == ticks {
-                        found_close = Some((close_start, j));
-                        break;
-                    }
-                } else {
-                    j += 1;
-                }
-            }
-            if let Some((close_start, close_end)) = found_close {
-                if plain_start < open_start {
-                    let plain = strip_md_links_and_stars(&heading[plain_start..open_start]);
-                    out.push_str(&decode_html_entities_and_strip_tags(&plain));
-                }
-                out.push_str(&heading[code_start..close_start]);
-                plain_start = close_end;
-                i = close_end;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    if plain_start < heading.len() {
-        let plain = strip_md_links_and_stars(&heading[plain_start..]);
-        out.push_str(&decode_html_entities_and_strip_tags(&plain));
-    }
-    out
-}
-
-/// Generate a GFM-compatible heading anchor slug.
+/// Generate the anchor slug GitHub builds for a heading with no link reference definitions.
 pub fn gfm_slug(heading: &str) -> String {
-    let (clean_heading, _) = strip_custom_heading_id(heading);
-    let rendered = render_heading_text_for_slug(clean_heading);
-    let trimmed = rendered.trim().trim_end_matches('#').trim();
-    let mut out = String::with_capacity(trimmed.len());
-    for ch in trimmed.chars() {
-        for lc in ch.to_lowercase() {
-            if lc.is_alphanumeric() || is_unicode_mark(lc) || lc == '_' || lc == '-' {
-                out.push(lc);
-            } else if lc == ' ' || lc == '\t' {
-                out.push('-');
+    slug_with_references(heading, &BTreeSet::new())
+}
+
+/// GitHub lowercases the rendered heading text, turns each space into `-` and removes everything else that is not a
+/// letter, mark, number other than No, connector punctuation or `-`, as `github-slugger` does.
+fn slug_with_references(heading: &str, refs: &BTreeSet<String>) -> String {
+    let (clean_heading, _) = strip_custom_heading_id(without_closing_sequence(heading));
+    let source: Vec<char> = clean_heading.trim().chars().collect();
+    let mut shown = Vec::with_capacity(source.len());
+    render_inline(&source, refs, &mut shown);
+    strip_underscore_emphasis(&shown)
+        .into_iter()
+        .flat_map(char::to_lowercase)
+        .filter_map(|c| {
+            let kept = c == '-'
+                || c.is_alphabetic()
+                || (c.is_numeric() && !in_table(c, OTHER_NUMBERS))
+                || in_table(c, MARKS)
+                || in_table(c, CONNECTORS);
+            if c == ' ' {
+                Some('-')
+            } else {
+                kept.then_some(c)
             }
-        }
-    }
-    out
+        })
+        .collect()
+}
+
+/// The labels of the link reference definitions among `lines`.
+fn reference_labels(lines: &[MarkdownLine]) -> BTreeSet<String> {
+    lines
+        .iter()
+        .filter_map(|row| {
+            let line = row.text.strip_prefix("   ").unwrap_or(&row.text);
+            let (label, _) = line.trim_start().strip_prefix('[')?.split_once("]:")?;
+            (!label.starts_with('^')).then(|| reference_label(&label.chars().collect::<Vec<_>>()))
+        })
+        .collect()
 }
 
 pub fn fence_marker(trimmed: &str) -> Option<(char, usize)> {
@@ -766,6 +811,7 @@ pub fn parse_doc_metrics(content: &str) -> DocMetrics {
         .min(full_tokens)
         .max(overview_tokens);
 
+    let refs = reference_labels(&visible);
     let mut seen_slugs: HashMap<String, usize> = HashMap::new();
     let mut anchors: Vec<String> = Vec::new();
     let mut headings: Vec<(usize, usize, String)> = Vec::new();
@@ -797,7 +843,7 @@ pub fn parse_doc_metrics(content: &str) -> DocMetrics {
             });
         if let Some((level, title)) = heading {
             let (_, explicit_id) = strip_custom_heading_id(title);
-            let base = explicit_id.unwrap_or_else(|| gfm_slug(title));
+            let base = explicit_id.unwrap_or_else(|| slug_with_references(title, &refs));
             let count = seen_slugs.entry(base.clone()).or_insert(0);
             let slug = if *count == 0 {
                 base
@@ -901,8 +947,36 @@ mod tests {
         assert!(m.anchors.contains(&"custom-one".to_string()));
         assert!(m.anchors.contains(&"fuma-id".to_string()));
         assert!(!m.anchors.contains(&"not-a-heading".to_string()));
-        assert_eq!(gfm_slug("Item&nbsp;One<sup>1</sup>"), "item-one1");
+        assert_eq!(gfm_slug("Item&nbsp;One<sup>1</sup>"), "itemone1");
         assert_eq!(gfm_slug("देवनागरी ไทย"), "देवनागरी-ไทย");
+    }
+
+    #[test]
+    fn slugs_match_what_github_builds_from_the_rendered_heading() {
+        for (heading, slug) in [
+            (
+                "\u{2328}\u{fe0f} Tool CLI \u{2014} Agent",
+                "\u{fe0f}-tool-cli--agent",
+            ),
+            (r"WindowedList\<T\>", "windowedlistt"),
+            (r"A \*star\* and \_under\_", "a-star-and-_under_"),
+            (r"Lit \&amp; entity &amp; real", "lit-amp-entity--real"),
+            (
+                "<https://example.com/a> autolink",
+                "httpsexamplecoma-autolink",
+            ),
+            ("![logo](x.png) Title", "-title"),
+            ("[![badge](b.png)](u) Badged", "-badged"),
+            ("x\u{b2} \u{bd} \u{216b} 7", "x--\u{217b}-7"),
+            ("a\u{200d}b \u{203f} c", "ab-\u{203f}-c"),
+            ("\u{24b6} \u{2603} e\u{947}", "\u{24d0}--e\u{947}"),
+            (r"Foo \#", "foo-"),
+            ("Closed ##", "closed"),
+        ] {
+            assert_eq!(gfm_slug(heading), slug, "{heading}");
+        }
+        let defined = parse_doc_metrics("## [ref text][r] here\n\n[r]: https://example.com\n");
+        assert_eq!(defined.anchors, ["ref-text-here"]);
     }
 
     #[test]
