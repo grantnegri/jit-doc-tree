@@ -1211,3 +1211,15 @@ fn an_orphan_index_is_routed_once_and_takes_its_folder() {
     assert_eq!(routed(&outcome), [("doc/INDEX.md", "AGENTS.md")]);
     assert_eq!(repo.orphans(), 0);
 }
+
+#[test]
+fn a_skill_file_at_the_repository_root_does_not_own_every_folder() {
+    let skill = "# The shipped end-user skill\n";
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Skill](SKILL.md)\n"),
+        ("SKILL.md", skill),
+        ("assets/logo/notes.md", "# Logo provenance\n"),
+    ]);
+    repo.fix(true);
+    assert_eq!(repo.read("SKILL.md"), skill);
+}

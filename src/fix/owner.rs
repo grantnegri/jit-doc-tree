@@ -457,7 +457,8 @@ impl<'a> OwnerSearch<'a> {
 
     /// An index above the orphan's folder owns it only when the index already routes into that folder document by
     /// document or names the folder, or the orphan is itself an index (it is routed once, and its folder follows),
-    /// or the index is the `SKILL.md` that holds the file. Linking one other folder's documents does not make an
+    /// or the index is the `SKILL.md` of the skill folder that holds the file (a `SKILL.md` at the repository root
+    /// is shipped to users and holds nothing by position). Linking one other folder's documents does not make an
     /// index the owner of this one, and the startup file's map of folders does not either.
     fn owns_folder_of(
         &self,
@@ -475,7 +476,7 @@ impl<'a> OwnerSearch<'a> {
         }
         index_folder == own
             || self.indexes_something(target)
-            || file_name(index).eq_ignore_ascii_case("SKILL.md")
+            || (!index_folder.is_empty() && file_name(index).eq_ignore_ascii_case("SKILL.md"))
             || !self.links_into(index, own).is_empty()
             || self.names_folder(index, own)
     }
