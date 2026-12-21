@@ -72,7 +72,12 @@ pub(super) fn needs_routes(
                 named.entry(source).or_default().insert(doc);
             }
         }
-        for mention in &repo.unresolved_code_mentions {
+        // A bare name that fits several files, such as `README.md`, names none of them.
+        for mention in repo
+            .unresolved_code_mentions
+            .iter()
+            .filter(|mention| mention.reference.contains('/') || mention.candidates.len() == 1)
+        {
             for doc in documents
                 .iter()
                 .filter(|doc| mention.candidates.contains(doc))
@@ -94,7 +99,14 @@ pub(super) fn needs_routes(
                 .into_iter()
                 .flatten()
                 .map(String::as_str)
-                .filter(|source| documents.iter().any(|doc| search.is_index_for(source, doc))),
+                .filter(|source| {
+                    // A skill or a nested instruction file elsewhere in the tree describes its own subject.
+                    let home = folder_of(source);
+                    let above = home.is_empty()
+                        || folder == home
+                        || folder.starts_with(&format!("{home}/"));
+                    above && documents.iter().any(|doc| search.is_index_for(source, doc))
+                }),
         );
         NeedsRoute {
             folder: folder.to_string(),

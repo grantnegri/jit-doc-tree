@@ -1032,3 +1032,27 @@ fn a_document_that_a_test_reads_keeps_its_text() {
     );
     assert_eq!(repo.read("modes/README.md"), "# Modes\n\nSee `scan.md`.\n");
 }
+
+#[test]
+fn neither_a_bare_shared_name_nor_a_folder_named_elsewhere_is_a_hint() {
+    let repo = Repo::new(&[
+        (
+            "AGENTS.md",
+            "# A\n\n[Theory](theory.md)\n[Skill](skills/arch/SKILL.md)\n",
+        ),
+        (
+            "theory.md",
+            "# Theory\n\nThe `README.md` of each lists its cases.\n",
+        ),
+        (
+            "skills/arch/SKILL.md",
+            "---\nname: arch\ndescription: Layout.\n---\n\nPackages live in `tools/`.\n",
+        ),
+        ("tools/one/README.md", "# One\n"),
+        ("tools/two/README.md", "# Two\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(out.contains("tools/one/README.md"), "{out}");
+    assert!(!out.contains("check theory.md"), "{out}");
+    assert!(!out.contains("check skills/arch/SKILL.md"), "{out}");
+}
