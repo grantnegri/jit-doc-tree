@@ -31,6 +31,7 @@ mod needs;
 mod owner;
 mod publish;
 mod reach;
+mod readers;
 mod report;
 mod target;
 
@@ -587,6 +588,7 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
             }
         });
     }
+    notes.extend(keep_read_text(repo_root, &mut rows));
     let rows = gate.fit(rows);
     notes.extend(gate.notes(opts.max_startup_bytes));
     FixPlan {
@@ -782,6 +784,35 @@ fn edited(original: &str, file: &str, rows: &[&RouteInsertion]) -> String {
         text = insert_rows(&text, file, &entries);
     }
     text
+}
+
+/// Drop the links that would change the text of a document some code reads, with a note for each such document.
+fn keep_read_text(repo_root: &Path, rows: &mut Vec<RouteInsertion>) -> Vec<String> {
+    let converted = rows
+        .iter()
+        .filter(|row| row.placement != Placement::Entry)
+        .map(|row| row.router.as_str())
+        .collect();
+    let read = readers::read_by_code(repo_root, &converted);
+    let mut held: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    rows.retain(|row| match &row.placement {
+        Placement::InPlace { line, named } if read.contains_key(&row.router) => {
+            held.entry(row.router.clone())
+                .or_default()
+                .push(format!("`{named}` at line {line} ({})", row.target));
+            false
+        }
+        _ => true,
+    });
+    held.into_iter()
+        .map(|(doc, spans)| {
+            let (file, line) = &read[&doc];
+            format!(
+                "`{doc}` is left as written, because code reads it ({file}:{line}); check what that code expects before linking: {}",
+                spans.join(", ")
+            )
+        })
+        .collect()
 }
 
 pub fn apply_fixes(

@@ -1012,3 +1012,23 @@ fn a_vitepress_home_page_is_left_out_and_the_rest_is_written() {
         "{out}"
     );
 }
+
+#[test]
+fn a_document_that_a_test_reads_keeps_its_text() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Modes](modes/README.md)\n"),
+        ("modes/README.md", "# Modes\n\nSee `scan.md`.\n"),
+        ("modes/scan.md", "# Scan\n"),
+        (
+            "tests/catalog.test.mjs",
+            "const MODES = join(ROOT, 'modes');\nconst text = readFileSync(join(MODES, 'README.md'), 'utf8');\n",
+        ),
+    ]);
+    let out = repo.run(&["fix", "--apply"]);
+    assert!(
+        out.contains("code reads it (tests/catalog.test.mjs:2)")
+            && out.contains("`scan.md` at line 3"),
+        "{out}"
+    );
+    assert_eq!(repo.read("modes/README.md"), "# Modes\n\nSee `scan.md`.\n");
+}
