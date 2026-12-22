@@ -548,6 +548,67 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn a_skill_that_is_a_link_is_checked_where_it_really_is() {
+        use std::os::unix::fs::symlink;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("jit-doc-tree-linked-skills-{nanos}"));
+        let (repo, elsewhere) = (base.join("repo"), base.join("elsewhere/linked"));
+        let (global, workspace) = (base.join("global-skills"), repo.join(".agents/skills"));
+        for folder in [
+            &elsewhere.join("references"),
+            &global,
+            &workspace,
+            &repo.join("tool/skill"),
+        ] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        let head =
+            |name: &str| format!("---\nname: {name}\ndescription: \"{name}\"\n---\n\n# {name}\n\n");
+        let write = |path: std::path::PathBuf, text: String| fs::write(path, text).unwrap();
+        write(
+            repo.join("AGENTS.md"),
+            "# Root\n\nRead [the tool](tool/README.md).\n".into(),
+        );
+        write(
+            repo.join("tool/README.md"),
+            "# Tool\n\nUse [its skill](skill/SKILL.md).\n".into(),
+        );
+        write(repo.join("tool/skill/SKILL.md"), head("tracked"));
+        write(elsewhere.join("references/more.md"), "# More\n".into());
+        write(
+            elsewhere.join("SKILL.md"),
+            head("linked") + "Read [more](references/more.md), then [gone](references/gone.md).\n",
+        );
+        symlink(&elsewhere, global.join("linked")).unwrap();
+        symlink("../../tool/skill", workspace.join("tracked")).unwrap();
+        track_fixture(&repo);
+
+        let found =
+            analyze_repo_with_skills(&repo, "AGENTS.md", None, &[workspace, global]).unwrap();
+        let dead: Vec<&str> = found
+            .repo
+            .dead_links
+            .iter()
+            .map(|link| link.raw_target.as_str())
+            .collect();
+        assert_eq!(dead, ["references/gone.md"]);
+        assert_eq!(found.reduced.metrics.orphan_docs, 0);
+        let mut skills: Vec<&str> = found
+            .repo
+            .skills
+            .iter()
+            .map(|skill| skill.path.as_str())
+            .collect();
+        skills.sort_unstable();
+        assert_eq!(skills, ["skills/linked/SKILL.md", "tool/skill/SKILL.md"]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn skill_dirs_emit_manifest_routes_measure_frontmatter_and_catch_defects() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

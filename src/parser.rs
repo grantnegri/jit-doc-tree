@@ -2593,7 +2593,7 @@ fn ingest_skill_dir_entries(
 ) {
     for (name, content, canon) in loaded.shared_files {
         let vpath = format!("{virtual_prefix}/{name}");
-        if docs.contains_key(&vpath) {
+        if docs.contains_key(&vpath) || abs_to_node.contains_key(&canon) {
             continue;
         }
         let metrics = parse_doc_metrics(&content);
@@ -2619,7 +2619,11 @@ fn ingest_skill_dir_entries(
     }
 
     for (dir_name, content, canon, has_scripts) in loaded.skills {
-        let vpath = format!("{virtual_prefix}/{dir_name}/SKILL.md");
+        // A skill folder can be a link to one the repository tracks elsewhere. That document is the skill.
+        let vpath = abs_to_node
+            .get(&canon)
+            .cloned()
+            .unwrap_or_else(|| format!("{virtual_prefix}/{dir_name}/SKILL.md"));
         let metrics = parse_doc_metrics(&content);
         let explicit_role = extract_explicit_role(&content);
         let role = explicit_role.unwrap_or(DocRole::Guide);
@@ -3107,7 +3111,15 @@ fn resolve_edge_target(
         let source_in_skills = skill_roots
             .iter()
             .filter(|(_, _, kind)| !global_only || kind == "global")
-            .any(|(dir, _, _)| source_abs.starts_with(dir));
+            .any(|(dir, prefix, kind)| {
+                source_abs.starts_with(dir)
+                    // The skill's folder can be a link to somewhere else on this machine.
+                    || kind == "global"
+                        && source_rel
+                            .strip_prefix(prefix.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                        && !source_abs.starts_with(canonical_or_normalized(repo_root))
+            });
         let target_in_skills = skill_roots
             .iter()
             .filter(|(_, _, kind)| !global_only || kind == "global")
