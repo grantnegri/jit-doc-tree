@@ -1,6 +1,6 @@
 ---
 name: jit-doc-tree
-description: "Organize repository documentation so an agent can find the owning guide from a request. Turn a monolithic, scattered or contradictory set of docs into a clean tree without losing content. Validate Markdown routes, read scopes, instruction sizes and the source excerpt returned by live lookup."
+description: "Organize repository documentation so an agent can find the owning guide from a request, and prune outdated or repeated agent instructions when asked. Turn a monolithic, scattered or contradictory set of docs into a clean tree without losing content. Validate Markdown routes, read scopes, instruction sizes and the source excerpt returned by live lookup."
 ---
 
 # JIT documentation tree
@@ -36,8 +36,9 @@ Choose the path by what has to change:
 - **Repair** when instruction files and chains fit their limits and the files do not contradict each other as a pattern. Fix dead links, bad read scopes, and gaps in routes readers need. Link to an existing hub when it gives the intended readers access to its branch. Keep a compact startup file when local entry points already serve the tasks.
 - **Restructure** when there is no agent startup file, an instruction file or chain exceeds a limit, the startup file routes to nothing useful, or client files disagree throughout. Follow [the reorganization steps](references/restructure.md).
 - **Public landing page as root** (a product `README.md`, catalog or VitePress `layout: home` page): keep it for its readers. With the owner's confirmation, create an `AGENTS.md` that links into the repository.
+- **Prune** only when the owner asks to trim, modernize or re-audit what agents are told, alone or with a repair or restructure. Follow [the pruning steps](references/prune.md). Otherwise list the candidates you notice and leave them in place.
 
-Both paths check facts. On a repair, check against the code each statement you reword, move or route to, and every claim where two client files differ. Settle or record conflicts with steps 2 and 3 of the reorganization guide, and run `preserve` whenever you delete or reword an instruction.
+Every path checks facts. The reorganization and pruning guides say how. On a repair, check against the code each statement you reword, move or route to, and every claim where two client files differ. Settle or record conflicts with steps 2 and 3 of the reorganization guide, and run `preserve` whenever you delete or reword an instruction.
 
 ## Build and inspect the routes
 

@@ -8,7 +8,7 @@ Use this when a repository has no startup file, one oversized file, or notes tha
 
 Find the repository gates and set the scope as described under [Scope, repo gates and path choice](../SKILL.md#scope-repo-gates-and-path-choice), **before** recording `inventory.txt` or `--before` baselines. That section also says when a repair is enough.
 
-Run `scripts/jit-doc-tree` from this skill's directory, or an installed `jit-doc-tree`, with `--repo` naming the repository.
+Run the commands below from the root of the repository you are reorganizing. `scripts/jit-doc-tree` stands for the launcher in this skill's directory, so give its full path or use an installed `jit-doc-tree`.
 
 Start from a clean commit on a branch. `audit` is a scratch directory outside the repository.
 

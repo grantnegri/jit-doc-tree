@@ -361,6 +361,7 @@ jit-doc-tree/
     │   └── check-skill.py                      # Documented CLI & directive smoke test
     └── references/
         ├── restructure.md                      # Steps for reorganizing scattered or monolithic docs
+        ├── prune.md                            # Steps for pruning agent instructions on request
         ├── explorer-template.html              # Interactive single-file explorer UI
         └── explorer.css                        # Explorer styles
 ```
