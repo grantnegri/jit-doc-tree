@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 
+use jit_doc_tree::agents::{AGENTS, Client, Start, clients, nested_files, tracked_files};
+use jit_doc_tree::checks::{Rules, read_checks, read_rules};
 use jit_doc_tree::config::CoveragePolicy;
 use jit_doc_tree::content::{Startup, check_preserved, render_inventory};
 use jit_doc_tree::entries::coverage;
@@ -37,6 +40,7 @@ USAGE:
     jit-doc-tree <SUBCOMMAND> [OPTIONS]
 
 SUBCOMMANDS:
+    agents     Show what each agent loads at startup, which hooks cannot run, and which rules no check mentions
     validate   Check active routes, anchors, directives, strict cycles and instruction byte limits
     fix        Wire orphans and bypass fat hubs from the file that owns them (dry run unless --apply)
     compile    Show representative scoped routes, constraints, and token costs by destination (JSON or Markdown)
@@ -48,6 +52,9 @@ SUBCOMMANDS:
 
 OPTIONS:
     --repo <DIR>                        Repository root [default: auto-detected repository root or cwd]
+    --dir <DIR>                         (agents) Folder the agent starts in, relative to the repository [default: its root]
+    --agent <NAME>                      (agents) Only codex, claude, gemini or antigravity (repeatable) [default: all]
+    --all-rules                         (agents) List every firm rule, not only those that no check mentions
     --rev <REV>                         Validate/analyze tracked Git tree at revision <REV> without reading working-tree files
     --root <PATH>                       Root doc relative path [default: AGENTS.md]
     --config <PATH>                     Optional .jit-doc-tree.toml path [default: <repo>/.jit-doc-tree.toml when present]
@@ -84,6 +91,9 @@ struct CliOpts {
     json: bool,
     apply: bool,
     all_names: bool,
+    all_rules: bool,
+    agents: Vec<String>,
+    dir: PathBuf,
     folder_indexes: bool,
     fat_hub_bypasses: bool,
     before: Option<String>,
@@ -125,6 +135,9 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<Cli
         json: false,
         apply: false,
         all_names: false,
+        all_rules: false,
+        agents: Vec::new(),
+        dir: PathBuf::new(),
         folder_indexes: false,
         fat_hub_bypasses: false,
         before: None,
@@ -205,6 +218,22 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<Cli
             "--json" => opts.json = true,
             "--apply" => opts.apply = true,
             "--all-names" => opts.all_names = true,
+            "--all-rules" => opts.all_rules = true,
+            "--agent" => {
+                i += 1;
+                let name = rest.get(i).ok_or("missing --agent value")?;
+                if !AGENTS.contains(&name.as_str()) {
+                    return Err(format!(
+                        "unknown --agent `{name}`; use {}",
+                        AGENTS.join(", ")
+                    ));
+                }
+                opts.agents.push(name.clone());
+            }
+            "--dir" => {
+                i += 1;
+                opts.dir = PathBuf::from(rest.get(i).ok_or("missing --dir value")?);
+            }
             "--folder-indexes" => opts.folder_indexes = true,
             "--fat-hub-bypasses" => opts.fat_hub_bypasses = true,
             "--before" => {
@@ -641,11 +670,208 @@ fn run_validate(
     }
 }
 
+fn size(bytes: usize) -> String {
+    if bytes < 1_000 {
+        return format!("{bytes} B");
+    }
+    let tenths = (bytes + 50) / 100;
+    format!("{}.{} KB", tenths / 10, tenths % 10)
+}
+
+fn counted(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+fn render_clients(out: &mut String, all: &[Client]) {
+    let width = all
+        .iter()
+        .flat_map(|client| &client.loaded)
+        .map(|file| file.path.chars().count())
+        .max()
+        .unwrap_or(0);
+    for client in all {
+        let mut label = client.name;
+        for file in &client.loaded {
+            let mut tail = String::new();
+            if let Some(by) = &file.imported_by {
+                let _ = write!(tail, "  imported by {by}");
+            }
+            if let Some(cut) = &file.cut {
+                let _ = write!(tail, "  CUT at line {}", cut.line);
+            }
+            let size = size(file.bytes);
+            let _ = writeln!(out, "{label:<13}{:<width$}  {size:>9}{tail}", file.path);
+            label = "";
+        }
+        for note in &client.notes {
+            let _ = writeln!(out, "{label:<13}{note}");
+            label = "";
+        }
+    }
+}
+
+fn render_rules(out: &mut String, rules: &Rules, every_rule: bool) {
+    let groups = [
+        (
+            &rules.mentioned,
+            "a check mentions something the rule names",
+            every_rule,
+        ),
+        (
+            &rules.judgment,
+            "the rule names nothing a script could look for, so it rests on the agent's judgment",
+            every_rule,
+        ),
+        (
+            &rules.unmentioned,
+            "no check mentions what the rule names; if breaking it does damage, give it a hook, permission rule or test",
+            true,
+        ),
+    ];
+    let total: usize = groups.iter().map(|(rules, ..)| rules.len()).sum();
+    let _ = writeln!(
+        out,
+        "\nFirm rules (\"never\", \"must\", \"always\") in those files: {total}"
+    );
+    for (rules, meaning, listed) in groups {
+        if rules.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "  {}: {meaning}", rules.len());
+        for rule in rules.iter().filter(|_| listed) {
+            let _ = writeln!(out, "    {}:{}  {}", rule.doc, rule.line, rule.text);
+        }
+    }
+}
+
+/// What each agent client receives, and what else enforces it. Exits 1 when something written for an agent does not
+/// reach it, or a hook cannot run.
+fn run_agents(repo_root: &Path, opts: &CliOpts) -> Result<ExitCode, String> {
+    if opts.rev.is_some() {
+        return Err("`agents` reads the working tree; it does not take --rev".to_string());
+    }
+    if opts.json || opts.format.is_some() {
+        return Err("`agents` prints text only".to_string());
+    }
+    let repo = fs::canonicalize(repo_root)
+        .map_err(|e| format!("cannot open {}: {e}", repo_root.display()))?;
+    let asked_dir = if opts.dir.is_absolute() {
+        fs::canonicalize(&opts.dir).unwrap_or_else(|_| opts.dir.clone())
+    } else {
+        opts.dir.clone()
+    };
+    let folder = asked_dir.strip_prefix(&repo).unwrap_or(&asked_dir);
+    let folder: PathBuf = folder
+        .components()
+        .filter(|part| !matches!(part, std::path::Component::CurDir))
+        .collect();
+    let inside = folder
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)));
+    if !inside || !repo.join(&folder).is_dir() {
+        return Err(format!(
+            "--dir {} is not a folder in the repository",
+            opts.dir.display()
+        ));
+    }
+    let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        // `repo` has no symlinks in it, so the comparison needs a home without them.
+        .map(|home| fs::canonicalize(&home).unwrap_or(home));
+    let start = Start {
+        repo: &repo,
+        folder: &folder,
+    };
+    let tracked = tracked_files(&repo);
+    let ignored = |path: &str| {
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["check-ignore", "-q", "--", path])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let asked =
+        |name: &str| opts.agents.is_empty() || opts.agents.iter().any(|agent| agent == name);
+    let named: Vec<&str> = AGENTS.into_iter().filter(|name| asked(name)).collect();
+    let all = clients(&named, &start, home.as_deref());
+    let checks = read_checks(&repo, &asked, &tracked, &ignored);
+    let rules = read_rules(&all, &checks);
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Loaded when an agent starts in {}\n",
+        if folder.as_os_str().is_empty() {
+            "the repository root".to_string()
+        } else {
+            format!("{}/", folder.display())
+        }
+    );
+    render_clients(&mut out, &all);
+    let mut nested = nested_files(&tracked, &folder);
+    nested.retain(|path| {
+        !all.iter()
+            .flat_map(|client| &client.loaded)
+            .any(|file| file.path == *path)
+    });
+    if !nested.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nFiles in subfolders, not loaded from here: {}\n  Claude Code and Gemini CLI add theirs when they open a file in that folder. For Codex and Antigravity, start the\n  agent there. Check one with `--dir <folder>`.",
+            nested.join(", ")
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "\nChecks: {}, {}, {}",
+        counted(checks.hooks.len(), "agent hook", "agent hooks"),
+        counted(
+            checks.permissions,
+            "permission rule that denies or asks",
+            "permission rules that deny or ask"
+        ),
+        counted(checks.gates, "Git hook or CI file", "Git hook and CI files")
+    );
+    for hook in &checks.hooks {
+        let _ = writeln!(out, "  {} {}  {}", hook.file, hook.event, hook.command);
+    }
+    if tracked.is_empty() {
+        out.push_str("  Git tracks no files here, so Git hooks, CI files and files in subfolders were not checked\n");
+    }
+    for note in &checks.notes {
+        let _ = writeln!(out, "  {note}");
+    }
+    render_rules(&mut out, &rules, opts.all_rules);
+
+    let problems: Vec<&String> = all
+        .iter()
+        .flat_map(|client| &client.problems)
+        .chain(&checks.problems)
+        .collect();
+    if problems.is_empty() {
+        out.push_str("\nNo problems found.\n");
+    } else {
+        let _ = writeln!(out, "\nProblems: {}", problems.len());
+        for problem in &problems {
+            let _ = writeln!(out, "  {problem}");
+        }
+    }
+    write_or_print(opts.out.as_deref(), &out)?;
+    Ok(ExitCode::from(u8::from(!problems.is_empty())))
+}
+
 fn run() -> Result<ExitCode, String> {
     let Some(opts) = parse_args()? else {
         return Ok(ExitCode::SUCCESS);
     };
-    let repo_root = find_repo_root(opts.repo, opts.rev.is_some())?;
+    let repo_root = find_repo_root(opts.repo.clone(), opts.rev.is_some())?;
+    if opts.sub == "agents" {
+        return run_agents(&repo_root, &opts);
+    }
     if opts.sub == "inventory" {
         let config = load_config(&repo_root, opts.config.as_deref())?;
         let docs = read_documents(&repo_root, opts.rev.as_deref(), &config)?;

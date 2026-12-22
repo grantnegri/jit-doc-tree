@@ -9,6 +9,15 @@ permissions:
   contents: read
 
 jobs:
+  oldest-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Keep this version, `rust-version` in Cargo.toml and the README's install line the same.
+      - uses: dtolnay/rust-toolchain@1.88
+      - name: Build on the oldest Rust the README promises
+        run: cargo build --locked
+
   check:
     runs-on: ubuntu-latest
     steps:

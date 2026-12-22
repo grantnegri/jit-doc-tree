@@ -36,7 +36,7 @@ Just-in-time (JIT) guides bring three routing problems into view.
 
 ### Install the Rust CLI
 
-Requires Rust **1.85+** (`edition = "2024"`, zero external crate dependencies):
+Requires Rust **1.88+** (`edition = "2024"`, zero external crate dependencies):
 
 ```bash
 cargo install --git https://github.com/grantnegri/jit-doc-tree
@@ -133,6 +133,7 @@ A new row goes to the route table or navigation list whose entries share the tar
 
 | Subcommand | Purpose | Default `--format` |
 | --- | --- | --- |
+| `agents` | Show the instruction files each agent loads at startup, hooks that cannot run, and firm rules that no check mentions. Exits `1` when it finds a problem. See [What each agent loads](#what-each-agent-loads) | text |
 | `validate` | Gate reachability, scope visibility, links, anchors, directives, SCC cycles, and instruction byte budgets (exits `0` on pass, `1` on findings, `2` on usage error). Findings follow the summary on stdout, or go to stderr with `--json`. `Note:` lines name things to review that do not fail the check: a table in a startup or hub file that names documents but whose header is not read as routes (one note per table, with its line and header), startup or hub links into folders left out by default such as `.claude/`, Cursor rule files (`.mdc`, `.cursorrules`) that `validate` does not read, a symlink counted as one document with its target, an anchor that matches only when case is ignored, a config pattern that matches no tracked file, links into uninitialized submodules, and unanalyzed `.mdx` files. Documents marked unrouted and unreached print as `unrouted=N` and are not part of the `docs=` total | Human summary (or `--json`) |
 | `compile` | Compile representative scoped routes, guard predicates, and cumulative transit token costs per document | `json` (`markdown` supported) |
 | `reduce` | Compute DAG transitive reduction, immediate dominators, fat-hub candidates, and `orphan_plan` | `json` (`markdown` supported) |
@@ -148,6 +149,9 @@ A new row goes to the route table or navigation list whose entries share the tar
 | --- | --- | --- |
 | `--repo <DIR>` | Auto-detected | Repository root to analyze |
 | `--rev <GIT_REV>` | Working tree | Read tracked Markdown, symlinks, manifests, and `.gitignore` rules directly from a Git revision (e.g. `--rev HEAD`) |
+| `--agent <NAME>` | All | (`agents`) Only `codex`, `claude`, `gemini` or `antigravity` (repeatable) |
+| `--dir <DIR>` | Repository root | (`agents`) Folder the agent starts in |
+| `--all-rules` | Off | (`agents`) List every firm rule, not only those that no check mentions |
 | `--root <REL_PATH>` | `AGENTS.md` | Startup root document relative to `--repo` |
 | `--config <PATH>` | `<repo>/.jit-doc-tree.toml` | Explicit configuration file path |
 | `--max-startup-bytes <N>` | `24000` | Per-file byte ceiling for `--root`, nested `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `AGENTS.override.md`, `.agents/rules/*.md`, and configured `startup_files` (excluding `fixtures/`/`testdata/`/`snapshots/`/`mocks/`/`golden/`/`templates/`). Enforces byte budgets without truncating link extraction |
@@ -168,6 +172,25 @@ A new row goes to the route table or navigation list whose entries share the tar
 | `--folder-indexes` | Off | (`fix`) Build `DOC-INDEX.md` folder indexes for orphans that no existing file owns |
 | `--fat-hub-bypasses` | Off | (`fix`) Draft a row that bypasses each fat hub instead of only reporting it |
 | `--all-names` | Off | (`inventory`) List every name that several documents put in code spans |
+
+---
+
+## What Each Agent Loads
+
+`agents` applies these rules, read on 2026-12-22 from each client's documentation, and from its source for Codex and Gemini CLI:
+
+| Client | Loads at startup | Limit | Source |
+| --- | --- | --- | --- |
+| Codex | In each folder from the Git root to the starting folder, the first of `AGENTS.override.md`, `AGENTS.md` and the names in `project_doc_fallback_filenames` | 32,768 bytes for all of them together (`project_doc_max_bytes`); the rest is cut | [guide](https://learn.chatgpt.com/docs/agent-configuration/agents-md), [source](https://github.com/openai/codex/blob/main/codex-rs/core/src/agents_md.rs) |
+| Claude Code | `CLAUDE.md`, `.claude/CLAUDE.md` and `CLAUDE.local.md` in the starting folder and every folder above it, with `@` imports four deep, and `.claude/rules/` files without `paths:`. `AGENTS.md` only when none of the three exists there (version 2.1.277 or later) | None that cuts a startup file | [memory](https://code.claude.com/docs/en/memory) |
+| Gemini CLI | `GEMINI.md`, or the names in `context.fileName`, from the Git root to the starting folder, with `@` imports five deep | None found | [guide](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/gemini-md.md), [source](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/utils/memoryDiscovery.ts) |
+| Antigravity | `AGENTS.md` and `GEMINI.md`, both also under `.agents/`, from the repository root to the starting folder, and `.agents/rules/*.md` (or the older `.agent/rules/`) with `trigger: always_on`. A rule file without a valid `trigger` is discarded | 24,000 bytes for each file; the rest is cut | [rules](https://antigravity.google/docs/rules-workflows) |
+
+Cursor and GitHub Copilot also read `AGENTS.md`. Their documentation gives no limit that cuts it, so they are not listed, but their hook files are read.
+
+**Hooks and rules.** At the repository root, the command reads the hooks in `.claude/settings.json`, `.claude/settings.local.json`, `.codex/hooks.json`, `.gemini/settings.json`, `.agents/hooks.json`, `.cursor/hooks.json` and `.github/hooks/*.json`. It reports a repository script that a hook runs and that is missing, or that is run by its own name without being executable. It finds the script when the command names it directly, passes it to an interpreter such as `bash`, `node` or `python3`, or runs it through `npx`, `uv run` and similar. A file the command only reads or writes is ignored. A script that Git ignores, such as one under `node_modules/`, gets a note. A firm rule is a sentence with a word such as `never`, `must`, `always` or `do not`. It counts as mentioned when a hook, its script, a permission rule, a Git hook or a CI file contains a name the rule puts in a code span. That is a lead, not proof of enforcement.
+
+**What it cannot see.** A script reached any other way, such as through another variable, `make` or an `npm` script; hook files in subfolders; personal and organization settings, including a user-level instruction file or a setting that renames or turns off instruction files; whether a client trusts the folder or has approved a hook; hooks in `.codex/config.toml`, which it only notes; and what a model does with the text.
 
 ---
 
@@ -338,9 +361,11 @@ jobs:
 
 ```text
 jit-doc-tree/
-├── Cargo.toml                                  # Zero-dependency Rust 2024 package (MSRV 1.85)
+├── Cargo.toml                                  # Zero-dependency Rust 2024 package (MSRV 1.88)
 ├── assets/                                     # Architecture & HTML explorer vector diagrams
 ├── src/
+│   ├── agents.rs                               # Which instruction files each agent client loads
+│   ├── checks.rs                               # Agent hooks, permission rules, Git hooks and CI
 │   ├── config.rs                               # Zero-dep .jit-doc-tree.toml parser & defaults
 │   ├── git_tree.rs                             # Batched git ls-tree / cat-file revision loader
 │   ├── parser.rs                               # Scope, table, directive, manifest & skill parser
@@ -349,9 +374,11 @@ jit-doc-tree/
 │   ├── dominator.rs                            # Tarjan SCCs & Cooper-Harvey-Kennedy dominators
 │   ├── reduce.rs                               # DAG transitive reducer & orphan router planner
 │   ├── render.rs                               # JSON, Markdown, Mermaid & Graphviz DOT emitters
+│   ├── shell.rs                                # Which files a hook command runs
 │   ├── tokens.rs                               # Heuristic token estimator & GFM slugifier
 │   └── unicode_tables.rs                       # Unicode categories the slugifier keeps or drops
 ├── tests/
+│   ├── agents.rs                               # What clients load, broken hooks and unchecked rules
 │   └── rev_validate.rs                         # Git revision vs. dirty-worktree parity suite
 └── skills/jit-doc-tree/                        # Portable coding-agent skill bundle
     ├── SKILL.md                                # Agent workflow instructions
@@ -361,6 +388,7 @@ jit-doc-tree/
     │   └── check-skill.py                      # Documented CLI & directive smoke test
     └── references/
         ├── restructure.md                      # Steps for reorganizing scattered or monolithic docs
+        ├── loading.md                          # Steps for finding out why an agent ignores its rules
         ├── prune.md                            # Steps for pruning agent instructions on request
         ├── explorer-template.html              # Interactive single-file explorer UI
         └── explorer.css                        # Explorer styles

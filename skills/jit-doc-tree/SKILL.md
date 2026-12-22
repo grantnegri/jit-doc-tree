@@ -1,6 +1,6 @@
 ---
 name: jit-doc-tree
-description: "Organize repository documentation so an agent can find the owning guide from a request, and prune outdated or repeated agent instructions when asked. Turn a monolithic, scattered or contradictory set of docs into a clean tree without losing content. Validate Markdown routes, read scopes, instruction sizes and the source excerpt returned by live lookup."
+description: "Organize repository documentation so an agent can find the owning guide from a request, prune outdated or repeated agent instructions when asked, and find out why an agent ignores its rules: which instruction files each client loads, which hooks cannot run, and which rules nothing enforces. Turn a monolithic, scattered or contradictory set of docs into a clean tree without losing content. Validate Markdown routes, read scopes, instruction sizes and the source excerpt returned by live lookup."
 ---
 
 # JIT documentation tree
@@ -38,11 +38,13 @@ Choose the path by what has to change:
 - **Public landing page as root** (a product `README.md`, catalog or VitePress `layout: home` page): keep it for its readers. With the owner's confirmation, create an `AGENTS.md` that links into the repository.
 - **Prune** only when the owner asks to trim, modernize or re-audit what agents are told, alone or with a repair or restructure. Follow [the pruning steps](references/prune.md). Otherwise list the candidates you notice and leave them in place.
 
-Every path checks facts. The reorganization and pruning guides say how. On a repair, check against the code each statement you reword, move or route to, and every claim where two client files differ. Settle or record conflicts with steps 2 and 3 of the reorganization guide, and run `preserve` whenever you delete or reword an instruction.
+- **Diagnose** when the complaint is that an agent ignores, forgets or drifts from its rules. Follow [the loading and enforcement steps](references/loading.md), which change nothing by themselves.
+
+Every path that edits checks facts. The reorganization and pruning guides say how. On a repair, check against the code each statement you reword, move or route to, and every claim where two client files differ. Settle or record conflicts with steps 2 and 3 of the reorganization guide, and run `preserve` whenever you delete or reword an instruction.
 
 ## Build and inspect the routes
 
-Run the [skill launcher](scripts/jit-doc-tree) or an installed `jit-doc-tree`. Its commands are `validate`, `compile`, `reduce`, `graph`, `report`, `fix`, `inventory` and `preserve`. Start with `report` to see which documents startup exposes, which have another entry, which are intentionally local and which have no known route. Its JSON includes each branch's scoped hop chains, estimated tokens and shared documents. Entry points include the repository README, folder indexes that link documents in their folder, local instructions, invoked skills and configured `entry_points`. A path mention is a candidate. Verify it in context before adding a link.
+Run the [skill launcher](scripts/jit-doc-tree) or an installed `jit-doc-tree`. Its commands are `agents`, `validate`, `compile`, `reduce`, `graph`, `report`, `fix`, `inventory` and `preserve`. Start with `report` to see which documents startup exposes, which have another entry, which are intentionally local and which have no known route. Its JSON includes each branch's scoped hop chains, estimated tokens and shared documents. Entry points include the repository README, folder indexes that link documents in their folder, local instructions, invoked skills and configured `entry_points`. A path mention is a candidate. Verify it in context before adding a link.
 
 Use the startup coverage policy for repositories that require a startup route to every in-scope guide. When the repository deliberately uses local entry points, set `coverage = "entry-points"` in `.jit-doc-tree.toml` with the owner's authorization. Document any project-specific entry points as tracked paths in `entry_points`. Keep the same policy and inventory for comparisons. Pass `--include-skills` or repeatable `--skills-dir DIR` to include installed skills and report their frontmatter cost.
 

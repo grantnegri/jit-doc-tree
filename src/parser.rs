@@ -597,7 +597,7 @@ pub fn read_preserve_before_documents(
 }
 
 /// NUL-separated paths from a Git listing; none outside a Git repository.
-fn git_paths(repo_root: &Path, args: &[&str]) -> Vec<String> {
+pub(crate) fn git_paths(repo_root: &Path, args: &[&str]) -> Vec<String> {
     let listed = Command::new("git")
         .arg("-C")
         .arg(repo_root)
@@ -694,7 +694,7 @@ pub fn load_config_at_rev(
     load_config_for_source(None, &RepoSource::GitRev(Box::new(tree)))
 }
 
-fn is_fixture_or_example_path(path: &str) -> bool {
+pub(crate) fn is_fixture_or_example_path(path: &str) -> bool {
     path.split('/').any(|seg| {
         matches!(
             seg,

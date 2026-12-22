@@ -1022,14 +1022,25 @@ mod tests {
     }
 
     #[test]
-    fn reduce_handles_10000_node_dag_within_two_seconds() {
+    fn reduce_time_grows_with_the_graph_and_not_with_its_square() {
+        // For 4 times the documents, linear work takes 4 times as long and quadratic work 16 times. The limit is the
+        // geometric middle. Other work on the machine can spoil a try, but quadratic work fails every one.
+        let linear = (0..5)
+            .any(|_| reduce_time(9_780).as_secs_f64() / reduce_time(2_280).as_secs_f64() < 8.0);
+        assert!(
+            linear,
+            "10,000 documents took over 8 times as long as 2,500, five times running"
+        );
+    }
+
+    /// Check the reduction of a graph with 220 routers and `leaves` guides, and return how long it took.
+    fn reduce_time(leaves: usize) -> std::time::Duration {
         use crate::guard::GuardExpr;
         use crate::parser::EdgeKind;
         use std::time::Instant;
 
         let hubs = 20usize;
         let sub_hubs = 200usize;
-        let leaves = 9_780usize;
         let mut docs = BTreeMap::new();
         let mut edges = Vec::with_capacity(hubs + sub_hubs * 2 + leaves + 20);
         let mut edge_id = 1usize;
@@ -1144,16 +1155,13 @@ mod tests {
         let reduced = reduce_and_plan(&repo, &compiled).expect("large DAG reduce succeeds");
         let elapsed = start.elapsed();
 
-        assert!(
-            elapsed.as_secs_f64() < 2.0,
-            "10k-node DAG reduction took {elapsed:?} (>= 2s)"
-        );
         assert_eq!(reduced.metrics.back_edges_removed, hubs);
         assert_eq!(reduced.metrics.transitive_edges_removed, sub_hubs);
         assert_eq!(
             reduced.transitive_reduced_edges.len(),
             hubs + sub_hubs + leaves
         );
+        elapsed
     }
 
     #[test]

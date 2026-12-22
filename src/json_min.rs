@@ -39,8 +39,32 @@ impl JsonValue {
     }
 }
 
+/// The parser calls itself for each level, so depth costs stack. Chosen by the author: settings files nest a few levels,
+/// and the test below shows that this many fit a 2 MiB test thread.
+const MAX_DEPTH: usize = 512;
+
+fn nested_too_deep(bytes: &[u8]) -> bool {
+    let (mut depth, mut in_string, mut escaped) = (0_usize, false, false);
+    bytes.iter().any(|byte| {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if in_string => escaped = true,
+            b'"' => in_string = !in_string,
+            b'[' | b'{' if !in_string => depth += 1,
+            b']' | b'}' if !in_string => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth > MAX_DEPTH
+    })
+}
+
 pub fn parse_json(input: &str) -> Result<JsonValue, String> {
+    // RFC 8259 lets a parser ignore a byte order mark, which some Windows editors add.
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let bytes = input.as_bytes();
+    if nested_too_deep(bytes) {
+        return Err(format!("JSON is nested more than {MAX_DEPTH} levels deep"));
+    }
     let mut pos = 0usize;
     let val = parse_value(bytes, &mut pos)?;
     skip_ws(bytes, &mut pos);
@@ -249,6 +273,19 @@ pub fn json_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_byte_order_mark_is_ignored() {
+        assert_eq!(parse_json("\u{feff}true"), Ok(JsonValue::Bool(true)));
+    }
+
+    #[test]
+    fn deep_nesting_is_an_error_instead_of_a_crash() {
+        let nested = |depth: usize| "[".repeat(depth) + &"]".repeat(depth);
+        assert!(parse_json(&nested(MAX_DEPTH)).is_ok());
+        assert!(parse_json(&nested(400_000)).is_err());
+        assert!(parse_json(&format!("\"{}\"", "[".repeat(1_000))).is_ok());
+    }
 
     fn string(input: &str) -> Result<String, String> {
         match parse_json(input)? {

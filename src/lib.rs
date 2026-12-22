@@ -1,5 +1,7 @@
 //! Deterministic validator, constraint compiler, graph reducer, and token minimizer for JIT doc trees.
 
+pub mod agents;
+pub mod checks;
 pub mod config;
 pub mod content;
 pub mod dominator;
@@ -12,6 +14,7 @@ pub mod json_min;
 pub mod parser;
 pub mod reduce;
 pub mod render;
+mod shell;
 pub mod tokens;
 mod unicode_tables;
 
