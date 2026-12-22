@@ -31,8 +31,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn print_help() {
-    println!(
+fn print_help() -> Result<(), String> {
+    print(
         "\
 jit-doc-tree — deterministic JIT documentation tree validator, constraint compiler & token minimizer
 
@@ -76,7 +76,7 @@ OPTIONS:
     --out-json <PATH>                   (report) Write full JSON bundle
     --out-mermaid <PATH>                (report) Write collapsed Mermaid flowchart
     --out-md <PATH>                     (report) Write Markdown report"
-    );
+    )
 }
 
 struct CliOpts {
@@ -115,11 +115,11 @@ fn parse_args() -> Result<Option<CliOpts>, String> {
 fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<CliOpts>, String> {
     let mut args = iter.into_iter();
     let Some(sub) = args.next() else {
-        print_help();
+        print_help()?;
         return Err("missing subcommand".to_string());
     };
     if matches!(sub.as_str(), "-h" | "--help") {
-        print_help();
+        print_help()?;
         return Ok(None);
     };
     let rest: Vec<String> = args.collect();
@@ -157,7 +157,7 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<Cli
         let arg = rest[i].as_str();
         match arg {
             "-h" | "--help" => {
-                print_help();
+                print_help()?;
                 return Ok(None);
             }
             "--collapse-leaves" => opts.collapse_leaves = true,
@@ -314,17 +314,21 @@ fn write_or_print(path: Option<&Path>, text: &str) -> Result<(), String> {
         }
         fs::write(p, text).map_err(|e| format!("write {}: {e}", p.display()))?;
     } else {
-        let mut out = std::io::stdout().lock();
-        let newline = if text.ends_with('\n') { "" } else { "\n" };
-        match std::io::Write::write_all(&mut out, format!("{text}{newline}").as_bytes()) {
-            // The reader, such as `head`, has what it wanted.
-            Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
-                return Err(format!("write stdout: {error}"));
-            }
-            _ => {}
-        }
+        print(text)?;
     }
     Ok(())
+}
+
+fn print(text: &str) -> Result<(), String> {
+    let mut out = std::io::stdout().lock();
+    let newline = if text.ends_with('\n') { "" } else { "\n" };
+    match std::io::Write::write_all(&mut out, format!("{text}{newline}").as_bytes()) {
+        // The reader, such as `head`, has what it wanted.
+        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+            Err(format!("write stdout: {error}"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The folder whose tasks load an instruction file by themselves: `""` for every task, or the folder of a nested
@@ -398,7 +402,9 @@ fn run_validate(
         if as_json {
             eprintln!("{line}");
         } else {
-            println!("{line}");
+            if let Err(error) = print(&line) {
+                eprintln!("error: {error}");
+            }
         }
     };
     let m = &bundle.reduced.metrics;
@@ -1006,7 +1012,9 @@ fn run() -> Result<ExitCode, String> {
             &options,
         )?;
         let rendered = jit_doc_tree::fix::render_outcome(&outcome);
-        print!("{}", rendered.stdout);
+        if !rendered.stdout.is_empty() {
+            print(&rendered.stdout)?;
+        }
         eprint!("{}", rendered.stderr);
         return Ok(ExitCode::from(rendered.exit_code));
     }
@@ -1098,7 +1106,7 @@ fn run() -> Result<ExitCode, String> {
             } else if let Some(p) = &opts.out {
                 write_or_print(Some(p), &md)?;
             } else {
-                print!("{md}");
+                print(&md)?;
             }
             Ok(ExitCode::SUCCESS)
         }

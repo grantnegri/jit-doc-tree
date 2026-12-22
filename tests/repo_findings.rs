@@ -490,3 +490,24 @@ fn a_cheap_route_must_be_readable_through_the_scope_that_reaches_it() {
     let out = text(&repo.run(&["fix", "--fat-hub-bypasses"]));
     assert!(out.contains("2 routes drafted"), "{out}");
 }
+
+/// Agents pipe long output into `head`.
+#[cfg(unix)]
+#[test]
+fn a_reader_that_stops_early_is_not_an_error() {
+    let repo = Repo::new(&[("AGENTS.md", "# Root\n")]);
+    for command in [
+        "--help", "validate", "compile", "graph", "report", "fix", "agents",
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = Command::new(env!("CARGO_BIN_EXE_jit-doc-tree"))
+            .arg(command)
+            .arg("--repo")
+            .arg(&repo.0)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{command}: {}", text(&out));
+    }
+}
