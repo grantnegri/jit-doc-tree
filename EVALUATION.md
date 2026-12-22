@@ -133,6 +133,7 @@ On 2026-12-22, `jit-doc-tree agents` ran on the untouched pinned commits of the 
 | What the client does with the root `AGENTS.md` | Repositories |
 | --- | --- |
 | Claude Code skips it, because a `CLAUDE.md` beside it does not import it | 5 / 35: `activepieces/activepieces`, `CopilotKit/CopilotKit`, `ruvnet/ruflo`, `ruvnet/RuView`, `Yeachan-Heo/oh-my-claudecode` |
+| Antigravity cuts it at 24,000 bytes | 11 / 35: the four below, and `BerriAI/litellm`, `can1357/oh-my-pi`, `career-ops-hq/career-ops`, `cheaper-inference/OmniRoute`, `dyad-sh/dyad`, `getpaseo/paseo`, `ruvnet/ruflo` |
 | Codex cuts it at 32,768 bytes | 4 / 35: `code-yeongyu/oh-my-openagent`, `nanocoai/nanoclaw`, `tinyhumansai/openhuman`, `xerj-org/xerj` |
 
 - The clients were not run. The counts apply their documented loading rules to the files.

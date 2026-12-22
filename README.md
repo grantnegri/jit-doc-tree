@@ -22,7 +22,7 @@ The entry-point report also shows what readers can reach from a repository READM
 
 ## Did your agent get the rules?
 
-A rule in `AGENTS.md` does nothing if the agent never receives it. Claude Code skips `AGENTS.md` when there is a `CLAUDE.md` that does not import it. Codex stops reading at 32 KB. Gemini CLI reads only `GEMINI.md` until you tell it otherwise. None of this looks like an error; the agent just seems to ignore you.
+A rule in `AGENTS.md` does nothing if the agent never receives it. Claude Code skips `AGENTS.md` when there is a `CLAUDE.md` that does not import it. Codex stops reading at 32 KB, and Antigravity cuts each file at 24,000 bytes. Gemini CLI reads only `GEMINI.md` until you tell it otherwise. None of this looks like an error; the agent just seems to ignore you.
 
 `jit-doc-tree agents` shows what each one loads, and changes nothing. From an example repository, shortened:
 
@@ -33,15 +33,17 @@ Codex        AGENTS.md    38.2 KB  CUT at line 444
 Claude Code  CLAUDE.md       11 B
              AGENTS.md    38.2 KB  imported by CLAUDE.md
 Gemini CLI   nothing: it looks for GEMINI.md here
+Antigravity  AGENTS.md    38.2 KB  CUT at line 330
 
 Problems
   AGENTS.md is cut at line 444, under "## Releases": Codex reads 32768 bytes
+  AGENTS.md is cut at line 330, under "## Area 27": Antigravity reads 24000 bytes
   .claude/settings.json runs scripts/guard.sh on PreToolUse, and that file does not exist
 ```
 
 It also reads your agent hooks, permission rules, Git hooks and CI. It reports a hook whose script is missing or cannot run, and lists the firm rules that name something no check mentions, so you can turn the important ones into a hook.
 
-On 35 widely used repositories that have an `AGENTS.md`, Claude Code skipped it in 5 and Codex cut it short in 4. [See the method](EVALUATION.md#what-agents-receive-in-35-repositories).
+On 35 widely used repositories that have an `AGENTS.md`, Antigravity cuts it short in 11, Codex cuts it in 4 and Claude Code skips it in 5. [See the method](EVALUATION.md#what-agents-receive-in-35-repositories).
 
 No tool can make a model obey a sentence. This one shows whether the sentence arrived, and whether anything besides the model's memory enforces it.
 

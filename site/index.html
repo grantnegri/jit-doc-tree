@@ -14,7 +14,7 @@
 <meta property="og:image" content="https://jit-doc-tree.pennant.run/social.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="One AGENTS.md as three agents receive it: Codex gets the first part, Claude Code gets all of it, Gemini CLI gets none.">
+<meta property="og:image:alt" content="One AGENTS.md as four agents receive it: Claude Code gets all of it, Codex most of it, Antigravity the first part and Gemini CLI none.">
 <meta name="twitter:card" content="summary_large_image">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
 <meta name="color-scheme" content="light dark">
@@ -73,9 +73,9 @@ header a { padding: .5rem 0; }
 
 /* One file, three readers */
 .readers { align-self: center; width: 100%; max-width: 36rem; }
-.readers ul { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(.625rem, 2.5vw, 1.5rem); }
-.readers li { font-size: .9375rem; line-height: 1.35; }
-.readers strong { display: block; margin-bottom: .625rem; white-space: nowrap; font-size: clamp(.8125rem, 4vw, .9375rem); }
+.readers ul { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: clamp(.5rem, 2vw, 1.125rem); }
+.readers li { font-size: clamp(.8125rem, 3.6vw, .9375rem); line-height: 1.35; }
+.readers strong { display: block; margin-bottom: .625rem; white-space: nowrap; font-size: clamp(.6875rem, 3.4vw, .9375rem); }
 .readers svg { display: block; width: 100%; height: auto; margin-bottom: .5rem; overflow: visible; }
 figcaption { margin-top: 1.25rem; }
 .paper { fill: var(--sheet); stroke: var(--edge); }
@@ -86,7 +86,8 @@ figcaption { margin-top: 1.25rem; }
 .key { display: inline-block; padding: 0 .25em; background: var(--mark); color: var(--mark-ink); }
 @media (prefers-reduced-motion: no-preference) {
   .got { animation: read 1.1s .25s linear backwards; }
-  .got.part { animation-duration: .7s; }
+  .got.most { animation-duration: .9s; }
+  .got.part { animation-duration: .65s; }
   @keyframes read { from { clip-path: inset(0 0 100% 0); } }
 }
 
@@ -165,39 +166,47 @@ footer .button { margin: 0 0 1.25rem; }
     <svg width="0" height="0" style="position:absolute" aria-hidden="true">
       <defs>
         <path id="ah" d="M14 26h70M14 110h54M14 206h62"/>
-        <path id="ab" d="M14 42h128M14 54h118M14 66h130M14 78h84M14 126h124M14 138h130M14 150h112M14 162h128M14 174h60M14 222h130M14 234h118"/>
+        <path id="ab" d="M14 42h128M14 54h118M14 66h130M14 78h84M14 126h124M14 138h130M14 150h112M14 162h128M14 174h60M14 222h130"/>
         <path id="bh" d="M14 290h58"/>
-        <path id="bb" d="M14 246h126M14 258h88M14 306h130M14 318h116M14 330h128M14 342h122M14 354h70"/>
+        <path id="bb" d="M14 234h118M14 246h126M14 258h88M14 306h130"/>
+        <path id="cb" d="M14 322h116M14 334h128M14 346h122M14 358h70"/>
       </defs>
     </svg>
     <ul>
-      <li><strong>Codex</strong>
-        <svg viewBox="0 0 160 398" aria-hidden="true">
-          <path class="paper" d="M.5 .5h159v239.500h-159z"/>
-          <g class="got part"><use href="#ah" class="wash"/><use href="#ab" class="wash"/><use href="#ah" class="head"/><use href="#ab" class="body"/></g>
-          <g transform="translate(5 15) rotate(3 80 240)"><path class="paper" d="M.5 240h159v135.500h-159z"/><use href="#bh" class="head"/><use href="#bb" class="body"/></g>
-        </svg>
-        Cut at its size limit</li>
       <li><strong>Claude Code</strong>
         <svg viewBox="0 0 160 398" aria-hidden="true">
           <path class="paper" d="M.5 .5h159v375h-159z"/>
-          <g class="got"><use href="#ah" class="wash"/><use href="#ab" class="wash"/><use href="#bh" class="wash"/><use href="#bb" class="wash"/><use href="#ah" class="head"/><use href="#ab" class="body"/><use href="#bh" class="head"/><use href="#bb" class="body"/></g>
+          <g class="got"><use href="#ah" class="wash"/><use href="#ab" class="wash"/><use href="#bh" class="wash"/><use href="#bb" class="wash"/><use href="#cb" class="wash"/><use href="#ah" class="head"/><use href="#ab" class="body"/><use href="#bh" class="head"/><use href="#bb" class="body"/><use href="#cb" class="body"/></g>
         </svg>
         Gets it all through <code>CLAUDE.md</code></li>
+      <li><strong>Codex</strong>
+        <svg viewBox="0 0 160 398" aria-hidden="true">
+          <path class="paper" d="M.5 .5h159v313.5h-159z"/>
+          <g class="got most"><use href="#ah" class="wash"/><use href="#ab" class="wash"/><use href="#bh" class="wash"/><use href="#bb" class="wash"/><use href="#ah" class="head"/><use href="#ab" class="body"/><use href="#bh" class="head"/><use href="#bb" class="body"/></g>
+          <g transform="translate(4 14) rotate(3 80 314)"><path class="paper" d="M.5 314h159v61.5h-159z"/><use href="#cb" class="body"/></g>
+        </svg>
+        Cut at 32&nbsp;KB</li>
+      <li><strong>Antigravity</strong>
+        <svg viewBox="0 0 160 398" aria-hidden="true">
+          <path class="paper" d="M.5 .5h159v229.5h-159z"/>
+          <g class="got part"><use href="#ah" class="wash"/><use href="#ab" class="wash"/><use href="#ah" class="head"/><use href="#ab" class="body"/></g>
+          <g transform="translate(4 14) rotate(3 80 230)"><path class="paper" d="M.5 230h159v145.5h-159z"/><use href="#bh" class="head"/><use href="#bb" class="body"/><use href="#cb" class="body"/></g>
+        </svg>
+        Cut at 24&nbsp;KB</li>
       <li><strong>Gemini CLI</strong>
         <svg viewBox="0 0 160 398" aria-hidden="true">
           <path class="paper" d="M.5 .5h159v375h-159z"/>
-          <use href="#ah" class="head"/><use href="#ab" class="body"/><use href="#bh" class="head"/><use href="#bb" class="body"/>
+          <use href="#ah" class="head"/><use href="#ab" class="body"/><use href="#bh" class="head"/><use href="#bb" class="body"/><use href="#cb" class="body"/>
         </svg>
-        Never receives it</li>
+        Never gets it</li>
     </ul>
-    <figcaption class="note">The same <code>AGENTS.md</code> in an example repository. <span class="key">Highlighted lines</span> reached the agent.</figcaption>
+    <figcaption class="note">The same 38&nbsp;KB <code>AGENTS.md</code> in an example repository. <span class="key">Highlighted lines</span> reached the agent.</figcaption>
   </figure>
 </div>
 
 <section aria-labelledby="now">
   <h2 id="now">See What Your Agents Get Now</h2>
-  <p>In 35 widely used repositories that have an <code>AGENTS.md</code>, Claude Code skips the file in 5 and Codex cuts it short in 4. <a href="https://github.com/grantnegri/jit-doc-tree/blob/main/EVALUATION.md#what-agents-receive-in-35-repositories">See the method</a>.</p>
+  <p>In 35 widely used repositories that have an <code>AGENTS.md</code>, Antigravity cuts the file short in 11, Codex cuts it in 4 and Claude Code skips it in 5. <a href="https://github.com/grantnegri/jit-doc-tree/blob/main/EVALUATION.md#what-agents-receive-in-35-repositories">See the method</a>.</p>
   <p>Run this in your repository. It changes nothing.</p>
   <div class="copyable run"><code>jit-doc-tree agents</code><button type="button" hidden aria-label="Copy the agents command">Copy</button></div>
   <p class="note" id="example">Example output, shortened</p>
@@ -206,6 +215,7 @@ footer .button { margin: 0 0 1.25rem; }
 <span><b>Claude Code</b>  CLAUDE.md       11 B</span>
 <span class="sub">             AGENTS.md    38.2 KB  imported by CLAUDE.md</span>
 <span><b>Gemini CLI</b>   nothing: it looks for GEMINI.md here</span>
+<span><b>Antigravity</b>  AGENTS.md    38.2 KB  <b>CUT at line 330</b></span>
 <span></span>
 <span><b>Firm rules</b> ("never", "must", "always") in those files: 2</span>
 <span class="sub">  1: a check mentions something the rule names</span>
@@ -214,6 +224,7 @@ footer .button { margin: 0 0 1.25rem; }
 <span></span>
 <span><b>Problems</b></span>
 <span class="sub">  AGENTS.md is cut at line 444, under "## Releases": Codex reads 32768 bytes</span>
+<span class="sub">  AGENTS.md is cut at line 330, under "## Area 27": Antigravity reads 24000 bytes</span>
 <span class="sub">  .claude/settings.json runs scripts/guard.sh on PreToolUse, and that file does not exist</span></pre>
   <!-- END EXAMPLE OUTPUT -->
   <div class="halves">
