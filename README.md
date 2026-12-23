@@ -89,17 +89,18 @@ To list what your docs say today and what they repeat, run `jit-doc-tree invento
 
 Ask for a plan first:
 
-> Use the jit-doc-tree skill to reorganize this repository's documentation. Show me the plan and any conflicts before you edit.
+> Use the jit-doc-tree skill to init this repository's documentation. Show me the plan and any conflicts before you edit.
 
-The skill walks your agent through five jobs:
+This is a long job that runs once, and it can stop and go on. The skill walks your agent through it:
 
-1. List every statement in your current docs, and spot repeats.
-2. Check facts against your code, and drop what is out of date.
-3. Ask you about conflicts it can't settle, as question cards.
-4. Move everything into a small startup file and short linked guides.
-5. Account for every original statement: kept as it was, moved and reworded, or dropped for a reason you can read.
+1. Judge every statement in your docs against your code: true, wrong, a rule, or unclear.
+2. Collect real tasks from your issues and commits, and design the guides around them.
+3. Ask you once about everything it can't settle.
+4. Move the text, and account for every original statement: kept, moved, corrected, or dropped for a reason you can read.
+5. Test old and new docs with fresh agents on tasks the design never saw.
+6. Link each true statement to the code that proves it.
 
-You review the result like any other diff. It needs no special format, only ordinary Markdown links, headings and tables.
+You review the result like any other diff. Your docs stay ordinary Markdown. The links go in one file that only the tool writes.
 
 When an agent keeps ignoring a rule, ask this instead:
 
@@ -120,7 +121,15 @@ An agent sent to one section of a guide sees only the links inside that section.
 jit-doc-tree validate --repo . --root AGENTS.md
 ```
 
-Run it in CI or before each push, and a change that breaks a route fails there. [How to add it](REFERENCE.md#ci-and-pre-push-integration).
+After an `init`, run the wider check on each change instead:
+
+```bash
+jit-doc-tree audit
+```
+
+It lists the statements whose code changed, and shows new sentences beside others on the same subject. Your agent reads those few again, not all your docs. It cannot see a statement that nobody linked to code, and it prints how many there are. [What it checks](REFERENCE.md#audit-once-then-check-each-change).
+
+Run either in CI or before each push, and a change that breaks a route fails there. [How to add it](REFERENCE.md#ci-and-pre-push-integration).
 
 The report also shows what readers can reach from your README, a folder index, local instructions or a skill, where branches overlap, and which documents still need a route.
 
@@ -137,6 +146,7 @@ The report also shows what readers can reach from your README, a folder index, l
 | Use the commands, configure the checker or add a CI gate | [Technical reference](REFERENCE.md) |
 | Check what each agent loads, and what enforces the rules | [What each agent loads](REFERENCE.md#what-each-agent-loads) |
 | Find code names and files that your guides use and your repository no longer has | [Names that are gone from the code](REFERENCE.md#names-that-are-gone-from-the-code) |
+| Audit all docs once, then check each change | [Audit once, then check each change](REFERENCE.md#audit-once-then-check-each-change) |
 | Write a route that stays visible in a partial read | [Route authoring](REFERENCE.md#authoring-routes-and-directives) |
 | Repeat the scoped-read example or inspect the benchmark inputs | [Evaluation](EVALUATION.md) |
 | Find code that was written twice instead of reused | [untangle](https://github.com/grantnegri/untangle) |

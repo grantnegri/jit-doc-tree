@@ -145,6 +145,8 @@ A new row goes to the route table or navigation list whose entries share the tar
 | `names` | List the code names and file paths in guides that the repository no longer has, with what they were probably renamed to. Exits `0` whatever it finds. See [Names that are gone from the code](#names-that-are-gone-from-the-code) | text (`json` supported, or `--json`) |
 | `preserve` | Compare the documents with `--before REV` (default `HEAD`): exits `1` until each earlier statement copy is present (tracking multiplicity, link presence and external URLs) or listed in `--ledger` as `<id> moved <path>[#<anchor>]`, `<id> corrected <reason>` or `<id> dropped <reason>`. Moved checks keep code spans, external URLs and numbers inside `<path>` (or its `#<anchor>` section), and files deleted behind new `exclude_prefixes` are still checked. When a statement that several documents repeated loses a copy and an identical statement still stands in another document, no ledger line is needed; the count prints as `deduped`. Code spans compare without line continuations and spacing, and a code-span path equals a link to the same file. A file replaced by a symlink to a kept file keeps its statements. An ID with several copies prints once with its copies. `relinked` lists statements whose words stayed but whose local link now names something else, and code spans that became links; `left_startup` lists rules kept word for word that no longer load for the same tasks and that no route from startup reaches, while `left_startup_routed` counts those whose new document a route reaches. A rule moved from the root file into a nested `AGENTS.md` has left root startup. The report ends with the number of open `jit-open-conflict` markers and their lines. None of these fails the check | Plain text |
 | `fix` | Draft (and with `--apply`, write) routes from the owner described under [Repair Orphans and Fat Hubs Automatically](#repair-orphans-and-fat-hubs-automatically). It skips reserved scanned folders (`agents/`, `skills/`, `.changeset/`, etc.), writes nothing on a VitePress `layout: home` page, holds rows that would push an instruction file over its byte limit, and does not write to `read_only_files`, to a file whose opening comment says it is generated, or inside a tool's `BEGIN`/`END` block. It creates no index in a Git-ignored folder or one that a documentation site publishes (Mintlify, Fumadocs, Docusaurus, MkDocs, VitePress, Sphinx, mdBook, Antora, Astro, Hugo, Read the Docs) or that a `docs` check script in `package.json` names; `--apply` rolls back, naming the measure that rose or the edit that had no effect, if orphans, dead links, cycles or byte limits get worse | Plain text |
+| `init` | Track a one-time audit and reorganization, and link the true statements to their proof. It judges and writes nothing in your docs. See [Audit once, then check each change](#audit-once-then-check-each-change) | text |
+| `audit` | List the statements whose proof a change touched and the new ones beside others on the same subject, then run `validate`. Exits `1` when a statement needs a recheck, a link matches no statement, or `validate` fails | text (`json` supported, or `--json`) |
 
 ### Options
 
@@ -164,12 +166,17 @@ A new row goes to the route table or navigation list whose entries share the tar
 | `--skills-dir <DIR>` | None | Audit an explicit skills directory (repeatable) |
 | `--collapse-leaves` | Off | Group terminal leaf guides by subsystem under each router in Mermaid output |
 | `--format <FMT>` | Subcommand-specific | `json`, `mermaid`, `dot`, or `markdown` |
-| `--json` | Off | Emit machine-readable JSON from `validate` or `names` |
+| `--json` | Off | Emit machine-readable JSON from `validate`, `names` or `audit` |
 | `--out <PATH>` | `stdout` | Write primary command output to `<PATH>` |
 | `--out-json <PATH>` | None | (`report`) Write complete compiled + reduced JSON snapshot for `render-explorer.py` |
 | `--out-mermaid <PATH>` | None | (`report`) Write collapsed Mermaid flowchart |
 | `--out-md <PATH>` | None | (`report`) Write Markdown audit report |
 | `--before <REV>` | `HEAD` | (`preserve`) Revision that holds the original documents |
+| `--before <REV>` | Where the branch left the default branch | (`audit`) What the change started from. On the default branch: the last commit, or with `--rev` the one before it |
+| `--work <DIR>` | None | (`init`) Folder outside the repository that holds the run. The first run makes it |
+| `--again` | Off | (`init`) Start over in a repository that has links |
+| `--verdicts <PATH>` | None | (`audit`, with `--save`) A file of verdicts, or a folder of `.txt` files |
+| `--save` | Off | (`init`, `audit`) Write `.jit-doc-tree.links`. Refused while something that was listed has no verdict |
 | `--ledger <PATH>` | None | (`preserve`) Where reworded statements went and why others were dropped |
 | `--apply` | Off | (`fix`) Write the drafted routes instead of only printing them |
 | `--folder-indexes` | Off | (`fix`) Build `DOC-INDEX.md` folder indexes for orphans that no existing file owns |
@@ -223,6 +230,44 @@ jit-doc-tree names --repo . --rev HEAD --json
 **JSON.** `guides`, `checked` and `paths` count documents, distinct code names and distinct paths. `history` is `false` when the history could not settle a missing name. `missing` lists every place with its `name`, `kind` (`name` or `path`), the guide's `path`, `line`, `gone` (`true`, `false`, or `null` when unknown) and `near`, those that are gone first.
 
 **As a gate.** `validate` does not look at names unless `.jit-doc-tree.toml` sets `validate_names = true`. It then fails on each name or path that is gone, never on one that was not in the code when written, and adds `gone_names` to its summary and JSON. It also fails when it cannot tell, so give a CI checkout its full history (`fetch-depth: 0` for `actions/checkout`).
+
+---
+
+## Audit Once, Then Check Each Change
+
+`init` follows one long audit of all documents. `audit` is the small check afterwards. An agent or a person does the reading and judging, with [the skill](#install-the-agent-skill); the tool prepares the lists, checks that nothing was left out, and never says that a sentence is false.
+
+```bash
+jit-doc-tree init --repo . --work ../docs-audit          # begin, and later see what is left
+jit-doc-tree init --repo . --work ../docs-audit --save   # link the statements to their proof
+jit-doc-tree audit --repo .                              # on each change
+```
+
+**Stages of `init`.** Nothing is stored about progress: each run works it out from the files in `--work` and the repository.
+
+| Stage | Done when |
+| --- | --- |
+| `before` | Every statement at the starting commit has a verdict in `verdicts/*.txt`, and the evidence for the true ones exists |
+| `tasks` | `tasks.txt` and `held.txt` each have a task, and share none |
+| `text` | `preserve` passes with `ledger.md`, and no statement judged wrong still stands |
+| `after` | The same as `before`, for the documents as they are now |
+| `trial` | `results.txt` has a run of every held task on the old and the new docs. The averages are printed side by side |
+| `links` | `.jit-doc-tree.links` matches the verdicts |
+
+`--save` needs `before`, `text` and `after`.
+
+**Verdicts.** One a line: `<id> true <places>`, `<id> wrong|rule|unclear|record|gone <reason>`, or `<id> no-claim`. IDs come from `inventory`. A document, or a folder with its last `/`, can be a `record` as a whole, and `sealed_prefixes` are. A place is `src/a.rs:12-14`, `src/a.rs:12`, a file or folder without lines (which proves only that it is there), or a web address (which gives no link). Separate places with commas; a note follows ` -- `. A place with lines may have at most 40 lines and must stand once in its file, and a document cannot be one.
+
+**Links.** `.jit-doc-tree.links` has a line for each statement and place: the statement's ID, a fingerprint of the proving lines, their count without blank ones, where they were, and the file. Commit it. It is written only by the tool and no agent loads it. The ID survives a move to another guide, and the fingerprint survives lines that shift or are indented anew. When a file is renamed, the lines are found in the one other file of its kind that has them.
+
+**What `audit` lists.**
+
+- **Recheck:** the proving lines are not in the file any more, or the file is gone. If one other file has them now, it says where.
+- **Link without a statement:** the sentence was reworded or taken out. It shows what the sentence said, and the new one that reads most like it.
+- **New or edited:** each statement that `--before` did not have, with up to three others that name the same thing in a code span or share half of their words. A name that more than 12 statements use is no subject. These do not fail the check.
+- Everything `validate` checks, and the [names that are gone](#names-that-are-gone-from-the-code) when the clone has the history.
+
+**What it cannot see.** Statements without a link (it prints their number), code that nobody linked, facts from outside the repository, and a sentence whose proof covers only part of what it says. In a replay of 27 linked statements in one repository over 12 weeks and 2,716 commits, it listed 7: 3 were out of date and 4 still true. It missed at least 4 that had become partly wrong, each linked only to a number or a name and not to the behavior the sentence described.
 
 ---
 
@@ -368,6 +413,8 @@ set -euo pipefail
 jit-doc-tree validate --repo . --rev HEAD --root AGENTS.md
 ```
 
+After `init`, use `audit` in place of `validate`, which it includes: `jit-doc-tree audit --repo . --rev HEAD`. In CI, fetch the full history (`fetch-depth: 0`), so that it finds where the branch began.
+
 <details>
 <summary><strong>GitHub Actions workflow (<code>.github/workflows/docs.yml</code>)</strong></summary>
 
@@ -404,6 +451,9 @@ jit-doc-tree/
 │   ├── agents.rs                               # Which instruction files each agent client loads
 │   ├── checks.rs                               # Agent hooks, permission rules, Git hooks and CI
 │   ├── config.rs                               # Zero-dep .jit-doc-tree.toml parser & defaults
+│   ├── init.rs                                 # How far a one-time audit has come
+│   ├── audit.rs                                # What a change asks to read again
+│   ├── proof.rs                                # Verdicts, and links from statements to code
 │   ├── names.rs                                # Code names and paths in guides that are gone
 │   ├── names/history.rs                        # Whether the code had a name when a line was written
 │   ├── names/paths.rs                          # Whether Git once had a path that a guide names
@@ -419,6 +469,7 @@ jit-doc-tree/
 │   └── unicode_tables.rs                       # Unicode categories the slugifier keeps or drops
 ├── tests/
 │   ├── agents.rs                               # What clients load, broken hooks and unchecked rules
+│   ├── audit.rs                                # A one-time audit, and what later changes list
 │   ├── names.rs                                # Names that are gone, never here or impossible to tell
 │   └── rev_validate.rs                         # Git revision vs. dirty-worktree parity suite
 └── skills/jit-doc-tree/                        # Portable coding-agent skill bundle
@@ -428,7 +479,8 @@ jit-doc-tree/
     │   ├── render-explorer.py                  # Standalone Before/After HTML diff generator
     │   └── check-skill.py                      # Documented CLI & directive smoke test
     └── references/
-        ├── restructure.md                      # Steps for reorganizing scattered or monolithic docs
+        ├── init.md                             # Stages of the one-time audit and reorganization
+        ├── audit.md                            # The small check on each change
         ├── loading.md                          # Steps for finding out why an agent ignores its rules
         ├── prune.md                            # Steps for pruning agent instructions on request
         ├── explorer-template.html              # Interactive single-file explorer UI

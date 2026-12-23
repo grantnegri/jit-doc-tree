@@ -40,7 +40,7 @@ Go through every statement that loads at startup, then the guides the owner put 
 | A decision, preference, outside constraint, exact command or trap that reading the code would not reveal | Keep it. Add the reason when the history or the owner supplies one |
 | Describes folders, the stack or code the agent will read anyway | Drop it, naming where it can be seen |
 | One rule given in several places | Keep it once: in the startup file when every task needs it, otherwise in the guide for that task. Between startup files that load together, keep it in the widest one it is true for. Link to it from the others. First check that every client that loaded a removed copy still loads the rule or a route to it. `inventory` lists word-for-word repeats; read for the same rule in other words |
-| Differs from another statement | A narrower file may override a wider one on purpose. Otherwise settle it with [steps 2 and 3](restructure.md#2-find-out-what-is-true) of the reorganization guide. Ask when the newer statement loosens a restriction, or when you cannot tell which is newer |
+| Differs from another statement | A narrower file may override a wider one on purpose. Otherwise settle it with [stages 2 and 5](init.md#2-give-every-statement-a-verdict) of the reorganization guide. Ask when the newer statement loosens a restriction, or when you cannot tell which is newer |
 | A tool could check it | Find the check, or propose a lint, test, hook or permission rule. Drop the text once the check has rejected a violation and binds every client that loads the text; a hook in one client does not stop the others. Keep one plain sentence when an agent should know before it tries. In a plan, name the check and say whether you saw it reject anything |
 | A procedure used for some tasks | Move it to a skill or to the guide that owns the task |
 | Applies to one area of the code | Move it to that directory's instruction file or a path-scoped rule |
@@ -60,7 +60,7 @@ Go through every statement that loads at startup, then the guides the owner put 
 
 Keep approval steps for destructive, irreversible, production, spending and outside-facing actions, even when they read as excess caution. Keep rules that protect people, secrets or data too, however rarely they apply: recent sessions will not show the need for them.
 
-A rule you cannot explain is a question for the owner. So is anything that records their taste, since a model without it falls back on its own defaults. Quote the statement with its file and line, say what you found and what you recommend, and ask as in [step 3](restructure.md#3-ask-about-what-the-evidence-does-not-settle) of the reorganization guide. If you cannot ask, put the questions in the plan and leave those statements alone.
+A rule you cannot explain is a question for the owner. So is anything that records their taste, since a model without it falls back on its own defaults. Quote the statement with its file and line, say what you found and what you recommend, and ask as in [stage 5](init.md#5-ask-the-owner-once) of the reorganization guide. If you cannot ask, put the questions in the plan and leave those statements alone.
 
 Size is no reason to remove a rule that still does something. Claude Code's documentation advises under 200 lines for each `CLAUDE.md`. That is advice; the byte limits `validate` checks are limits set by clients.
 
@@ -73,7 +73,7 @@ Give the owner:
 - the sections you went through and the ones you did not;
 - the open questions.
 
-Edit after they choose, unless they asked you to go straight through. For tracked files, first record the base commit and the inventory as in [step 1](restructure.md#1-check-repo-gates-set-the-scope-and-record-the-starting-point), then edit as in [step 5](restructure.md#5-move-the-text) and account for the changes with `preserve`. Give the evidence in each ledger reason:
+Edit after they choose, unless they asked you to go straight through. For tracked files, first record the base commit and save the output of `inventory`, then edit as in [stage 7](init.md#7-move-the-text-and-prove-nothing-was-lost) and account for the changes with `preserve`. Give the evidence in each ledger reason:
 
 ```text
 7b8fb974df dropped folder layout; visible from the repository root

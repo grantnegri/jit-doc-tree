@@ -18,7 +18,7 @@ It lists the instruction files each agent loads at startup, where a size limit c
 |---|---|
 | `AGENTS.md` is not loaded because there is a `CLAUDE.md` or `GEMINI.md` | Add the import that the message gives, or replace that file with a symlink when it has nothing of its own. Compare the two first: they may disagree |
 | `nothing: it looks for GEMINI.md here` | If the team uses Gemini CLI, set `context.fileName` to `["AGENTS.md"]` in `.gemini/settings.json`. Otherwise ignore it, or name the agents you use with `--agent` |
-| A file is cut | Move task detail into guides with [the reorganization steps](restructure.md). Until then, move the rules that matter most above the cut |
+| A file is cut | Move task detail into guides with [the reorganization steps](init.md). Until then, move the rules that matter most above the cut |
 | A file loads only from its own folder | Move a rule that every task needs up to the root. Otherwise start the agent in that folder |
 | An import that does not exist | Correct the path or delete the line |
 
