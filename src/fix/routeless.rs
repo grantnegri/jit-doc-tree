@@ -1,10 +1,13 @@
 //! Documents that no task opens by a route of its own: a record of one day or one release, a translation or an exact
 //! copy of another document, a test's input, a legal text, evidence kept from a check, and a form that the code host fills
-//! in. `fix` counts them by kind instead of drafting a row for each.
+//! in, and a page that says it is archived or replaced. `fix` counts them by kind instead of drafting a row for each.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+
+use super::target::{body_after_frontmatter, first_sentence, frontmatter_lines};
+use crate::tokens::{markdown_lines, parse_atx_heading, strip_md_links_and_code};
 
 /// ISO 639-1 language codes, without `en`: the English page is the one that others translate.
 const LANGUAGES: &str = "aa ab ae af ak am an ar as av ay az ba be bg bh bi bm bn bo br bs ca ce ch co cr cs cu cv cy \
@@ -125,6 +128,182 @@ fn is_forge_template(path: &str) -> bool {
     })
 }
 
+/// Words that say a page is out of use, when they are about the page itself.
+const RETIRED: [&str; 5] = [
+    "archived",
+    "superseded",
+    "obsolete",
+    "retired",
+    "historical",
+];
+
+/// What a page calls itself: "This runbook is archived."
+const PAGE_WORDS: [&str; 18] = [
+    "page",
+    "document",
+    "doc",
+    "file",
+    "guide",
+    "runbook",
+    "playbook",
+    "plan",
+    "spec",
+    "specification",
+    "design",
+    "proposal",
+    "readme",
+    "note",
+    "adr",
+    "rfc",
+    "checklist",
+    "tutorial",
+];
+
+/// Whether `text`, in lowercase, starts by saying that its subject is out of use. "Archived plans live here" speaks of
+/// other things, and a page that is only deprecated still holds until something replaces it.
+fn says_retired(text: &str) -> bool {
+    let mut words = text
+        .split(|c: char| c.is_whitespace() || "—–".contains(c))
+        .filter(|word| !word.is_empty())
+        .skip_while(|word| matches!(*word, "now" | "been" | "being" | "fully" | "since"));
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let word = first.trim_matches(|c: char| !c.is_alphanumeric());
+    let stops = first.ends_with(|c: char| !c.is_alphanumeric());
+    let next = words.next().unwrap_or_default();
+    let goes_on = next.is_empty()
+        || !next.starts_with(char::is_alphanumeric)
+        || matches!(
+            next,
+            "by" | "in" | "on" | "as" | "since" | "and" | "with" | "after" | "from" | "for"
+        );
+    match word {
+        "replaced" => matches!(next, "by" | "with"),
+        "deprecated" => {
+            (stops || goes_on)
+                && [
+                    "use",
+                    "see",
+                    "replaced",
+                    "superseded",
+                    "favor",
+                    "favour",
+                    "instead",
+                ]
+                .iter()
+                .any(|cue| {
+                    text.split(|c: char| !c.is_alphanumeric())
+                        .any(|word| word == *cue)
+                })
+        }
+        "no" => {
+            next == "longer" && {
+                let rest = words.next().unwrap_or_default();
+                ["maintained", "used", "current", "valid", "applies", "in"]
+                    .iter()
+                    .any(|word| rest.starts_with(word))
+            }
+        }
+        "kept" => text.contains("for history") || text.contains("for historical"),
+        _ => RETIRED.contains(&word) && (stops || goes_on),
+    }
+}
+
+/// Whether one sentence of a page's opening says that the page is archived or replaced: "Archived.", "Status:
+/// superseded by B", "This runbook has been replaced by B."
+fn retires_the_page(sentence: &str) -> bool {
+    let lower = sentence.to_lowercase();
+    let mut text = lower.trim_start_matches(|c: char| !c.is_alphanumeric());
+    for label in ["status", "state", "note", "warning", "notice", "important"] {
+        if let Some(rest) = text.strip_prefix(label)
+            && let Some(rest) = rest.trim_start().strip_prefix(':')
+        {
+            text = rest.trim_start_matches(|c: char| !c.is_alphanumeric());
+        }
+    }
+    let Some(after_this) = text.strip_prefix("this ") else {
+        return says_retired(text);
+    };
+    let words: Vec<&str> = after_this.split_whitespace().collect();
+    // "This page is", "This old setup guide has been".
+    (0..words.len().min(4)).any(|at| {
+        PAGE_WORDS.contains(&words[at])
+            && words
+                .get(at + 1)
+                .is_some_and(|verb| matches!(*verb, "is" | "was" | "has" | "are"))
+            && says_retired(
+                words[at + 2..]
+                    .join(" ")
+                    .trim_start_matches("an ")
+                    .trim_start_matches("a "),
+            )
+    })
+}
+
+/// Whether a page's frontmatter, title or first paragraphs say that it is archived or replaced.
+fn is_retired(text: &str) -> bool {
+    let in_header = frontmatter_lines(text).is_some_and(|header| {
+        header.lines().any(|line| {
+            line.split_once(':').is_some_and(|(key, value)| {
+                let value = value.trim().trim_matches(['"', '\'']).to_lowercase();
+                match key.trim().to_lowercase().as_str() {
+                    "status" | "state" => says_retired(&value),
+                    "archived" | "superseded" | "obsolete" => value == "true",
+                    "superseded_by" | "superseded-by" | "replaced_by" | "replaced-by" => {
+                        !matches!(value.as_str(), "" | "null" | "~" | "none" | "[]")
+                    }
+                    _ => false,
+                }
+            })
+        })
+    });
+    if in_header {
+        return true;
+    }
+    let mut paragraphs = vec![String::new()];
+    let mut titled = false;
+    for line in markdown_lines(body_after_frontmatter(text)) {
+        let line = line.text.trim_start_matches(['>', ' ', '\t']).trim_end();
+        if let Some((_, title)) = parse_atx_heading(line) {
+            if titled {
+                break;
+            }
+            titled = true;
+            let title = title.to_lowercase();
+            let marked = RETIRED[..4].iter().any(|word| {
+                title.contains(&format!("({word}"))
+                    || title.contains(&format!("[{word}]"))
+                    || title.starts_with(&format!("{word}:"))
+            });
+            if marked {
+                return true;
+            }
+        } else if line.is_empty() || line.starts_with("[!") {
+            paragraphs.push(String::new());
+        } else if let Some(last) = paragraphs.last_mut() {
+            last.push_str(line);
+            last.push(' ');
+        }
+    }
+    paragraphs
+        .iter()
+        .filter(|paragraph| !paragraph.trim().is_empty())
+        .take(3)
+        .any(|paragraph| {
+            let mut rest = strip_md_links_and_code(paragraph);
+            // The notice opens its paragraph; a later sentence can be about something else.
+            for _ in 0..2 {
+                let sentence = first_sentence(&rest);
+                if retires_the_page(&sentence) {
+                    return true;
+                }
+                rest = rest[sentence.len()..].trim_start().to_string();
+            }
+            false
+        })
+}
+
 /// The first few of `paths`, and how many more there are.
 pub(super) fn sample(paths: &[&str]) -> String {
     let shown = paths[..paths.len().min(3)].join(", ");
@@ -175,7 +354,7 @@ pub(super) fn routeless<'a>(
             same.iter().copied().filter(move |doc| Some(*doc) != keeper)
         })
         .collect();
-    let mut kinds: [(&str, Vec<&str>); 7] = [
+    let mut kinds: [(&str, Vec<&str>); 8] = [
         ("record named for its date or release", Vec::new()),
         ("translation", Vec::new()),
         ("copy of another document", Vec::new()),
@@ -183,6 +362,10 @@ pub(super) fn routeless<'a>(
         ("legal text", Vec::new()),
         ("template for issues or pull requests", Vec::new()),
         ("piece of evidence from a past check", Vec::new()),
+        (
+            "page whose opening says it is archived or replaced",
+            Vec::new(),
+        ),
     ];
     for &orphan in orphans {
         let kind = if is_record(orphan) {
@@ -199,6 +382,8 @@ pub(super) fn routeless<'a>(
             5
         } else if is_evidence(orphan) {
             6
+        } else if fs::read_to_string(repo_root.join(orphan)).is_ok_and(|text| is_retired(&text)) {
+            7
         } else {
             continue;
         };
@@ -223,7 +408,34 @@ pub(super) fn routeless<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_evidence, is_forge_template, is_record, is_translation};
+    use super::{is_evidence, is_forge_template, is_record, is_retired, is_translation};
+
+    #[test]
+    fn a_page_is_retired_when_its_own_opening_says_so() {
+        for text in [
+            "# Old\n\n> **Archived.** Kept for the record.\n",
+            "# Old (archived)\n\nHow to run it.\n",
+            "---\nstatus: superseded\n---\n# Old\n",
+            "# Old\n\nStatus: Superseded by [B](b.md)\n",
+            "# Old\n\n> [!WARNING]\n> This runbook has been replaced by [B](b.md).\n\nText.\n",
+            "# Old\n\nThis page is no longer maintained.\n",
+            "# Old\n\nThis page is deprecated: use b.md.\n",
+            "# Old\n\nThis is about X. This old guide is obsolete.\n",
+        ] {
+            assert!(is_retired(text), "{text}");
+        }
+        for text in [
+            "# Plans\n\nArchived plans live in this folder.\n",
+            "# Errors\n\nDeprecated options and their replacements.\n",
+            "> [!WARNING]\n> Deprecated.\n\nHow to build the old core.\n",
+            "# Restore\n\nHow to restore an archived project.\n",
+            "# Jobs\n\nThis page is about jobs.\n\n## Old runner\n\nArchived.\n",
+            "# Users\n\nThis project is archived when its owner leaves.\n",
+            "---\nstatus: active\n---\n# New\n\nIt replaced the old guide.\n",
+        ] {
+            assert!(!is_retired(text), "{text}");
+        }
+    }
 
     #[test]
     fn a_translation_is_a_language_page_of_one_that_exists() {

@@ -185,3 +185,33 @@ fn a_link_without_the_extension_into_an_excluded_folder_is_not_dead() {
         assert!(out.contains("`site/lost`"), "{out}");
     }
 }
+
+#[test]
+fn fix_drafts_no_row_for_a_page_that_says_it_is_archived_or_replaced() {
+    let index = "# Docs\n\n| Task | Read |\n| --- | --- |\n| Do A | [A](a.md) |\n";
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Docs](docs/README.md)\n"),
+        ("docs/README.md", index),
+        ("docs/a.md", "# A\n"),
+        ("docs/new.md", "# New\n\nHow to deploy.\n"),
+        (
+            "docs/old.md",
+            "# Old\n\n> **Archived.** Kept for the record.\n\nHow it was.\n",
+        ),
+        (
+            "docs/first.md",
+            "# First\n\nThis guide has been replaced by [A](a.md).\n\nMore.\n",
+        ),
+    ]);
+    let out = repo.run(&["fix", "--apply"]);
+    let written = fs::read_to_string(repo.0.join("docs/README.md")).unwrap();
+    assert!(written.contains("new.md"), "{out}\n{written}");
+    assert!(
+        !written.contains("old.md") && !written.contains("first.md"),
+        "{written}"
+    );
+    assert!(
+        out.contains("2 documents not drafted, because each is a page whose opening says it is archived or replaced"),
+        "{out}"
+    );
+}
