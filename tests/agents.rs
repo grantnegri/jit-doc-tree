@@ -356,21 +356,25 @@ fn a_home_reached_through_a_symlink_is_still_the_home() {
     ]);
     let link = home.0.with_extension("link");
     std::os::unix::fs::symlink(&home.0, &link).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_jit-doc-tree"))
-        .args(["agents", "--agent", "claude", "--repo"])
-        .arg(link.join("code"))
-        .arg("--dir")
-        .arg(link.join("code/web"))
-        .env("HOME", &link)
-        .output()
-        .unwrap();
+    // The temporary folder can be inside a real home or project whose own CLAUDE.md loads too, so look for this file only.
+    let personal = fs::canonicalize(&home.0).unwrap().join(".claude/CLAUDE.md");
+    let outputs = [link.clone(), link.join("code")].map(|home| {
+        let out = Command::new(env!("CARGO_BIN_EXE_jit-doc-tree"))
+            .args(["agents", "--agent", "claude", "--repo"])
+            .arg(link.join("code"))
+            .arg("--dir")
+            .arg(link.join("code/web"))
+            .env("HOME", home)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    });
     fs::remove_file(&link).unwrap();
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(out.status.code(), Some(0), "{text}");
-    assert!(
-        rows(&text, "Claude Code")[0].contains("AGENTS.md"),
-        "{text}"
-    );
+    let [at_home, elsewhere] = outputs;
+    let personal = personal.to_str().unwrap();
+    assert!(!rows(&at_home, "Claude Code").is_empty(), "{at_home}");
+    assert!(!at_home.contains(personal), "{at_home}");
+    assert!(elsewhere.contains(personal), "{elsewhere}");
 }
 
 #[test]
