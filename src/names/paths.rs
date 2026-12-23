@@ -97,7 +97,8 @@ fn joined(folder: &str, path: &str) -> Option<String> {
 fn places(folder: &str, path: &str) -> Vec<String> {
     let mut found: Vec<String> = joined(folder, path).into_iter().collect();
     let mut above = folder;
-    while !path.starts_with('.') && !above.is_empty() {
+    // `./scripts/x.sh` in a guide is mostly a command, run from the top.
+    while (!path.starts_with('.') || path.starts_with("./")) && !above.is_empty() {
         above = folder_of(above);
         found.extend(joined(above, path));
     }
@@ -321,6 +322,7 @@ mod tests {
     fn a_path_is_looked_for_from_the_guide_upwards() {
         assert_eq!(places("a/b", "c.md"), ["a/b/c.md", "a/c.md", "c.md"]);
         assert_eq!(places("a/b", "../c/d.md"), ["a/c/d.md"]);
+        assert_eq!(places("a", "./s/x.sh"), ["a/s/x.sh", "s/x.sh"]);
         assert_eq!(
             places("a", ".github/x.yml"),
             ["a/.github/x.yml", ".github/x.yml"]
