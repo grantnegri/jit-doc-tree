@@ -150,7 +150,7 @@ fn history_tells_a_name_that_went_from_one_that_was_never_here() {
     let (_, json, _) = repo.run(&["names", "--json"]);
     assert_eq!(
         json,
-        "{\n  \"guides\": 1,\n  \"checked\": 3,\n  \"history\": true,\n  \"missing\": [{\"name\":\"parse_config\",\"path\":\"AGENTS.md\",\"line\":1,\"gone\":true,\"near\":[\"parse_config_file\"]},{\"name\":\"external_tool\",\"path\":\"AGENTS.md\",\"line\":1,\"gone\":false,\"near\":[]}]\n}\n"
+        "{\n  \"guides\": 1,\n  \"checked\": 3,\n  \"paths\": 0,\n  \"history\": true,\n  \"missing\": [{\"name\":\"parse_config\",\"kind\":\"name\",\"path\":\"AGENTS.md\",\"line\":1,\"gone\":true,\"near\":[\"parse_config_file\"]},{\"name\":\"external_tool\",\"kind\":\"name\",\"path\":\"AGENTS.md\",\"line\":1,\"gone\":false,\"near\":[]}]\n}\n"
     );
 }
 
@@ -487,4 +487,51 @@ fn git_settings_from_the_environment_still_count() {
         .unwrap();
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("1 gone from the code"), "{text}");
+}
+
+#[test]
+fn a_path_that_git_once_had_is_gone_unless_the_line_says_so() {
+    let repo = Repo::new(&[
+        (
+            "docs/AGENTS.md",
+            "See `src/list.ts:12`, `guide/start.md` and `src/old/`.\nAlso `src/kept.ts`, `never/was.ts` and `app/main.ts`.\n`src/list.ts` was removed.\nBuilds land in `out/a.js`.\n",
+        ),
+        ("src/list.ts", "one\ntwo\nthree\n"),
+        ("src/old/a.ts", ""),
+        ("src/kept.ts", ""),
+        ("docs/guide/start.md", "# Start\n"),
+        // Written from the folder of its package.
+        ("packages/x/app/main.ts", ""),
+        ("out/a.js", ""),
+    ]);
+    repo.git(&["rm", "-q", "-r", "src/old", "docs/guide", "out"]);
+    repo.git(&["mv", "src/list.ts", "src/rows.ts"]);
+    repo.commit(&[(".gitignore", "out/\n")]);
+    let expected = [
+        "docs/AGENTS.md:1 guide/start.md gone",
+        "docs/AGENTS.md:1 src/list.ts gone",
+        "docs/AGENTS.md:1 src/old/ gone",
+        "docs/AGENTS.md:2 never/was.ts never",
+    ];
+    assert_eq!(repo.missing(&[]), expected);
+    assert_eq!(repo.missing(&["--rev", "HEAD"]), expected);
+    let (_, text, _) = repo.run(&["names"]);
+    assert!(
+        text.contains("0 code names and 7 paths in 1 guide"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Files and folders that are gone (Git once had them):")
+            && text.contains("`src/list.ts` (it may now be `src/rows.ts`)"),
+        "{text}"
+    );
+    assert!(
+        repo.run(&["names", "--json"])
+            .1
+            .contains("\"kind\":\"path\"")
+    );
+    assert_eq!(
+        repo.shallow_copy().missing(&[])[1],
+        "docs/AGENTS.md:1 src/list.ts unknown"
+    );
 }

@@ -16,20 +16,19 @@ pub(super) struct Line<'a> {
     pub line: usize,
 }
 
+/// Whether the clone has the full history. In a shallow one, a name that went looks like one that never was. A partial one
+/// fetches the rest when asked, by a program its settings name.
+pub(super) fn is_whole(top: &Path) -> bool {
+    let partial = r"^(extensions\.partialclone|remote\..*\.promisor)$";
+    output(git(top).args(["rev-parse", "--is-shallow-repository"]))
+        .is_ok_and(|answer| answer.trim() == "false")
+        && output(git(top).args(["config", "--get-regexp", partial])).is_err()
+}
+
 /// For each line, whether the code had the name at the commit that last changed it. `None` without the history to
 /// tell: no commits yet, or a shallow or partial clone.
 pub(super) fn once_had(top: &Path, rev: Option<&str>, lines: &[Line]) -> Option<Vec<bool>> {
-    if output(git(top).args(["rev-parse", "--is-shallow-repository"]))
-        .ok()?
-        .trim()
-        != "false"
-    {
-        return None;
-    }
-    // Without everything the history points at, a name that went looks like one that never was. A partial clone fetches the
-    // rest when asked, by a program its settings name.
-    let partial = r"^(extensions\.partialclone|remote\..*\.promisor)$";
-    if output(git(top).args(["config", "--get-regexp", partial])).is_ok() {
+    if !is_whole(top) {
         return None;
     }
     let filters = without_filters(top);

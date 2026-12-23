@@ -1,6 +1,6 @@
 ---
 name: jit-doc-tree
-description: "Organize repository documentation so an agent can find the owning guide from a request, prune outdated or repeated agent instructions when asked, and find out why an agent ignores its rules: which instruction files each client loads, which hooks cannot run, and which rules nothing enforces. Check that AGENTS.md, README and similar guides still match the code by finding code names in them that are gone. Turn a monolithic, scattered or contradictory set of docs into a clean tree without losing content. Validate Markdown routes, read scopes, instruction sizes and the source excerpt returned by live lookup."
+description: "Organize repository documentation so an agent can find the owning guide from a request, prune outdated or repeated agent instructions when asked, and find out why an agent ignores its rules: which instruction files each client loads, which hooks cannot run, and which rules nothing enforces. Check that AGENTS.md, README and similar guides still match the code by finding code names and files in them that are gone. Turn a monolithic, scattered or contradictory set of docs into a clean tree without losing content. Validate Markdown routes, read scopes, instruction sizes and the source excerpt returned by live lookup."
 ---
 
 # JIT documentation tree
@@ -42,15 +42,15 @@ Choose the path by what has to change:
 
 Every path that edits checks facts. The reorganization and pruning guides say how. On a repair, check against the code each statement you reword, move or route to, and every claim where two client files differ. Settle or record conflicts with steps 2 and 3 of the reorganization guide, and run `preserve` whenever you delete or reword an instruction.
 
-## Find names the code no longer has
+## Find names and files that are gone
 
-Run `scripts/jit-doc-tree names --repo . --json` when asked whether the docs still match the code, and before you prune or move instructions. It checks code names in the files agents and contributors act on. Add other current guides with `--docs PATTERN`.
+Run `scripts/jit-doc-tree names --repo . --json` when asked whether the docs still match the code, and before you prune or move instructions. It checks code names and file paths (`kind` says which) in the files agents and contributors act on. Add other current guides with `--docs PATTERN`.
 
-- `gone: true` means the code had the name when a line using it was written. `near` lists names in today's code that contain it or that it contains, often what it was renamed to. If they do not settle it, `git log -S NAME -- FOLDER` finds the change that dropped it; without a folder that can take minutes. Then fix the sentence, not only the word: the instruction around it may be out of date too. If nothing replaced it, delete the instruction. A sentence may also name something on purpose to say it was removed; leave that one.
+- `gone: true` means the code had the name when a line using it was written, or that Git once had the file or folder. For a path, `near` is a file of today with the same name, or what it was renamed to. For a name, `near` lists names in today's code that contain it or that it contains, often what it was renamed to. If they do not settle it, `git log -S NAME -- FOLDER` finds the change that dropped it; without a folder that can take minutes. Then fix the sentence, not only the word: the instruction around it may be out of date too. If nothing replaced it, delete the instruction. A sentence may also name something on purpose to say it was removed; leave that one.
 - `gone: false` means the name was not in the code when the line was written. It is usually another tool's name or an example. Read it, and fix it only if it is wrong.
 - `gone: null` means the clone lacks the history to tell. Fetch the full history before you act on these.
 
-Leave dated records as they are. A clean result covers names only, not whether the sentences are true. `validate` checks names only when the owner sets `validate_names = true` in `.jit-doc-tree.toml`; offer that once the list is empty, and do not set it yourself.
+Leave dated records as they are. A clean result covers names and paths only, not whether the sentences are true. `validate` checks names only when the owner sets `validate_names = true` in `.jit-doc-tree.toml`; offer that once the list is empty, and do not set it yourself.
 
 ## Build and inspect the routes
 

@@ -1,4 +1,4 @@
-//! `names`: code names that guides still use and the code no longer has.
+//! `names`: code names and file paths that guides still use and the repository no longer has.
 //!
 //! A name counts as code when it stands alone in a code span and looks like an identifier someone chose: `parse_config`,
 //! `parseConfig()`. It is missing when no other file of the repository contains it as a whole word.
@@ -7,6 +7,7 @@
 //! gone when the code had it at the commit that last changed the guide's line.
 
 mod history;
+mod paths;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
@@ -15,6 +16,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::config::{RepoConfig, matches_scope_pattern};
+use crate::git_tree::IgnoreFiles;
 use crate::guard::DocRole;
 use crate::json_min::json_escape;
 use crate::parser::{
@@ -74,9 +76,12 @@ pub struct Scope<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Missing {
     pub name: String,
+    /// It is a file or folder, not a name in the code.
+    pub is_path: bool,
     pub path: String,
     pub line: usize,
-    /// The code had it when this line, or another that names it, was written. Unknown without the history.
+    /// The code had it when this line, or another that names it, was written, or Git once had the path. Unknown without the
+    /// history.
     pub gone: Option<bool>,
     /// Names the code does have that contain this one, or that it contains: often what it was renamed to.
     pub near: Vec<String>,
@@ -86,6 +91,7 @@ pub struct Missing {
 pub struct Names {
     pub guides: usize,
     pub checked: usize,
+    pub paths: usize,
     /// Those that are gone first.
     pub missing: Vec<Missing>,
     /// `docs` patterns that match no document.
@@ -146,12 +152,14 @@ pub fn find(scope: &Scope) -> Result<Names, String> {
         let near = near(&name, &hints);
         missing.extend(places.into_iter().map(|(path, line)| Missing {
             name: name.clone(),
+            is_path: false,
             path: path.to_string(),
             line,
             gone: None,
             near: near.clone(),
         }));
     }
+    let (paths, lost) = lost_paths(scope, &top, &prefix, &guides)?;
     if !missing.is_empty() {
         let lines: Vec<Line> = missing
             .iter()
@@ -179,6 +187,7 @@ pub fn find(scope: &Scope) -> Result<Names, String> {
             missing.gone = Some(false);
         }
     }
+    missing.extend(lost);
     missing.sort_by(|a, b| {
         (a.gone != Some(true), &a.path, a.line, &a.name).cmp(&(
             b.gone != Some(true),
@@ -190,9 +199,76 @@ pub fn find(scope: &Scope) -> Result<Names, String> {
     Ok(Names {
         guides: guides.len(),
         checked,
+        paths,
         missing,
         unmatched,
     })
+}
+
+/// How many different paths the guides name, and each place that names one no file of today answers.
+fn lost_paths(
+    scope: &Scope,
+    top: &Path,
+    prefix: &str,
+    guides: &[(&str, &str)],
+) -> Result<(usize, Vec<Missing>), String> {
+    let mut named = Vec::new();
+    for (guide, text) in guides {
+        for (line, path) in paths::named_paths(text) {
+            named.push((path, guide.to_string(), format!("{prefix}{guide}"), line));
+        }
+    }
+    let count = named
+        .iter()
+        .map(|(path, ..)| path)
+        .collect::<HashSet<_>>()
+        .len();
+    if named.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    let committed = |rev| {
+        let versions = history::versions(top, rev)?;
+        Ok::<_, String>(paths::Files::new(
+            versions.into_iter().map(|(_, path)| path),
+        ))
+    };
+    let today = match scope.rev {
+        Some(rev) => committed(rev)?,
+        None => {
+            let listed = listed(top)?;
+            let there = listed
+                .split('\0')
+                .filter(|path| !path.is_empty() && top.join(path).symlink_metadata().is_ok());
+            paths::Files::new(there.map(str::to_string))
+        }
+    };
+    let lost = paths::lost(named, &today, &IgnoreFiles::of_worktree(top));
+    let last = committed(scope.rev.unwrap_or("HEAD")).ok();
+    let found = last
+        .filter(|_| !lost.is_empty() && history::is_whole(top))
+        .and_then(|last| paths::once_there(top, scope.rev, &lost, &last, &today));
+    let missing = lost.into_iter().enumerate().map(|(at, lost)| Missing {
+        name: lost.path,
+        is_path: true,
+        path: lost.guide,
+        line: lost.line,
+        gone: found.as_ref().map(|found| found[at].0),
+        near: found
+            .as_ref()
+            .map_or(Vec::new(), |found| found[at].1.clone()),
+    });
+    Ok((count, missing.collect()))
+}
+
+/// The files Git tracks and new ones it does not ignore, each followed by a NUL.
+fn listed(top: &Path) -> Result<String, String> {
+    output(git(top).args([
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ]))
 }
 
 /// The top of the Git repository, and what the inventory's paths lack in front to start there. The code is searched from
@@ -325,13 +401,7 @@ fn words_of_code<T: Sync>(
         found
     } else {
         // New files count before their first commit; ignored ones never do.
-        let listed = output(git(top).args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ]))?;
+        let listed = listed(top)?;
         let listed: BTreeSet<&str> = listed
             .split('\0')
             .filter(|path| !path.is_empty() && is_code(path))
@@ -506,7 +576,12 @@ impl Missing {
     pub fn describe(&self) -> String {
         let mut text = format!("{}:{} `{}`", self.path, self.line, self.name);
         if !self.near.is_empty() {
-            let _ = write!(text, " (the code has `{}`)", self.near.join("`, `"));
+            let has = if self.is_path {
+                "it may now be"
+            } else {
+                "the code has"
+            };
+            let _ = write!(text, " ({has} `{}`)", self.near.join("`, `"));
         }
         text
     }
@@ -514,8 +589,9 @@ impl Missing {
     pub fn json(&self) -> String {
         let near: Vec<String> = self.near.iter().map(|name| json_escape(name)).collect();
         format!(
-            "{{\"name\":{},\"path\":{},\"line\":{},\"gone\":{},\"near\":[{}]}}",
+            "{{\"name\":{},\"kind\":{},\"path\":{},\"line\":{},\"gone\":{},\"near\":[{}]}}",
             json_escape(&self.name),
+            json_escape(if self.is_path { "path" } else { "name" }),
             json_escape(&self.path),
             self.line,
             self.gone
@@ -545,9 +621,10 @@ impl Names {
     pub fn json(&self) -> String {
         let missing: Vec<String> = self.missing.iter().map(Missing::json).collect();
         format!(
-            "{{\n  \"guides\": {},\n  \"checked\": {},\n  \"history\": {},\n  \"missing\": [{}]\n}}\n",
+            "{{\n  \"guides\": {},\n  \"checked\": {},\n  \"paths\": {},\n  \"history\": {},\n  \"missing\": [{}]\n}}\n",
             self.guides,
             self.checked,
+            self.paths,
             self.unknown().is_empty(),
             missing.join(",")
         )
@@ -568,9 +645,14 @@ impl Names {
         let plural = |count: usize| if count == 1 { "" } else { "s" };
         let (gone, never, unknown) = (self.gone(), self.with(Some(false)), self.unknown());
         let mut out = format!(
-            "names: {} code name{} in {} guide{}: ",
+            "names: {} code name{}{} in {} guide{}: ",
             self.checked,
             plural(self.checked),
+            if self.paths == 0 {
+                String::new()
+            } else {
+                format!(" and {} path{}", self.paths, plural(self.paths))
+            },
             self.guides,
             plural(self.guides)
         );
@@ -586,12 +668,15 @@ impl Names {
             distinct(&gone),
             distinct(&never)
         );
-        if !gone.is_empty() {
-            list(
-                &mut out,
-                "Gone (the code had it when the line was written)",
-                &gone,
-            );
+        let (paths, names): (Vec<&Missing>, Vec<&Missing>) =
+            gone.into_iter().partition(|missing| missing.is_path);
+        for (title, gone) in [
+            ("Gone (the code had it when the line was written)", names),
+            ("Files and folders that are gone (Git once had them)", paths),
+        ] {
+            if !gone.is_empty() {
+                list(&mut out, title, &gone);
+            }
         }
         if !never.is_empty() {
             let title =
