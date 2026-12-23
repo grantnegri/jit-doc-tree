@@ -71,6 +71,19 @@ It also reads your agent hooks, permission rules, Git hooks and CI. It reports a
 
 To list what your docs say today and what they repeat, run `jit-doc-tree inventory`. That changes nothing either.
 
+`jit-doc-tree names` lists the `code names` in your `AGENTS.md`, `README.md` and similar files that the code no longer has. Git history tells a name that went away from one that was never yours, such as another tool's command, and close names in today's code show what it may be called now. In an example repository:
+
+```text
+$ jit-doc-tree names
+Checked 41 code names in 6 guides: 1 gone from the code, 1 not in it when the line was written
+
+Gone: the code had it when the line was written
+  AGENTS.md:12  parse_config  the code has parse_config_file
+
+Not in the code when the line was written: often another tool's name, sometimes a mistake
+  README.md:80  external_tool
+```
+
 ## With Your Agent
 
 Ask for a plan first:
@@ -122,6 +135,7 @@ The report also shows what readers can reach from your README, a folder index, l
 | --- | --- |
 | Use the commands, configure the checker or add a CI gate | [Technical reference](REFERENCE.md) |
 | Check what each agent loads, and what enforces the rules | [What each agent loads](REFERENCE.md#what-each-agent-loads) |
+| Find code names in your docs that the code no longer has | [Names the code no longer has](REFERENCE.md#names-the-code-no-longer-has) |
 | Write a route that stays visible in a partial read | [Route authoring](REFERENCE.md#authoring-routes-and-directives) |
 | Repeat the scoped-read example or inspect the benchmark inputs | [Evaluation](EVALUATION.md) |
 | Find code that was written twice instead of reused | [untangle](https://github.com/grantnegri/untangle) |

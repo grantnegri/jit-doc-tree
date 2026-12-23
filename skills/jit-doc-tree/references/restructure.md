@@ -21,7 +21,7 @@ The inventory gives every sentence, table row and code line an ID, then lists wh
 
 ## 2. Find out what is true
 
-Check each factual statement against the code, configuration, build targets and CI before you trust it. When there are too many, check the ones that stay in or leave the startup file, the ones you move, and every command, path and version they name, and report the rest as unchecked. `git log` and `git blame` show which of two statements is newer. Sort every statement:
+Check each factual statement against the code, configuration, build targets and CI before you trust it. When there are too many, check the ones that stay in or leave the startup file, the ones you move, and every command, path and version they name, and report the rest as unchecked. `scripts/jit-doc-tree names --repo . --json` lists the [code names that are gone](../SKILL.md#names-the-code-no-longer-has), which is a quick first pass. `git log` and `git blame` show which of two statements is newer. Sort every statement:
 
 | Kind | Where it goes |
 |---|---|

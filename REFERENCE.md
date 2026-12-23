@@ -139,6 +139,7 @@ A new row goes to the route table or navigation list whose entries share the tar
 | `reduce` | Compute DAG transitive reduction, immediate dominators, fat-hub candidates, and `orphan_plan` | `json` (`markdown` supported) |
 | `graph` | Render the documentation routing graph for visualization | `mermaid` (`dot`, `json` supported) |
 | `report` | Show startup coverage and alternate entry branches. Write scoped paths, shared membership and path candidates with `--out-json`, or the startup graph with `--out-mermaid` | `markdown` |
+| `names` | List the code names in guides that no other file in the repository has, those that Git history shows are gone first. Exits `0` whatever it finds. See [Names the code no longer has](#names-the-code-no-longer-has) | Plain text (or `--json`) |
 | `inventory` | List every sentence, table row and code line of the Markdown files and Cursor rules (`.mdc`) with a stable ID, then what several documents repeat word for word or name in code spans. Headings and HTML comments that state a rule (RFC 2119 keywords, `never`, `always`, `do not`, `ensure`, `please` and similar) are statements; `jit-` markers are not. Of the names, those in an instruction file or stated differently in each document are listed; punctuation and one lowercase word (`main`, `git`) and names stated identically outside instruction files are counted, and `--all-names` lists every one | Plain text |
 | `preserve` | Compare the documents with `--before REV` (default `HEAD`): exits `1` until each earlier statement copy is present (tracking multiplicity, link presence and external URLs) or listed in `--ledger` as `<id> moved <path>[#<anchor>]`, `<id> corrected <reason>` or `<id> dropped <reason>`. Moved checks keep code spans, external URLs and numbers inside `<path>` (or its `#<anchor>` section), and files deleted behind new `exclude_prefixes` are still checked. When a statement that several documents repeated loses a copy and an identical statement still stands in another document, no ledger line is needed; the count prints as `deduped`. Code spans compare without line continuations and spacing, and a code-span path equals a link to the same file. A file replaced by a symlink to a kept file keeps its statements. An ID with several copies prints once with its copies. `relinked` lists statements whose words stayed but whose local link now names something else, and code spans that became links; `left_startup` lists rules kept word for word that no longer load for the same tasks and that no route from startup reaches, while `left_startup_routed` counts those whose new document a route reaches. A rule moved from the root file into a nested `AGENTS.md` has left root startup. Neither fails the check | Plain text |
 | `fix` | Draft (and with `--apply`, write) routes from the owner described under [Repair Orphans and Fat Hubs Automatically](#repair-orphans-and-fat-hubs-automatically). It skips reserved scanned folders (`agents/`, `skills/`, `.changeset/`, etc.), writes nothing on a VitePress `layout: home` page, holds rows that would push an instruction file over its byte limit, and does not write to `read_only_files`, to a file whose opening comment says it is generated, or inside a tool's `BEGIN`/`END` block. It creates no index in a Git-ignored folder or one that a documentation site publishes (Mintlify, Fumadocs, Docusaurus, MkDocs, VitePress, Sphinx, mdBook, Antora, Astro, Hugo, Read the Docs) or that a `docs` check script in `package.json` names; `--apply` rolls back, naming the measure that rose or the edit that had no effect, if orphans, dead links, cycles or byte limits get worse | Plain text |
@@ -161,7 +162,8 @@ A new row goes to the route table or navigation list whose entries share the tar
 | `--skills-dir <DIR>` | None | Audit an explicit skills directory (repeatable) |
 | `--collapse-leaves` | Off | Group terminal leaf guides by subsystem under each router in Mermaid output |
 | `--format <FMT>` | Subcommand-specific | `json`, `mermaid`, `dot`, or `markdown` |
-| `--json` | Off | Emit machine-readable JSON validation summary from `validate` |
+| `--json` | Off | (`validate`, `names`) Print JSON |
+| `--docs <PATTERN>` | None | (`names`) Read these files as guides too: a path, folder or glob relative to `--repo` (repeatable) |
 | `--out <PATH>` | `stdout` | Write primary command output to `<PATH>` |
 | `--out-json <PATH>` | None | (`report`) Write complete compiled + reduced JSON snapshot for `render-explorer.py` |
 | `--out-mermaid <PATH>` | None | (`report`) Write collapsed Mermaid flowchart |
@@ -171,7 +173,7 @@ A new row goes to the route table or navigation list whose entries share the tar
 | `--apply` | Off | (`fix`) Write the drafted routes instead of only printing them |
 | `--folder-indexes` | Off | (`fix`) Build `DOC-INDEX.md` folder indexes for orphans that no existing file owns |
 | `--fat-hub-bypasses` | Off | (`fix`) Draft a row that bypasses each fat hub instead of only reporting it |
-| `--all-names` | Off | (`inventory`) List every name that several documents put in code spans |
+| `--all-names` | Off | (`inventory`) List every name that several documents put in code spans. (`names`) List every name the code never had, not only the first ten lines |
 
 ---
 
@@ -191,6 +193,22 @@ Cursor and GitHub Copilot also read `AGENTS.md`. Their documentation gives no li
 **Hooks and rules.** At the repository root, the command reads the hooks in `.claude/settings.json`, `.claude/settings.local.json`, `.codex/hooks.json`, `.gemini/settings.json`, `.agents/hooks.json`, `.cursor/hooks.json` and `.github/hooks/*.json`. It reports a repository script that a hook runs and that is missing, or that is run by its own name without being executable. It finds the script when the command names it directly, passes it to an interpreter such as `bash`, `node` or `python3`, or runs it through `npx`, `uv run` and similar. A file the command only reads or writes is ignored. A script that Git ignores, such as one under `node_modules/`, gets a note. A firm rule is a sentence with a word such as `never`, `must`, `always` or `do not`. It counts as mentioned when a hook, its script, a permission rule, a Git hook or a CI file contains a name the rule puts in a code span. That is a lead, not proof of enforcement.
 
 **What it cannot see.** A script reached any other way, such as through another variable, `make` or an `npm` script; hook files in subfolders; personal and organization settings, including a user-level instruction file or a setting that renames, adds or turns off instruction files (Claude Code can be set to read `AGENTS.md` beside `CLAUDE.md`); whether a client trusts the folder or has approved a hook; hooks in `.codex/config.toml`, which it only notes; and what a model does with the text.
+
+---
+
+## Names the Code No Longer Has
+
+`names` reads the guides that people and agents act on and lists the code names in them that the code does not have. It reads the working tree and changes nothing.
+
+- **Guides** are the startup file and `startup_files`, the instruction files clients load by name, Cursor, Claude and Antigravity rules, and every `README.md`, `CONTRIBUTING.md`, `SKILL.md`, `ARCHITECTURE.md` and `copilot-instructions.md`. Change logs, plans and records are left alone because they may name what is gone. `exclude_prefixes` applies, and the root `.claude/` folder is out of scope by default; a note says how many guides that leaves out. `--docs` adds files, whatever the configuration excludes: a folder or glob takes the Markdown and text files in it, because scripts beside them are code. Guides in `vendor/`, `third_party/` and `node_modules/`, and those that `.gitattributes` marks as vendored or generated, are skipped.
+- **A name** is one identifier alone in backticks, outside fenced blocks, with an underscore inside or a capital after a small letter: `parse_config`, `parseConfig()`. Ordinary words, commands and paths are not checked.
+- **Missing** means that no other file has it as a whole word, in its text or its path. Vendored, generated and new uncommitted files count. Markdown and other guides do not.
+- **Gone** (`"gone": true`) means that the code had the name at the commit that last changed a line using it. The others were not in the code when the line was written: they are often another tool's names, and sometimes mistakes.
+- **`near`** holds up to three names from the code that contain the missing one or that it contains, whichever way each is written. The new name is often among them.
+
+Telling the two apart needs the full history. In a shallow or partial clone the output says so, `"history"` is `false` and nothing is marked as gone. In CI, check out with `fetch-depth: 0`. The JSON lists every missing name; the text output cuts the second list at ten lines unless you pass `--all-names`.
+
+A name in the list is a lead. A sentence may say on purpose that something was removed, and a name put together at run time is in no file. So `names` exits `0` whatever it finds, and `2` when it cannot run.
 
 ---
 
@@ -368,6 +386,8 @@ jit-doc-tree/
 │   ├── checks.rs                               # Agent hooks, permission rules, Git hooks and CI
 │   ├── config.rs                               # Zero-dep .jit-doc-tree.toml parser & defaults
 │   ├── git_tree.rs                             # Batched git ls-tree / cat-file revision loader
+│   ├── names.rs                                # Code names in guides that the code no longer has
+│   ├── names/history.rs                        # Whether the code had a name when a line was written
 │   ├── parser.rs                               # Scope, table, directive, manifest & skill parser
 │   ├── guard.rs                                # Guard predicate AST & contradiction solver
 │   ├── graph.rs                                # Scope-visible path compiler & transit token model
@@ -379,6 +399,7 @@ jit-doc-tree/
 │   └── unicode_tables.rs                       # Unicode categories the slugifier keeps or drops
 ├── tests/
 │   ├── agents.rs                               # What clients load, broken hooks and unchecked rules
+│   ├── names.rs                                # Names that are gone, never there or renamed
 │   └── rev_validate.rs                         # Git revision vs. dirty-worktree parity suite
 └── skills/jit-doc-tree/                        # Portable coding-agent skill bundle
     ├── SKILL.md                                # Agent workflow instructions

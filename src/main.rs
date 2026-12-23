@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -12,6 +12,7 @@ use jit_doc_tree::content::{Startup, check_preserved, render_inventory};
 use jit_doc_tree::entries::coverage;
 use jit_doc_tree::git_tree::validate_rev_arg;
 use jit_doc_tree::graph::{AGENTS_MD_MAX_BYTES, CODEX_CHAIN_MAX_BYTES};
+use jit_doc_tree::names::{self, Missing, Names};
 use jit_doc_tree::parser::{
     link_routed_docs, load_config, load_config_at_rev, parse_repo_at_rev_with_options,
     parse_repo_with_options, read_documents, read_documents_with_aliases,
@@ -47,6 +48,7 @@ SUBCOMMANDS:
     reduce     Compute a document-level graph projection and identify fat-hub bypasses
     graph      Render Mermaid, DOT, or JSON graph
     report     Emit full summary + JSON/Mermaid/Markdown files
+    names      List code names that the guides use and the code no longer has, with what they may be called now
     inventory  List every statement in the documents, and what several documents repeat or name
     preserve   Check that every statement at --before is still present, or accounted for in --ledger
 
@@ -61,11 +63,12 @@ OPTIONS:
     --fat-hub-tokens <N>                Override derived fat-hub threshold (default: 4 * median_doc_tokens)
     --max-startup-bytes <N>             Per-file byte ceiling for root, AGENTS.md, and .agents/rules/*.md [default: 24000]
     --max-instruction-chain-bytes <N>   Maximum root-to-leaf AGENTS.md chain byte ceiling [default: 32768]
-    --json                              (validate) Emit structured JSON validation summary
+    --json                              (validate, names) Print JSON
+    --docs <PATTERN>                    (names) Read these files as guides too, relative to the repository (repeatable)
     --before <REV>                      (preserve) Revision that holds the original documents [default: HEAD]
     --ledger <PATH>                     (preserve) Lines of `<id> moved <path>[#<anchor>]`, `<id> corrected <reason>`, or `<id> dropped <reason>`
     --apply                             (fix) Write the drafted routes; rolls back if checks get worse
-    --all-names                         (inventory) List every name that several documents put in code spans
+    --all-names                         (inventory) List every name that several documents put in code spans; (names) every name the code never had
     --folder-indexes                    (fix) Build DOC-INDEX.md folder indexes for orphans that no existing file owns
     --fat-hub-bypasses                  (fix) Draft a row that bypasses each fat hub (reported as a note otherwise)
     --format <FMT>                      Output format: json | mermaid | dot | markdown [default varies by subcommand]
@@ -91,6 +94,7 @@ struct CliOpts {
     json: bool,
     apply: bool,
     all_names: bool,
+    docs: Vec<String>,
     all_rules: bool,
     agents: Vec<String>,
     dir: PathBuf,
@@ -135,6 +139,7 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<Cli
         json: false,
         apply: false,
         all_names: false,
+        docs: Vec::new(),
         all_rules: false,
         agents: Vec::new(),
         dir: PathBuf::new(),
@@ -218,6 +223,11 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<Cli
             "--json" => opts.json = true,
             "--apply" => opts.apply = true,
             "--all-names" => opts.all_names = true,
+            "--docs" => {
+                i += 1;
+                opts.docs
+                    .push(rest.get(i).ok_or("missing --docs value")?.clone());
+            }
             "--all-rules" => opts.all_rules = true,
             "--agent" => {
                 i += 1;
@@ -870,6 +880,136 @@ fn run_agents(repo_root: &Path, opts: &CliOpts) -> Result<ExitCode, String> {
     Ok(ExitCode::from(u8::from(!problems.is_empty())))
 }
 
+/// How many names that were never in the code are listed without `--all-names`.
+const NEVER_SHOWN: usize = 10;
+
+fn render_names(found: &Names, every_name: bool) -> String {
+    let (gone, other): (Vec<&Missing>, Vec<&Missing>) =
+        found.missing.iter().partition(|missing| missing.gone);
+    let distinct = |missing: &[&Missing]| {
+        let names: BTreeSet<&str> = missing.iter().map(|one| one.name.as_str()).collect();
+        names.len()
+    };
+    let checked = format!(
+        "{} in {}",
+        counted(found.checked, "code name", "code names"),
+        counted(found.guides, "guide", "guides")
+    );
+    let mut out = if found.missing.is_empty() {
+        format!("Checked {checked}: the code has them all\n")
+    } else if found.history {
+        format!(
+            "Checked {checked}: {} gone from the code, {} not in it when the line was written\n",
+            distinct(&gone),
+            distinct(&other)
+        )
+    } else {
+        format!(
+            "Checked {checked}: {} not in the code. Without the full Git history, those that are gone cannot be told from those that were never there; `git fetch --unshallow` gets it for a shallow clone\n",
+            distinct(&other)
+        )
+    };
+    let shown = if every_name { other.len() } else { NEVER_SHOWN };
+    let never = if found.history {
+        "Not in the code when the line was written: often another tool's name, sometimes a mistake"
+    } else {
+        "Not in the code"
+    };
+    let groups = [
+        (
+            "Gone: the code had it when the line was written",
+            gone,
+            usize::MAX,
+        ),
+        (never, other, shown),
+    ];
+    for (heading, missing, shown) in groups {
+        if missing.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "\n{heading}");
+        for one in missing.iter().take(shown) {
+            // A file name may hold characters that steer a terminal.
+            let file = one.file.replace(char::is_control, "?");
+            let _ = write!(out, "  {file}:{}  {}", one.line, one.name);
+            if !one.near.is_empty() {
+                let _ = write!(out, "  the code has {}", one.near.join(", "));
+            }
+            out.push('\n');
+        }
+        if missing.len() > shown {
+            let _ = writeln!(
+                out,
+                "  and {} more; `--all-names` lists them",
+                missing.len() - shown
+            );
+        }
+    }
+    if let Some(first) = found.left_out.first() {
+        let _ = writeln!(
+            out,
+            "\nNote: left out {} in a folder that is out of scope by default, such as {}; `--docs` or `exclude_prefixes` adds them",
+            counted(found.left_out.len(), "guide", "guides"),
+            first.replace(char::is_control, "?")
+        );
+    }
+    out
+}
+
+fn names_json(found: &Names) -> String {
+    let texts = |texts: &[String]| -> String {
+        let quoted: Vec<String> = texts.iter().map(|text| json_escape_str(text)).collect();
+        format!("[{}]", quoted.join(","))
+    };
+    let missing: Vec<String> = found
+        .missing
+        .iter()
+        .map(|one| {
+            format!(
+                "    {{\"name\":{},\"file\":{},\"line\":{},\"gone\":{},\"near\":{}}}",
+                json_escape_str(&one.name),
+                json_escape_str(&one.file),
+                one.line,
+                one.gone,
+                texts(&one.near)
+            )
+        })
+        .collect();
+    let missing = if missing.is_empty() {
+        "[]".to_string()
+    } else {
+        format!("[\n{}\n  ]", missing.join(",\n"))
+    };
+    format!(
+        "{{\n  \"guides\": {},\n  \"checked\": {},\n  \"history\": {},\n  \"left_out\": {},\n  \"missing\": {missing}\n}}\n",
+        found.guides,
+        found.checked,
+        found.history,
+        texts(&found.left_out)
+    )
+}
+
+/// The names are leads to read, so finding some is not a failure.
+fn run_names(repo_root: &Path, opts: &CliOpts) -> Result<ExitCode, String> {
+    if opts.rev.is_some() {
+        return Err("`names` reads the working tree; it does not take --rev".to_string());
+    }
+    if opts.format.is_some() {
+        return Err(
+            "`names` prints text, or JSON with --json; it does not take --format".to_string(),
+        );
+    }
+    let config = load_config(repo_root, opts.config.as_deref())?;
+    let found = names::find(repo_root, &opts.root_doc, &config, &opts.docs)?;
+    let out = if opts.json {
+        names_json(&found)
+    } else {
+        render_names(&found, opts.all_names)
+    };
+    write_or_print(opts.out.as_deref(), &out)?;
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run() -> Result<ExitCode, String> {
     let Some(opts) = parse_args()? else {
         return Ok(ExitCode::SUCCESS);
@@ -877,6 +1017,9 @@ fn run() -> Result<ExitCode, String> {
     let repo_root = find_repo_root(opts.repo.clone(), opts.rev.is_some())?;
     if opts.sub == "agents" {
         return run_agents(&repo_root, &opts);
+    }
+    if opts.sub == "names" {
+        return run_names(&repo_root, &opts);
     }
     if opts.sub == "inventory" {
         let config = load_config(&repo_root, opts.config.as_deref())?;

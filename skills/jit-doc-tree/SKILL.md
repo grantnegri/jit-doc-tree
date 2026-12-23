@@ -1,6 +1,6 @@
 ---
 name: jit-doc-tree
-description: "Organize repository documentation so an agent can find the owning guide from a request, prune outdated or repeated agent instructions when asked, and find out why an agent ignores its rules: which instruction files each client loads, which hooks cannot run, and which rules nothing enforces. Turn a monolithic, scattered or contradictory set of docs into a clean tree without losing content. Validate Markdown routes, read scopes, instruction sizes and the source excerpt returned by live lookup."
+description: "Organize repository documentation so an agent can find the owning guide from a request, prune outdated or repeated agent instructions when asked, and find out why an agent ignores its rules: which instruction files each client loads, which hooks cannot run, and which rules nothing enforces. Find code names in instructions and guides that the code no longer has, such as a function that was renamed. Turn a monolithic, scattered or contradictory set of docs into a clean tree without losing content. Validate Markdown routes, read scopes, instruction sizes and the source excerpt returned by live lookup."
 ---
 
 # JIT documentation tree
@@ -40,11 +40,25 @@ Choose the path by what has to change:
 
 - **Diagnose** when the complaint is that an agent ignores, forgets or drifts from its rules. Follow [the loading and enforcement steps](references/loading.md), which change nothing by themselves.
 
-Every path that edits checks facts. The reorganization and pruning guides say how. On a repair, check against the code each statement you reword, move or route to, and every claim where two client files differ. Settle or record conflicts with steps 2 and 3 of the reorganization guide, and run `preserve` whenever you delete or reword an instruction.
+Every path that edits checks facts. The reorganization and pruning guides say how. On a repair, check against the code each statement you reword, move or route to, and every claim where two client files differ. Start with the names [the code no longer has](#names-the-code-no-longer-has). Settle or record conflicts with steps 2 and 3 of the reorganization guide, and run `preserve` whenever you delete or reword an instruction.
+
+## Names the code no longer has
+
+```bash
+scripts/jit-doc-tree names --repo . --json
+```
+
+It lists the code names in instruction files, READMEs and skills that no other file in the repository has. Add other guides with `--docs PATTERN`. It leaves out the root `.claude/` folder unless you pass `--docs .claude/`.
+
+- **`"gone": true`:** the code had the name when a line using it was written. `near` lists names in today's code that contain it or that it contains, often what it was renamed to. Open the code and confirm that the new name does the same job. If `near` does not settle it, `git log -S NAME -- FOLDER` finds the change that dropped it; without a folder that can take minutes.
+- **`"gone": false`:** often another tool's name or a placeholder, and right as it is. Look for misspelled names among them, and names that `near` corrects.
+- **`"history": false`:** the clone is shallow or partial, so nothing is marked as gone. Fetch the history if you can, or check each name yourself.
+
+Fix the sentence, not only the word: the instruction around it may be out of date too. If nothing replaced the name, the instruction may have to go; on a repair, say so and ask the owner. Leave a sentence alone when it says on purpose that something was removed. An empty list does not show that the guides are right: names in code blocks, commands, paths and settings are not checked.
 
 ## Build and inspect the routes
 
-Run the [skill launcher](scripts/jit-doc-tree) or an installed `jit-doc-tree`. Its commands are `agents`, `validate`, `compile`, `reduce`, `graph`, `report`, `fix`, `inventory` and `preserve`. Start with `report` to see which documents startup exposes, which have another entry, which are intentionally local and which have no known route. Its JSON includes each branch's scoped hop chains, estimated tokens and shared documents. Entry points include the repository README, folder indexes that link documents in their folder, local instructions, invoked skills and configured `entry_points`. A path mention is a candidate. Verify it in context before adding a link.
+Run the [skill launcher](scripts/jit-doc-tree) or an installed `jit-doc-tree`. Its commands are `agents`, `validate`, `compile`, `reduce`, `graph`, `report`, `fix`, `names`, `inventory` and `preserve`. Start with `report` to see which documents startup exposes, which have another entry, which are intentionally local and which have no known route. Its JSON includes each branch's scoped hop chains, estimated tokens and shared documents. Entry points include the repository README, folder indexes that link documents in their folder, local instructions, invoked skills and configured `entry_points`. A path mention is a candidate. Verify it in context before adding a link.
 
 Use the startup coverage policy for repositories that require a startup route to every in-scope guide. When the repository deliberately uses local entry points, set `coverage = "entry-points"` in `.jit-doc-tree.toml` with the owner's authorization. Document any project-specific entry points as tracked paths in `entry_points`. Keep the same policy and inventory for comparisons. Pass `--include-skills` or repeatable `--skills-dir DIR` to include installed skills and report their frontmatter cost.
 
