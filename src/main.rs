@@ -12,6 +12,7 @@ use jit_doc_tree::content::{Startup, check_preserved, render_inventory};
 use jit_doc_tree::entries::coverage;
 use jit_doc_tree::git_tree::validate_rev_arg;
 use jit_doc_tree::graph::{AGENTS_MD_MAX_BYTES, CODEX_CHAIN_MAX_BYTES};
+use jit_doc_tree::names::{self, Names};
 use jit_doc_tree::parser::{
     link_routed_docs, load_config, load_config_at_rev, parse_repo_at_rev_with_options,
     parse_repo_with_options, read_documents, read_documents_with_aliases,
@@ -48,6 +49,7 @@ SUBCOMMANDS:
     graph      Render Mermaid, DOT, or JSON graph
     report     Emit full summary + JSON/Mermaid/Markdown files
     inventory  List every statement in the documents, and what several documents repeat or name
+    names      List code names in the guides that are gone from the code, with what they were probably renamed to
     preserve   Check that every statement at --before is still present, or accounted for in --ledger
 
 OPTIONS:
@@ -61,11 +63,12 @@ OPTIONS:
     --fat-hub-tokens <N>                Override derived fat-hub threshold (default: 4 * median_doc_tokens)
     --max-startup-bytes <N>             Per-file byte ceiling for root, AGENTS.md, and .agents/rules/*.md [default: 24000]
     --max-instruction-chain-bytes <N>   Maximum root-to-leaf AGENTS.md chain byte ceiling [default: 32768]
-    --json                              (validate) Emit structured JSON validation summary
+    --json                              (validate, names) Emit structured JSON
     --before <REV>                      (preserve) Revision that holds the original documents [default: HEAD]
     --ledger <PATH>                     (preserve) Lines of `<id> moved <path>[#<anchor>]`, `<id> corrected <reason>`, or `<id> dropped <reason>`
     --apply                             (fix) Write the drafted routes; rolls back if checks get worse
-    --all-names                         (inventory) List every name that several documents put in code spans
+    --all-names                         (inventory) List every name that several documents put in code spans; (names) also list names that were never in the code
+    --docs <PATTERN>                    (names) Check these documents too: a prefix or glob, as in the configuration (repeatable)
     --folder-indexes                    (fix) Build DOC-INDEX.md folder indexes for orphans that no existing file owns
     --fat-hub-bypasses                  (fix) Draft a row that bypasses each fat hub (reported as a note otherwise)
     --format <FMT>                      Output format: json | mermaid | dot | markdown [default varies by subcommand]
@@ -91,6 +94,7 @@ struct CliOpts {
     json: bool,
     apply: bool,
     all_names: bool,
+    docs: Vec<String>,
     all_rules: bool,
     agents: Vec<String>,
     dir: PathBuf,
@@ -135,6 +139,7 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<Cli
         json: false,
         apply: false,
         all_names: false,
+        docs: Vec::new(),
         all_rules: false,
         agents: Vec::new(),
         dir: PathBuf::new(),
@@ -218,6 +223,11 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<Cli
             "--json" => opts.json = true,
             "--apply" => opts.apply = true,
             "--all-names" => opts.all_names = true,
+            "--docs" => {
+                i += 1;
+                opts.docs
+                    .push(rest.get(i).ok_or("missing --docs value")?.clone());
+            }
             "--all-rules" => opts.all_rules = true,
             "--agent" => {
                 i += 1;
@@ -387,8 +397,11 @@ fn json_escape_str(s: &str) -> String {
     out
 }
 
+/// `names` is there when the configuration asks for it.
+#[allow(clippy::too_many_arguments)]
 fn run_validate(
     bundle: &AnalysisBundle,
+    names: Option<&Names>,
     drafted: &[(String, usize)],
     max_startup_bytes: usize,
     max_chain_bytes: usize,
@@ -438,7 +451,13 @@ fn run_validate(
         .into_iter()
         .filter(|(_, n)| *n > max_chain_bytes)
         .collect();
+    // A gate that cannot tell has not passed.
+    let names = names.map(|names| (names.gone(), names.unknown().is_empty()));
+    let names_ok = names
+        .as_ref()
+        .is_none_or(|(gone, known)| gone.is_empty() && *known);
     let ok = coverage_gaps == 0
+        && names_ok
         && entries.missing_entries.is_empty()
         && m.active_dead_links == 0
         && m.active_dead_anchors == 0
@@ -478,8 +497,19 @@ fn run_validate(
             .iter()
             .map(|s| s.frontmatter_tokens)
             .sum();
+        let gone_names_json = match &names {
+            None => String::new(),
+            Some((_, false)) => "  \"gone_names\": null,\n".to_string(),
+            Some((gone, true)) => format!(
+                "  \"gone_names\": [{}],\n",
+                gone.iter()
+                    .map(|name| name.json())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        };
         let payload = format!(
-            "{{\n  \"ok\": {ok},\n  \"coverage_policy\": \"{}\",\n  \"coverage_gaps\": {coverage_gaps},\n  \"entry_coverage\": {{\"startup\": {}, \"other_entry\": {}, \"no_known_route\": {}, \"intentionally_local\": {}}},\n  \"missing_entries\": [{}],\n  \"reachable_docs\": {},\n  \"total_docs\": {},\n  \"strict_jit_reachable_docs\": {},\n  \"orphan_docs\": {},\n  \"unrouted_docs\": {},\n  \"active_dead_links\": {},\n  \"active_dead_anchors\": {},\n  \"sealed_dead_links\": {},\n  \"sealed_dead_anchors\": {},\n  \"strict_jit_sccs\": {},\n  \"unsatisfiable_paths\": {},\n  \"directive_errors\": {},\n  \"drafted_rows\": {},\n  \"startup_bytes\": {},\n  \"max_startup_bytes\": {max_startup_bytes},\n  \"max_repo_instruction_chain_bytes\": {max_chain},\n  \"max_instruction_chain_bytes\": {max_chain_bytes},\n  \"oversized_files\": [{}],\n  \"oversized_chains\": [{}],\n  \"skill_count\": {total_skills},\n  \"script_backed_skills\": {script_backed},\n  \"skill_frontmatter_tokens\": {frontmatter_tokens},\n  \"notes\": [{}]\n}}\n",
+            "{{\n  \"ok\": {ok},\n  \"coverage_policy\": \"{}\",\n  \"coverage_gaps\": {coverage_gaps},\n  \"entry_coverage\": {{\"startup\": {}, \"other_entry\": {}, \"no_known_route\": {}, \"intentionally_local\": {}}},\n  \"missing_entries\": [{}],\n  \"reachable_docs\": {},\n  \"total_docs\": {},\n  \"strict_jit_reachable_docs\": {},\n  \"orphan_docs\": {},\n  \"unrouted_docs\": {},\n  \"active_dead_links\": {},\n  \"active_dead_anchors\": {},\n  \"sealed_dead_links\": {},\n  \"sealed_dead_anchors\": {},\n  \"strict_jit_sccs\": {},\n  \"unsatisfiable_paths\": {},\n  \"directive_errors\": {},\n  \"drafted_rows\": {},\n  \"startup_bytes\": {},\n  \"max_startup_bytes\": {max_startup_bytes},\n  \"max_repo_instruction_chain_bytes\": {max_chain},\n  \"max_instruction_chain_bytes\": {max_chain_bytes},\n  \"oversized_files\": [{}],\n  \"oversized_chains\": [{}],\n  \"skill_count\": {total_skills},\n  \"script_backed_skills\": {script_backed},\n  \"skill_frontmatter_tokens\": {frontmatter_tokens},\n{gone_names_json}  \"notes\": [{}]\n}}\n",
             policy.as_str(),
             entries.startup.len(),
             entries.other_entry,
@@ -533,7 +563,7 @@ fn run_validate(
         };
 
         let line = format!(
-            "validate: {} (docs={}/{}, strict_jit={}, orphans={}{}, active_dead_links={}, active_dead_anchors={}, sealed_dead=({}/{}), strict_sccs={}, unsatisfiable={}, drafted_rows={}, startup_bytes={}/{}, max_repo_instruction_chain={}/{}{})\n",
+            "validate: {} (docs={}/{}, strict_jit={}, orphans={}{}, active_dead_links={}, active_dead_anchors={}, sealed_dead=({}/{}), strict_sccs={}, unsatisfiable={}, drafted_rows={}, startup_bytes={}/{}, max_repo_instruction_chain={}/{}{}{})\n",
             if ok { "PASS" } else { "FAIL" },
             m.reachable_docs,
             m.total_docs - m.unrouted_docs,
@@ -555,6 +585,11 @@ fn run_validate(
             max_startup_bytes,
             max_chain,
             max_chain_bytes,
+            match &names {
+                None => String::new(),
+                Some((_, false)) => ", gone_names=unknown".to_string(),
+                Some((gone, true)) => format!(", gone_names={}", gone.len()),
+            },
             skills_suffix,
         );
         write_or_print(out_path, &line)?;
@@ -648,6 +683,15 @@ fn run_validate(
             "Active dead anchor: {}:{} `{}` -> `{}`",
             d.from, d.line, d.raw_target, d.resolved
         ));
+    }
+    match &names {
+        Some((gone, true)) => {
+            for name in gone {
+                say(format!("Gone name: {}", name.describe()));
+            }
+        }
+        Some((_, false)) => say(format!("Names not checked: {}", names::NO_HISTORY)),
+        None => {}
     }
     for (path, line) in drafted {
         say(format!(
@@ -889,6 +933,34 @@ fn run() -> Result<ExitCode, String> {
         write_or_print(opts.out.as_deref(), &inventory)?;
         return Ok(ExitCode::SUCCESS);
     }
+    if opts.sub == "names" {
+        let as_json = match opts.format.as_deref() {
+            None => opts.json,
+            Some("json") => true,
+            Some(other) => return Err(format!("unsupported format `{other}` for names")),
+        };
+        let config = match opts.rev.as_deref() {
+            Some(rev) => load_config_at_rev(&repo_root, rev, opts.config.as_deref())?,
+            None => load_config(&repo_root, opts.config.as_deref())?,
+        };
+        let found = names::find(&names::Scope {
+            repo_root: &repo_root,
+            rev: opts.rev.as_deref(),
+            root_doc: &opts.root_doc,
+            config: &config,
+            docs: &opts.docs,
+        })?;
+        for pattern in &found.unmatched {
+            eprintln!("note: --docs `{pattern}` matches no document in the inventory");
+        }
+        let text = if as_json {
+            found.json()
+        } else {
+            found.text(opts.all_names)
+        };
+        write_or_print(opts.out.as_deref(), &text)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if opts.sub == "preserve" {
         let before_rev = opts.before.as_deref().unwrap_or("HEAD");
         let config = load_config(&repo_root, opts.config.as_deref())?;
@@ -1044,8 +1116,23 @@ fn run() -> Result<ExitCode, String> {
                 opts.rev.as_deref(),
                 &bundle.repo.config,
             )?;
+            let names = bundle
+                .repo
+                .config
+                .validate_names
+                .then(|| {
+                    names::find(&names::Scope {
+                        repo_root: &repo_root,
+                        rev: opts.rev.as_deref(),
+                        root_doc: &opts.root_doc,
+                        config: &bundle.repo.config,
+                        docs: &[],
+                    })
+                })
+                .transpose()?;
             run_validate(
                 &bundle,
+                names.as_ref(),
                 &drafted,
                 opts.max_startup_bytes,
                 opts.max_instruction_chain_bytes,

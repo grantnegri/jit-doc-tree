@@ -219,6 +219,8 @@ pub fn discover_tracked_markdown_with_config(
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
+        // The file watcher is a program the repository's own settings can name.
+        .args(["-c", "core.fsmonitor=false"])
         .args(["ls-files", "-z", "--", ":(icase)*.md"])
         .output()
         .map_err(|e| format!("failed to run git ls-files: {e}"))?;
@@ -601,6 +603,7 @@ pub(crate) fn git_paths(repo_root: &Path, args: &[&str]) -> Vec<String> {
     let listed = Command::new("git")
         .arg("-C")
         .arg(repo_root)
+        .args(["-c", "core.fsmonitor=false"])
         .args(args)
         .output();
     let stdout = listed
@@ -633,6 +636,7 @@ pub fn scope_notes(repo_root: &Path, rev: Option<&str>, config: &RepoConfig) -> 
         ("read_only_files", &config.read_only_files),
         ("startup_files", &config.startup_files),
         ("sealed_prefixes", &config.sealed_prefixes),
+        ("name_check_files", &config.name_check_files),
     ] {
         // Built-in defaults are not the owner's mistake.
         for pattern in patterns.iter().filter(|_| config.has_explicit_config) {
@@ -744,7 +748,7 @@ pub fn is_client_instruction_file(path: &str, root_doc: &str, config: &RepoConfi
 }
 
 /// Files that coding agents load by themselves: directory instruction files, explicit startup files, and active skills.
-fn is_client_loaded(path: &str, root_doc: &str, config: &RepoConfig) -> bool {
+pub(crate) fn is_client_loaded(path: &str, root_doc: &str, config: &RepoConfig) -> bool {
     if path == root_doc || config.is_explicit_startup(path) {
         return true;
     }
@@ -2011,7 +2015,7 @@ fn has_marker_annotation(content: &str, marker: &str) -> bool {
         })
 }
 
-fn extract_explicit_role(content: &str) -> Option<DocRole> {
+pub(crate) fn extract_explicit_role(content: &str) -> Option<DocRole> {
     for row in markdown_lines(content).into_iter().take(25) {
         let Some(trimmed) = row.annotation else {
             continue;

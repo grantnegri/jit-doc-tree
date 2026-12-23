@@ -487,12 +487,25 @@ fn fetch_blobs_batched(
     repo_root: &Path,
     oids: &[String],
 ) -> Result<HashMap<String, Vec<u8>>, String> {
+    let mut git = Command::new("git");
+    git.arg("-C").arg(repo_root);
+    let mut out = HashMap::with_capacity(oids.len());
+    stream_blobs(git, oids, |oid, data| {
+        out.insert(oid.to_string(), data);
+    })?;
+    Ok(out)
+}
+
+/// Read objects one after another and pass each to `each`. `git` is Git with its folder and settings, and no command yet.
+pub(crate) fn stream_blobs(
+    mut git: Command,
+    oids: &[String],
+    each: impl FnMut(&str, Vec<u8>),
+) -> Result<(), String> {
     if oids.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(());
     }
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
+    let mut child = git
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -519,14 +532,14 @@ fn fetch_blobs_batched(
         request.push('\n');
     }
 
-    let read_result = std::thread::scope(|scope| -> Result<HashMap<String, Vec<u8>>, String> {
+    let read_result = std::thread::scope(|scope| -> Result<(), String> {
         let writer = scope.spawn(move || -> Result<(), std::io::Error> {
             stdin.write_all(request.as_bytes())?;
             stdin.flush()?;
             drop(stdin);
             Ok(())
         });
-        let parsed = read_cat_file_batch_stream(stdout, oids.len());
+        let parsed = read_cat_file_batch_stream(stdout, oids.len(), each);
         let write_outcome = writer
             .join()
             .map_err(|_| "git cat-file --batch stdin writer panicked".to_string())?;
@@ -543,22 +556,22 @@ fn fetch_blobs_batched(
     let status = child
         .wait()
         .map_err(|e| format!("failed waiting on git cat-file --batch: {e}"))?;
-    let map = read_result?;
+    read_result?;
     if !status.success() {
         return Err(format!(
             "git cat-file --batch failed: {}",
             stderr_buf.trim()
         ));
     }
-    Ok(map)
+    Ok(())
 }
 
 fn read_cat_file_batch_stream<R: Read>(
     stdout: R,
     expected: usize,
-) -> Result<HashMap<String, Vec<u8>>, String> {
+    mut each: impl FnMut(&str, Vec<u8>),
+) -> Result<(), String> {
     let mut reader = BufReader::new(stdout);
-    let mut out = HashMap::with_capacity(expected);
     let mut header = Vec::with_capacity(96);
 
     for _ in 0..expected {
@@ -603,9 +616,9 @@ fn read_cat_file_batch_stream<R: Read>(
                 lf[0]
             ));
         }
-        out.insert(oid.to_string(), data);
+        each(oid, data);
     }
-    Ok(out)
+    Ok(())
 }
 
 fn trim_unescaped_trailing_spaces(line: &str) -> &str {

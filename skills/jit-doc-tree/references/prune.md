@@ -33,7 +33,7 @@ A plan changes nothing, so it needs no branch or clean tree. Note the commit you
 
 Respect the gates in [Scope, repo gates and path choice](../SKILL.md#scope-repo-gates-and-path-choice). Search for the headings and phrases you may change as well as the file names. A common name such as `AGENTS.md` returns many hits, so look first in tests, hooks, CI and scripts, where a gate would be.
 
-Go through every statement that loads at startup, then the guides the owner put in scope. Split a line that mixes two kinds, such as a folder list that also says where new files go. For every path, command, setting, model and agent name in a statement you keep, check that the current code or configuration still uses it for what the statement says. A retired name can survive in an alias or an old setting.
+Go through every statement that loads at startup, then the guides the owner put in scope. Split a line that mixes two kinds, such as a folder list that also says where new files go. For every path, command, setting, model and agent name in a statement you keep, check that the current code or configuration still uses it for what the statement says. `jit-doc-tree names` lists the code names that are gone, but only those: a retired name can survive in an alias or an old setting.
 
 | Statement | What to do |
 |---|---|

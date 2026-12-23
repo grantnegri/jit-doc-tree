@@ -101,6 +101,10 @@ pub struct RepoConfig {
     pub startup_files: Vec<String>,
     /// Pages whose `#fragments` a docs site defines by its own slug rules and a check of the repository verifies.
     pub site_checked_anchors: Vec<String>,
+    /// Documents whose code names `names` checks besides the usual guides, or leaves out with `!`.
+    pub name_check_files: Vec<String>,
+    /// Whether `validate` fails on a name that is gone from the code.
+    pub validate_names: bool,
     pub hub_files: Vec<String>,
     pub evidence_prefixes: Vec<String>,
     pub sealed_prefixes: Vec<String>,
@@ -125,6 +129,8 @@ impl Default for RepoConfig {
             read_only_files: Vec::new(),
             startup_files: Vec::new(),
             site_checked_anchors: Vec::new(),
+            name_check_files: Vec::new(),
+            validate_names: false,
             hub_files: Vec::new(),
             evidence_prefixes: Vec::new(),
             sealed_prefixes: Vec::new(),
@@ -261,6 +267,11 @@ impl RepoConfig {
 
     pub fn is_site_checked(&self, path: &str) -> bool {
         eval_rule_list(path, &self.site_checked_anchors, false)
+    }
+
+    /// Whether `names` checks a document. `usual` is the answer without a configuration.
+    pub fn is_name_checked(&self, path: &str, usual: bool) -> bool {
+        eval_rule_list(path, &self.name_check_files, usual)
     }
 
     pub fn is_sealed_evidence(&self, path: &str) -> bool {
@@ -560,6 +571,8 @@ fn apply_root_kv(
         "read_only_files" => cfg.read_only_files = expect_str_list(line_no, key, val)?,
         "startup_files" => cfg.startup_files = expect_str_list(line_no, key, val)?,
         "site_checked_anchors" => cfg.site_checked_anchors = expect_str_list(line_no, key, val)?,
+        "name_check_files" => cfg.name_check_files = expect_str_list(line_no, key, val)?,
+        "validate_names" => cfg.validate_names = expect_bool(line_no, key, val)?,
         "hub_files" => cfg.hub_files = expect_str_list(line_no, key, val)?,
         "evidence_prefixes" => cfg.evidence_prefixes = expect_str_list(line_no, key, val)?,
         "sealed_prefixes" => cfg.sealed_prefixes = expect_str_list(line_no, key, val)?,

@@ -69,6 +69,20 @@ Problems
 
 It also reads your agent hooks, permission rules, Git hooks and CI. It reports a hook whose script is missing or cannot run, and lists the firm rules that name something no check mentions, so you can turn the important ones into a hook.
 
+### Docs That Name Code Which Is Gone
+
+```text
+$ jit-doc-tree names
+names: 3 code names in 1 guide: 1 gone from the code, 1 not in it when written
+
+Gone (the code had it when the line was written):
+    AGENTS.md:1 `parse_config` (the code has `parse_config_file`)
+```
+
+It checks the `code names` in your `README.md`, `AGENTS.md` and similar files. Git history tells a name that went away from one that was never yours, such as another tool's command. `validate` ignores these unless you [turn that on](REFERENCE.md#names-that-are-gone-from-the-code).
+
+### Everything Your Docs Say
+
 To list what your docs say today and what they repeat, run `jit-doc-tree inventory`. That changes nothing either.
 
 ## With Your Agent
@@ -122,6 +136,7 @@ The report also shows what readers can reach from your README, a folder index, l
 | --- | --- |
 | Use the commands, configure the checker or add a CI gate | [Technical reference](REFERENCE.md) |
 | Check what each agent loads, and what enforces the rules | [What each agent loads](REFERENCE.md#what-each-agent-loads) |
+| Find code names your guides use and your code no longer has | [Names that are gone from the code](REFERENCE.md#names-that-are-gone-from-the-code) |
 | Write a route that stays visible in a partial read | [Route authoring](REFERENCE.md#authoring-routes-and-directives) |
 | Repeat the scoped-read example or inspect the benchmark inputs | [Evaluation](EVALUATION.md) |
 | Find code that was written twice instead of reused | [untangle](https://github.com/grantnegri/untangle) |
