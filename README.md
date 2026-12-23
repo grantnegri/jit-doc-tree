@@ -2,31 +2,57 @@
 
 # jit-doc-tree
 
-**A JIT (just-in-time) doc tree is a chain of short guides, each pointing to the next, so an agent loads only what its task needs.**
+**Shows which of your rules reach each coding agent, and helps you turn one long manual into short linked guides.**
 
-A manual loaded at the start of every session puts the whole document in context, even for a small task. Short guides can keep startup reads small. `jit-doc-tree` checks whether each link is visible in the file or section the route asks the agent to read.
+A rule in `AGENTS.md` does nothing if the agent never receives it. A just-in-time (JIT) doc tree fixes the cause: short guides that point to each other, so an agent loads only what its task needs.
 
-The entry-point report also shows what readers can reach from a repository README, folder index, local instructions or skill. It shows where branches overlap and which documents still need a route.
-
-[CLI and configuration](REFERENCE.md) · [Evaluation and reproduction](EVALUATION.md)
+[Website](https://jit-doc-tree.pennant.run) · [Reference](REFERENCE.md) · [Evaluation](EVALUATION.md) · [untangle, Its Companion](https://github.com/grantnegri/untangle)
 
 [![CI](https://github.com/grantnegri/jit-doc-tree/actions/workflows/ci.yml/badge.svg)](https://github.com/grantnegri/jit-doc-tree/actions/workflows/ci.yml)
-[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B%20(2024)-0284c7?logo=rust)](Cargo.toml)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-0284c7?logo=rust)](Cargo.toml)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-10b981)](Cargo.toml)
-[![Agent Skill](https://img.shields.io/badge/agent%20skill-Codex%20%C2%B7%20Claude%20%C2%B7%20Cursor%20%C2%B7%20Gemini-6366f1)](REFERENCE.md#install-the-agent-skill)
+[![Agent Skill](https://img.shields.io/badge/agent%20skill-included-6366f1)](REFERENCE.md#install-the-agent-skill)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-64748b)](#license)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
+  <img src="assets/hero-light.svg" width="960" alt="The same AGENTS.md as four agents receive it. Claude Code gets it all, Codex is cut at 32 KB, Antigravity is cut at 24 KB and Gemini CLI never gets it.">
+</picture>
+
+<sub>The same 38 KB <code>AGENTS.md</code> in an example repository. Highlighted lines reached the agent.</sub>
 
 </div>
 
-![An agent sent to one section of ops.md finds the link inside it and never sees the link outside it. A link checker passes both; jit-doc-tree reports the missed one.](assets/hero.svg)
+## Quick Setup
 
-## Did your agent get the rules?
+You need [Rust](https://rustup.rs) 1.88+, and Node for the skill. Neither command edits your docs.
 
-A rule in `AGENTS.md` does nothing if the agent never receives it. Claude Code skips `AGENTS.md` when there is a `CLAUDE.md` that does not import it. Codex stops reading at 32 KB, and Antigravity cuts each file at 24,000 bytes. Gemini CLI reads only `GEMINI.md` until you tell it otherwise. None of this looks like an error; the agent just seems to ignore you.
+**1. Install the tool**
 
-`jit-doc-tree agents` shows what each one loads, and changes nothing. From an example repository, shortened:
+```bash
+cargo install --git https://github.com/grantnegri/jit-doc-tree
+```
+
+**2. Add the skill for your coding agent**
+
+```bash
+npx skills add grantnegri/jit-doc-tree
+```
+
+**3. See what your agents load now**
+
+```bash
+jit-doc-tree agents
+```
+
+## What It Shows You
+
+Claude Code skips `AGENTS.md` when there is a `CLAUDE.md` that does not import it. Codex stops reading at 32 KB, and Antigravity cuts each file at 24,000 bytes. Gemini CLI reads only `GEMINI.md` until you tell it otherwise. None of this looks like an error; the agent just seems to ignore you.
+
+From an example repository, shortened:
 
 ```text
+$ jit-doc-tree agents
 Loaded when an agent starts in the repository root
 
 Codex        AGENTS.md    38.2 KB  CUT at line 444
@@ -43,15 +69,15 @@ Problems
 
 It also reads your agent hooks, permission rules, Git hooks and CI. It reports a hook whose script is missing or cannot run, and lists the firm rules that name something no check mentions, so you can turn the important ones into a hook.
 
-On 35 widely used repositories that have an `AGENTS.md`, Antigravity cuts it short in 11, Codex cuts it in 4 and Claude Code skips it in 5. [See the method](EVALUATION.md#what-agents-receive-in-35-repositories).
+To list what your docs say today and what they repeat, run `jit-doc-tree inventory`. That changes nothing either.
 
-No tool can make a model obey a sentence. This one shows whether the sentence arrived, and whether anything besides the model's memory enforces it.
+## With Your Agent
 
-## What happens when you add it
+Ask for a plan first:
 
-You install two things: a command-line checker, and a skill that teaches your coding agent how to use it.
+> Use the jit-doc-tree skill to reorganize this repository's documentation. Show me the plan and any conflicts before you edit.
 
-**Will it refactor my messy docs?** Yes, your agent will, when you ask. The skill walks it through five jobs:
+The skill walks your agent through five jobs:
 
 1. List every statement in your current docs, and spot repeats.
 2. Check facts against your code, and drop what is out of date.
@@ -59,59 +85,48 @@ You install two things: a command-line checker, and a skill that teaches your co
 4. Move everything into a small startup file and short linked guides.
 5. Account for every original statement: kept as it was, moved and reworded, or dropped for a reason you can read.
 
-**What changes by itself?** Nothing. Installing it edits no files, and you review the result like any other diff.
+You review the result like any other diff. It needs no special format, only ordinary Markdown links, headings and tables.
 
-**Do I need a special format?** No. It reads ordinary Markdown links, headings and tables.
-
-**Is it worth it?** It depends on how much stale or rarely needed text your agent loads every session. In test rebuilds on local copies, the startup files shrank by 90% for Cline (66 KB to 6 KB) and by 25% for Next.js (31 KB to 23 KB). [See the evaluation and its limits](EVALUATION.md).
-
-### Try it
-
-Install both (needs [Rust](https://rustup.rs) 1.88+ and Node):
-
-```bash
-cargo install --git https://github.com/grantnegri/jit-doc-tree
-```
-
-```bash
-npx skills add grantnegri/jit-doc-tree
-```
-
-See what your agents load now:
-
-```bash
-jit-doc-tree agents
-```
-
-Then, in your repository, ask your agent:
-
-> Use the jit-doc-tree skill to reorganize this repository's documentation. Show me the plan and any conflicts before you edit.
-
-Or, when an agent keeps ignoring a rule:
+When an agent keeps ignoring a rule, ask this instead:
 
 > Use the jit-doc-tree skill to find out why you ignore the rules in this repository. Don't edit anything yet.
 
-To list what your docs say today, and what they repeat, without changing anything:
+## Keep It That Way
+
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/route-dark.svg">
+  <img src="assets/route-light.svg" width="480" alt="An agent sent to the Restore section of ops.md sees the link to backup.md inside it. It never sees the link to runbook.md further down.">
+</picture>
+</div>
+
+An agent sent to one section of a guide sees only the links inside that section. An ordinary link checker passes both links in this picture. This command reports the one your agent will miss:
 
 ```bash
-jit-doc-tree inventory
+jit-doc-tree validate --repo . --root AGENTS.md
 ```
 
+Run it in CI or before each push, and a change that breaks a route fails there. [How to add it](REFERENCE.md#ci-and-pre-push-integration).
 
-## Where to read next
+The report also shows what readers can reach from your README, a folder index, local instructions or a skill, where branches overlap, and which documents still need a route.
 
-| Task | Read first |
+## How Far to Trust It
+
+- No tool can make a model obey a sentence. This one shows whether the sentence arrived, and whether anything besides the model's memory enforces it.
+- On 35 widely used repositories that have an `AGENTS.md`, Antigravity cuts it short in 11, Codex cuts it in 4 and Claude Code skips it in 5. [See the method](EVALUATION.md#what-agents-receive-in-35-repositories).
+- How much you save depends on how much stale or rarely needed text your agent loads every session. In test rebuilds on local copies, the startup files shrank by 90% for Cline (66 KB to 6 KB) and by 25% for Next.js (31 KB to 23 KB). [See the evaluation and its limits](EVALUATION.md).
+
+## Where to Read Next
+
+| Task | Read First |
 | --- | --- |
-| Use the CLI, configure the checker, or add a CI gate | [Technical reference](REFERENCE.md) |
+| Use the commands, configure the checker or add a CI gate | [Technical reference](REFERENCE.md) |
 | Check what each agent loads, and what enforces the rules | [What each agent loads](REFERENCE.md#what-each-agent-loads) |
-| Write a route that remains visible in a partial read | [Route authoring](REFERENCE.md#authoring-routes-and-directives) |
-| Reproduce the scoped-read example or inspect the benchmark inputs | [Evaluation](EVALUATION.md) |
+| Write a route that stays visible in a partial read | [Route authoring](REFERENCE.md#authoring-routes-and-directives) |
+| Repeat the scoped-read example or inspect the benchmark inputs | [Evaluation](EVALUATION.md) |
+| Find code that was written twice instead of reused | [untangle](https://github.com/grantnegri/untangle) |
+| See the project both tools come from | [The Pennant Run factory](https://factory.pennant.run) |
 
 ## License
 
-Choose either license.
-
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT License ([LICENSE-MIT](LICENSE-MIT))
-
-at your option.
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option.

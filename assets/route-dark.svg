@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 380" width="480" height="380" role="img" aria-label="An agent sent to the Restore section of ops.md sees the link to backup.md inside it. It never sees the link to runbook.md further down.">
+<rect width="480" height="380" rx="10" fill="#1c1c1c"/>
+<g transform="translate(40 36)">
+<text y="14" font-family="'Helvetica Neue', Helvetica, Arial, 'Liberation Sans', sans-serif" font-size="16" fill="#f2f2f2"><tspan font-weight="700">AGENTS.md</tspan> says: read ops.md#restore</text>
+<path d="M.5 34.500h399v283h-399z" fill="#2a2a2a" stroke="#4a4a4a"/>
+<path d="M18 58h84M18 222h70" fill="none" stroke="#646464" stroke-width="6" stroke-linecap="butt"/><path d="M18 76h330M18 90h250M18 240h346M18 254h300M18 300h210" fill="none" stroke="#646464" stroke-width="3" stroke-linecap="butt"/>
+<path d="M1 108h398v92h-398z" fill="#f2cf1d"/><path d="M18 150h330M18 164h270" fill="none" stroke="#111" stroke-width="3" stroke-linecap="butt"/>
+<g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="15"><text x="18" y="132" font-weight="700" fill="#111">## Restore</text><text x="18" y="189" fill="#111">See backup.md</text><text x="18" y="281" fill="#b8b8b8">See runbook.md</text></g>
+<g font-family="'Helvetica Neue', Helvetica, Arial, 'Liberation Sans', sans-serif" font-size="15" font-weight="700" text-anchor="end"><text x="382" y="189" fill="#111">Seen</text><text x="382" y="281" fill="#f2f2f2">Never Seen</text></g></g>
+</svg>
