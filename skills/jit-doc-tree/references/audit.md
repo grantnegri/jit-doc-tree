@@ -27,7 +27,7 @@ Write the verdicts in a file, in the form that [stage 2 of the reorganization](i
 scripts/jit-doc-tree audit --repo . --save --verdicts "$work/verdicts.txt"
 ```
 
-It refuses while a listed recheck or lost link has no verdict. Commit `.jit-doc-tree.links` with the change. After a merge conflict in that file, keep the lines of both sides and run `audit` again: it lists any link that no longer fits. Taking one side drops the other's links unseen.
+**Always save, also after a rename:** when only files moved, there is nothing to judge, and `audit --save` records the new places. Without that, the next change to the moved file loses the proof. It refuses while a listed recheck or lost link has no verdict. Commit `.jit-doc-tree.links` with the change. After a merge conflict in that file, keep the lines of both sides and run `audit` again: it lists any link that no longer fits. Taking one side drops the other's links unseen.
 
 Ask the owner when two statements conflict and neither the code nor the history settles it.
 

@@ -50,13 +50,25 @@ docs/meetings/ record dated notes, nobody updates them
 
 "Not checked" is no verdict. When there are too many statements for one session, stop and resume.
 
-- **Prove everything the sentence says.** The links you give here are what the small check watches later. For "a full queue falls back to polling after 5 seconds", name the line with the 5 seconds and the lines that fall back. With only the first, a change to the fallback goes unnoticed.
-- **Name the few lines that decide it**, not a function that changes for other reasons. The tool refuses more than 40 lines, and lines that stand twice in the file. A path without lines says only that the file or folder is there.
+- **Prove everything the sentence says.** The links you give here are what the small check watches later. For "a full queue falls back to polling after 5 seconds", name the line with the 5 seconds and the lines that fall back. With only the first, a change to the fallback goes unnoticed. If no lines prove a part, split the sentence or say so in the verdict.
+- **Name the few lines that decide it**, not a function that changes for other reasons. The tool refuses more than 40 lines, a bare section header, and lines that stand twice in the file. When several CI jobs share a line, name the job above it: `.github/workflows/ci.yml:88 under 71`, where line 71 holds the job's name. A path without lines says only that the file or folder is there.
+- **Leave out lines that change by routine:** pinned action hashes, versions that a bot raises, dates, lock files. Each such change would ask for a recheck of a sentence that is still true. Name the line beside it that carries the meaning.
 - **Commands:** compare each with the scripts, the build file and CI. Run one only if it is safe and the owner allowed it.
 - **A document proves nothing about another.** When two disagree, `git log` and `git blame` show which is newer, and the code shows which is right. Compare the files that different clients load, such as `AGENTS.md`, `CLAUDE.md` and Cursor rules, line by line: each client sees only its own, so nobody notices when they disagree.
 - Run `names` with `--docs` for all guides. Each name it calls gone stands in a statement that needs a close look.
 
-Before you go on, have a fresh agent judge about 20 `true` statements from different files again without your verdicts. If it disagrees on more than one, find out what kind of statement went wrong and redo that kind.
+**Have fresh agents check the verdicts before you go on.** Your own mistakes look right to you, and a mistaken `wrong` puts an error into a guide.
+
+```bash
+scripts/jit-doc-tree init --repo . --work "$work" --review --out "$work/review.txt"
+```
+
+This prints each `true` and `wrong` statement beside the lines named for it. Give each agent a part of it and the repository:
+
+- **Every `wrong` one:** try to show that the statement is right after all, in the code and not only in the lines shown. Correct a guide only where that failed.
+- **Every `true` one:** name the parts of the sentence that the lines do not prove. Find the lines for them, or change the verdict.
+
+Settle each disagreement by reading the code yourself. If one kind of statement went wrong often, redo that kind. Do the same later for the statements you add or reword; the review lists them at its end.
 
 ## 3. Collect real tasks
 
@@ -106,11 +118,11 @@ Find out first what each client loads by itself, from its source or documentatio
 Move sentences as they are and rewrite only what is wrong or unclear. Use `git mv` when a file keeps most of its content, and update tests, code and CI that name a moved path. Keep a repeated fact in its owner and link to it from the others. Check `.gitignore` before you create Markdown files and run `git add -N` on new guides so the tool sees them.
 
 ```bash
-scripts/jit-doc-tree preserve --repo . --before "$(cat "$work/base")" --ledger "$work/ledger.md"
+scripts/jit-doc-tree preserve --repo . --before "$(cat "$work/base")" --ledger "$work/ledger.md" --verdicts "$work/verdicts"
 scripts/jit-doc-tree validate --repo . --root AGENTS.md
 ```
 
-`preserve` fails until every earlier statement is still present, with its external URLs and links, or has a line in the ledger. Run it without entries to get the IDs. A removed copy needs no line while an identical statement stands in another document, and `init` counts a `wrong` verdict as a correction. A line takes one of three forms:
+`preserve` fails until every earlier statement is still present, with its external URLs and links, or has a line in the ledger. Run it without entries to get the IDs. A removed copy needs no line while an identical statement stands in another document, and with `--verdicts` a `wrong` verdict counts as a correction. `init` counts it too. A line takes one of three forms:
 
 ```text
 7b8fb974df moved docs/api.md#auth
@@ -132,7 +144,15 @@ It writes `.jit-doc-tree.links`, which ties each true statement to the lines tha
 
 ## 8. Test with fresh agents
 
-You have read every guide, so your own walk through the routes proves little. Give each task in `held.txt` to a fresh agent that sees only the repository, once at the old commit and once with the new docs, with the same model and effort. Do not give it the answer, this skill or `$work`. Write a line for each run in `results.txt`:
+You have read every guide, so your own walk through the routes proves little. Give each task in `held.txt` to a fresh agent, once with the old docs and once with the new ones, with the same model and effort. **Let it read only the docs.** An agent that may also read the code finds nearly every answer there, whatever the docs say, so the test would show nothing. Put the docs of each commit in a folder of their own, outside the repository, and give the agent only that folder:
+
+```bash
+mkdir -p "$work/old-docs" "$work/new-docs"
+git archive "$(cat "$work/base")" -- ':(glob)**/*.md' | tar -x -C "$work/old-docs"
+git archive HEAD -- ':(glob)**/*.md' | tar -x -C "$work/new-docs"
+```
+
+Commit the new docs first, and add patterns such as `':(glob)**/*.mdx'` for other kinds the repository has. Tell the agent to answer from these files alone and to say so when they don't tell. That counts as wrong. Do not give it the answer, this skill or `held.txt`. Write a line for each run in `results.txt`:
 
 ```text
 t08 old wrong 6 21400
@@ -141,16 +161,16 @@ t08 new right 2 5200
 
 That is the task, the docs, whether the answer was right, the files opened and the tokens used. Leave a number you cannot see at 0 and say so. `init` compares the two sides.
 
-Where the new docs led an agent astray, fix the route, heading or sentence, and test that with tasks nobody has used yet. If the new docs are not better, say so and offer the owner the old structure with the corrected statements. If your client cannot start fresh agents, report the stage as not done.
+Where the new docs led an agent astray, fix the route, heading or sentence, and test that with tasks nobody has used yet. In the summary, say that this tested what the docs tell an agent, and not how well it works with the code at hand. If the new docs are not better, say so and offer the owner the old structure with the corrected statements. If your client cannot start fresh agents, report the stage as not done.
 
 ## 9. Set up the future
 
 1. **A short rule in the startup file**, in the repository's own words:
 
-   > When a change makes a guide wrong, correct the guide in the same change. Each topic has one guide; the table above names it. Put a new guide beside the code it describes and add a row for it. Split a guide when tasks need only part of it. Before you finish, run `jit-doc-tree audit` and read again what it lists.
+   > When a change makes a guide wrong, correct the guide in the same change. Each topic has one guide; the table above names it. Put a new guide beside the code it describes and add a row for it. Split a guide when tasks need only part of it. Before you finish, run `jit-doc-tree audit`, read again what it lists, save the answers with `jit-doc-tree audit --save` (and `--verdicts FILE` when it asks for them), and commit `.jit-doc-tree.links` with the change.
 
 2. **The check in CI or a hook**, if the owner agreed and the contribution rules allow it. [CI and Pre-Push Integration](https://github.com/grantnegri/jit-doc-tree/blob/main/REFERENCE.md#ci-and-pre-push-integration) has the steps.
-3. **A trial.** On a scratch copy, have fresh agents make three ordinary changes: add a guide, rename something that a guide mentions, and remove a command. Ask only for the change and do not mention the docs. Then run `audit` and read the diff. If the docs went wrong, improve the rule or the check, not the prompt.
+3. **A trial.** On a scratch copy, have fresh agents make three ordinary changes: add a guide, rename something that a guide mentions, and remove a command. Ask only for the change and do not mention the docs. Then run `audit` and read the diff, `.jit-doc-tree.links` included. If the docs went wrong or the links were left unsaved, improve the rule or the check, not the prompt.
 
 ## 10. Hand over
 
