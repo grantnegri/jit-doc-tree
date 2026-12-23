@@ -165,8 +165,9 @@ fn says_retired(text: &str) -> bool {
     // What is replaced only in part still holds for the rest: "superseded in part by B", "replaced by B, partly".
     let sentence = first_sentence(text);
     let all: Vec<&str> = sentence
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
+        .split_whitespace()
+        // A dash stays as an empty word: "Historical — partially built" is retired as a whole.
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
         .collect();
     let retired = |word: &str| RETIRED.contains(&word) || matches!(word, "replaced" | "deprecated");
     let after = all.iter().position(|word| retired(word));
@@ -184,7 +185,10 @@ fn says_retired(text: &str) -> bool {
         return false;
     };
     let word = first.trim_matches(|c: char| !c.is_alphanumeric());
-    let stops = first.ends_with(|c: char| !c.is_alphanumeric());
+    let dash_follows = text
+        .split_once(first)
+        .is_some_and(|(_, rest)| rest.trim_start().starts_with(['—', '–']));
+    let stops = first.ends_with(|c: char| !c.is_alphanumeric()) || dash_follows;
     let next = words.next().unwrap_or_default();
     let goes_on = next.is_empty()
         || !next.starts_with(char::is_alphanumeric)
