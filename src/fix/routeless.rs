@@ -1,6 +1,6 @@
 //! Documents that no task opens by a route of its own: a record of one day or one release, a translation or an exact
 //! copy of another document, a test's input, a legal text, evidence kept from a check, and a form that the code host fills
-//! in, and a page that says it is archived or replaced. `fix` counts them by kind instead of drafting a row for each.
+//! in, a page that says it is archived or replaced, and one in a folder whose README says so. `fix` counts them by kind instead of drafting a row for each.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -261,36 +261,14 @@ fn is_retired(text: &str) -> bool {
     if in_header {
         return true;
     }
-    let mut paragraphs = vec![String::new()];
-    let mut titled = false;
-    for line in markdown_lines(body_after_frontmatter(text)) {
-        let line = line.text.trim_start_matches(['>', ' ', '\t']).trim_end();
-        if let Some((_, title)) = parse_atx_heading(line) {
-            if titled {
-                break;
-            }
-            titled = true;
-            let title = title.to_lowercase();
-            let marked = RETIRED[..4].iter().any(|word| {
-                title.contains(&format!("({word}"))
-                    || title.contains(&format!("[{word}]"))
-                    || title.starts_with(&format!("{word}:"))
-            });
-            if marked {
-                return true;
-            }
-        } else if line.is_empty() || line.starts_with("[!") {
-            paragraphs.push(String::new());
-        } else if let Some(last) = paragraphs.last_mut() {
-            last.push_str(line);
-            last.push(' ');
-        }
-    }
-    paragraphs
-        .iter()
-        .filter(|paragraph| !paragraph.trim().is_empty())
-        .take(3)
-        .any(|paragraph| {
+    let (title, paragraphs) = opening(text);
+    let marked = RETIRED[..4].iter().any(|word| {
+        title.contains(&format!("({word}"))
+            || title.contains(&format!("[{word}]"))
+            || title.starts_with(&format!("{word}:"))
+    });
+    marked
+        || paragraphs.iter().any(|paragraph| {
             let mut rest = strip_md_links_and_code(paragraph);
             // The notice opens its paragraph; a later sentence can be about something else.
             for _ in 0..2 {
@@ -302,6 +280,96 @@ fn is_retired(text: &str) -> bool {
             }
             false
         })
+}
+
+/// The title of a page in lowercase, and the first three paragraphs before its next heading.
+fn opening(text: &str) -> (String, Vec<String>) {
+    let mut title = None;
+    let mut paragraphs = vec![String::new()];
+    for line in markdown_lines(body_after_frontmatter(text)) {
+        let line = line.text.trim_start_matches(['>', ' ', '\t']).trim_end();
+        if let Some((_, heading)) = parse_atx_heading(line) {
+            if title.is_some() {
+                break;
+            }
+            title = Some(heading.to_lowercase());
+        } else if line.is_empty() || line.starts_with("[!") {
+            paragraphs.push(String::new());
+        } else if let Some(last) = paragraphs.last_mut() {
+            last.push_str(line);
+            last.push(' ');
+        }
+    }
+    paragraphs.retain(|paragraph| !paragraph.trim().is_empty());
+    paragraphs.truncate(3);
+    (title.unwrap_or_default(), paragraphs)
+}
+
+/// What a folder's README calls the pages beside it.
+const FILE_WORDS: [&str; 8] = [
+    "files",
+    "documents",
+    "docs",
+    "pages",
+    "plans",
+    "notes",
+    "designs",
+    "reports",
+];
+
+/// Whether the README of a folder says that what the folder holds is out of use: "Docs to review (archival)", "Files
+/// here are archived", "Archived plans live here", or that the README itself is.
+fn archives_its_folder(text: &str) -> bool {
+    let retired = |word: &str| RETIRED.contains(&word) || matches!(word, "archive" | "archival");
+    let says_so = |sentence: &str| {
+        let lower = sentence.to_lowercase();
+        let words: Vec<&str> = lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect();
+        let rest = match words.as_slice() {
+            [adjective, files, ..] if FILE_WORDS.contains(files) && retired(adjective) => {
+                return true;
+            }
+            ["this", "folder" | "directory", rest @ ..] => rest,
+            [files, "here", rest @ ..] | ["these", files, rest @ ..]
+                if FILE_WORDS.contains(files) =>
+            {
+                rest
+            }
+            _ => return false,
+        };
+        // "This folder holds the code that restores archived projects" is about something else.
+        matches!(
+            rest,
+            ["is" | "are" | "holds" | "contains" | "keeps", said @ ..]
+                if said.iter().take(4).any(|word| retired(word)) && !said.contains(&"not")
+        )
+    };
+    let (title, paragraphs) = opening(text);
+    let aside = title.split(['(', '[']).nth(1).unwrap_or_default();
+    is_retired(text)
+        || retired(title.trim())
+        || retired(aside.trim_end_matches([')', ']', ' ']))
+        || says_so(&title)
+        || paragraphs
+            .iter()
+            .any(|paragraph| says_so(&first_sentence(&strip_md_links_and_code(paragraph))))
+}
+
+/// The folders below the root whose README says that they hold what is out of use, each with a `/` behind it.
+fn archived_folders(repo_root: &Path, documents: &BTreeSet<&str>) -> Vec<String> {
+    documents
+        .iter()
+        .filter_map(|doc| {
+            let (folder, name) = doc.rsplit_once('/')?;
+            let is_index = ["README.md", "index.md"]
+                .iter()
+                .any(|index| name.eq_ignore_ascii_case(index));
+            let text = is_index.then(|| fs::read_to_string(repo_root.join(doc)).ok())??;
+            archives_its_folder(&text).then(|| format!("{folder}/"))
+        })
+        .collect()
 }
 
 /// The first few of `paths`, and how many more there are.
@@ -354,7 +422,8 @@ pub(super) fn routeless<'a>(
             same.iter().copied().filter(move |doc| Some(*doc) != keeper)
         })
         .collect();
-    let mut kinds: [(&str, Vec<&str>); 8] = [
+    let archived = archived_folders(repo_root, documents);
+    let mut kinds: [(&str, Vec<&str>); 9] = [
         ("record named for its date or release", Vec::new()),
         ("translation", Vec::new()),
         ("copy of another document", Vec::new()),
@@ -364,6 +433,10 @@ pub(super) fn routeless<'a>(
         ("piece of evidence from a past check", Vec::new()),
         (
             "page whose opening says it is archived or replaced",
+            Vec::new(),
+        ),
+        (
+            "page in a folder whose README says it holds archived pages",
             Vec::new(),
         ),
     ];
@@ -382,6 +455,11 @@ pub(super) fn routeless<'a>(
             5
         } else if is_evidence(orphan) {
             6
+        } else if archived
+            .iter()
+            .any(|folder| orphan.starts_with(folder.as_str()))
+        {
+            8
         } else if fs::read_to_string(repo_root.join(orphan)).is_ok_and(|text| is_retired(&text)) {
             7
         } else {
@@ -408,7 +486,9 @@ pub(super) fn routeless<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_evidence, is_forge_template, is_record, is_retired, is_translation};
+    use super::{
+        archives_its_folder, is_evidence, is_forge_template, is_record, is_retired, is_translation,
+    };
 
     #[test]
     fn a_page_is_retired_when_its_own_opening_says_so() {
@@ -434,6 +514,27 @@ mod tests {
             "---\nstatus: active\n---\n# New\n\nIt replaced the old guide.\n",
         ] {
             assert!(!is_retired(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_folder_is_archived_when_its_readme_says_so() {
+        for text in [
+            "# Docs To Review (archival)\n\nNot published.\n",
+            "# Archive\n\nOld plans.\n",
+            "# Old plans\n\nFiles here are internal / archival.\n",
+            "# Old plans\n\nThis folder holds archived designs.\n",
+            "# Plans\n\nArchived plans live in this folder.\n",
+        ] {
+            assert!(archives_its_folder(text), "{text}");
+        }
+        for text in [
+            "# Projects\n\nThis folder holds the code that restores archived projects.\n",
+            "# Archive API\n\nHow to call it.\n",
+            "# Plans\n\nFiles here are not archived.\n",
+            "# Plans\n\nCurrent work.\n\n## Archived\n\nFiles here are archived.\n",
+        ] {
+            assert!(!archives_its_folder(text), "{text}");
         }
     }
 

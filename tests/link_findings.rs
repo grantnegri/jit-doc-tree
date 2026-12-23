@@ -215,3 +215,61 @@ fn fix_drafts_no_row_for_a_page_that_says_it_is_archived_or_replaced() {
         "{out}"
     );
 }
+
+#[test]
+fn a_folder_whose_readme_says_it_is_archived_needs_no_route() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n"),
+        (
+            "docs/review/README.md",
+            "# Docs to review (archival)\n\nFiles here are not the source of truth.\n",
+        ),
+        ("docs/review/old/plan.md", "# Plan\n"),
+        ("docs/live/README.md", "# Live\n\n[Run](run.md)\n"),
+        ("docs/live/run.md", "# Run\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(
+        out.contains("2 documents not drafted, because each is a page in a folder whose README says it holds archived pages"),
+        "{out}"
+    );
+    assert!(
+        out.contains("needs a route to its own index: docs/live"),
+        "{out}"
+    );
+}
+
+#[test]
+fn only_an_index_that_is_reached_is_suggested() {
+    // Each is linked by the other alone, so neither leads a reader to the other.
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n"),
+        ("ex/one/notes.md", "# One\n\n[Two](../two/notes.md)\n"),
+        ("ex/two/notes.md", "# Two\n\n[One](../one/notes.md)\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(!out.contains("existing index"), "{out}");
+    for page in ["ex/one/notes.md", "ex/two/notes.md"] {
+        assert!(out.contains(page), "{page}: {out}");
+    }
+}
+
+#[test]
+fn two_groups_that_list_each_other_do_not_both_disappear() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n"),
+        ("ex/one/a.md", "# A\n\n[C](../two/c.md) [D](../two/d.md)\n"),
+        ("ex/one/b.md", "# B\n"),
+        ("ex/two/c.md", "# C\n\n[A](../one/a.md) [B](../one/b.md)\n"),
+        ("ex/two/d.md", "# D\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(
+        out.contains("needs a domain route: ex/two (2 documents)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("names each of them: ex/one/ in ex/two/c.md"),
+        "{out}"
+    );
+}

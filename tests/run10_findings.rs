@@ -232,7 +232,7 @@ fn a_hub_that_names_a_folder_owns_it() {
 }
 
 #[test]
-fn a_page_that_links_a_whole_group_is_named_for_it() {
+fn a_group_that_another_listed_page_links_is_counted_behind_it() {
     let repo = Repo::new(&[
         ("AGENTS.md", "# A\n"),
         (
@@ -245,8 +245,13 @@ fn a_page_that_links_a_whole_group_is_named_for_it() {
     let out = repo.run(&["fix"]);
     assert!(
         out.contains(
-            "needs a route through an existing index: docs/slow (2 documents); check docs/slow.md"
+            "2 documents not listed, because another page names each of them: docs/slow/ in docs/slow.md"
         ),
+        "{out}"
+    );
+    // The page itself is still asked about, so the two behind it are not lost.
+    assert!(
+        out.contains("needs a domain route: docs (1 document)"),
         "{out}"
     );
 }
@@ -890,7 +895,7 @@ fn a_revision_reads_the_folders_its_configuration_opts_back_in() {
 }
 
 #[test]
-fn a_group_is_checked_against_the_page_that_names_its_files_not_one_that_names_its_folder() {
+fn a_group_stands_in_the_page_that_names_its_files_not_in_one_that_names_its_folder() {
     let repo = Repo::new(&[
         ("AGENTS.md", "# A\n\n[Layout](layout.md)\n[Log](log.md)\n"),
         (
@@ -903,7 +908,7 @@ fn a_group_is_checked_against_the_page_that_names_its_files_not_one_that_names_i
     ]);
     let out = repo.run(&["fix"]);
     assert!(
-        out.contains("check layout.md: proof/docs/slow/a.md"),
+        out.contains("names each of them: proof/docs/slow/ in layout.md"),
         "{out}"
     );
 }
@@ -1197,7 +1202,12 @@ fn header_lines_do_not_describe_a_page() {
         ("Status: Draft.\n\nRuns the build.", "Runs the build."),
         (
             "Audit basis: 2026-08-27T19:39:39Z. Main includes the following\ntool log: one, two.",
-            "Main includes the following tool log: one, two.",
+            "-",
+        ),
+        ("Covered here:\n\n- one\n- two", "-"),
+        (
+            "Covers three things: one, two and three.",
+            "Covers three things: one, two and three.",
         ),
         (
             "**Owner:** Platform\n**Last checked:** 2026-01-02\nRuns the build.",
@@ -1222,7 +1232,12 @@ fn header_lines_do_not_describe_a_page() {
             ("docs/page.md", &format!("# Page\n\n{opening}\n")),
         ]);
         let out = repo.run(&["fix"]);
-        let expected = if said.is_empty() { "Page" } else { said };
+        // A sentence that only leads to a list or a log says nothing, and the author fills it in.
+        let expected = match said {
+            "" => "Page",
+            "-" => "",
+            said => said,
+        };
         assert!(
             out.contains(&format!(
                 "- [Page](page.md): DRAFT(jit): {expected}  (orphan)"

@@ -84,6 +84,59 @@ fn named_by<'a>(
     None
 }
 
+/// The groups that still need a route, and those that need none because a page outside them names each of their
+/// documents, with that page. The page is reached, or is itself still reported, so no two groups vanish behind each other.
+fn without_listed<'a>(
+    groups: Vec<NeedsRoute>,
+    listing: &impl Fn(&[String]) -> BTreeSet<&'a str>,
+    covered: &BTreeSet<String>,
+) -> (Vec<NeedsRoute>, Vec<(NeedsRoute, &'a str)>) {
+    let group_of: BTreeMap<String, usize> = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(at, group)| group.documents.iter().map(move |doc| (doc.clone(), at)))
+        .collect();
+    let mut behind: BTreeMap<usize, &str> = BTreeMap::new();
+    for (at, group) in groups.iter().enumerate() {
+        // Naming one document is a passing mention.
+        if group.documents.len() < 2 || group.folder.is_empty() {
+            continue;
+        }
+        let holds = |page: &str| {
+            let mut page = page;
+            loop {
+                if covered.contains(page) {
+                    return true;
+                }
+                match group_of.get(page) {
+                    None => return false,
+                    Some(&other) if other == at => return false,
+                    Some(other) => match behind.get(other) {
+                        None => return true,
+                        Some(next) => page = next,
+                    },
+                }
+            }
+        };
+        let found = listing(&group.documents)
+            .into_iter()
+            .filter(|page| holds(page))
+            .min_by_key(|page| (!covered.contains(*page), *page));
+        if let Some(page) = found {
+            behind.insert(at, page);
+        }
+    }
+    let mut needed = Vec::new();
+    let mut listed = Vec::new();
+    for (at, group) in groups.into_iter().enumerate() {
+        match behind.get(&at) {
+            Some(page) => listed.push((group, *page)),
+            None => needed.push(group),
+        }
+    }
+    (needed, listed)
+}
+
 /// One group per folder of orphans that no file owns and no drafted row reaches, with the indexes that could route it. A
 /// folder with a README of its own is one group with all that lies below it. Groups that need no route are counted in a
 /// note for each kind instead.
@@ -159,24 +212,17 @@ pub(super) fn needs_routes(
         let index = heads[folder.as_str()].to_string();
         (folder, docs, Some(index))
     });
-    let groups = grouped.chain(headed).map(|(folder, documents, index)| {
-        let folder = folder.as_str();
-        // Only the folder's own index needs a route from elsewhere: it takes the rest.
-        let all = documents;
-        let documents = index
-            .clone()
-            .map_or_else(|| all.clone(), |index| vec![index]);
-        let mut existing: BTreeSet<&str> = search.existing_indexes(folder).into_iter().collect();
-        // A page anywhere that already links or names the whole group is the one to route.
-        existing.extend(
-            linked
-                .iter()
-                .filter(|(_, to)| documents.iter().all(|doc| to.contains(doc.as_str())))
-                .map(|(from, _)| *from),
-        );
+    // The pages that link or name every one of `documents`.
+    let listing = |documents: &[String]| -> BTreeSet<&str> {
+        // A page anywhere that already links the whole group.
+        let mut listing: BTreeSet<&str> = linked
+            .iter()
+            .filter(|(_, to)| documents.iter().all(|doc| to.contains(doc.as_str())))
+            .map(|(from, _)| *from)
+            .collect();
         // Also a page whose code spans name every document, including by a path written from another folder.
         let mut named: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for doc in &documents {
+        for doc in documents {
             for (source, ..) in repo.code_mentions.get(doc).into_iter().flatten() {
                 named.entry(source).or_default().insert(doc);
             }
@@ -194,13 +240,24 @@ pub(super) fn needs_routes(
                 named.entry(&mention.source).or_default().insert(doc);
             }
         }
-        existing.extend(
+        listing.extend(
             named
                 .into_iter()
                 // Naming one file is a passing mention; naming every file of a group is a list of them.
                 .filter(|(_, docs)| docs.len() == documents.len() && documents.len() > 1)
                 .map(|(source, _)| source),
         );
+        listing
+    };
+    let groups = grouped.chain(headed).map(|(folder, documents, index)| {
+        let folder = folder.as_str();
+        // Only the folder's own index needs a route from elsewhere: it takes the rest.
+        let all = documents;
+        let documents = index
+            .clone()
+            .map_or_else(|| all.clone(), |index| vec![index]);
+        let mut existing: BTreeSet<&str> = search.existing_indexes(folder).into_iter().collect();
+        existing.extend(listing(&documents));
         // A folder named in passing by a changelog or a report says nothing about who owns it.
         existing.extend(
             repo.folder_mentions
@@ -221,6 +278,8 @@ pub(super) fn needs_routes(
             folder: folder.to_string(),
             existing_indexes: existing
                 .into_iter()
+                // A page that nobody reaches leads nobody on, and two of them would each point at the other.
+                .filter(|index| **index == repo.root_doc || covered.contains(*index))
                 // The front page owns no top-folder document that it does not name.
                 .filter(|index| !documents.iter().any(|doc| doc == index))
                 .filter(|index| {
@@ -233,6 +292,7 @@ pub(super) fn needs_routes(
             index,
         }
     });
+    let (groups, listed) = without_listed(groups.collect(), &listing, covered);
     let mut needed: Vec<NeedsRoute> = Vec::new();
     let mut named: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     let mut described: Vec<&str> = Vec::new();
@@ -259,6 +319,18 @@ pub(super) fn needs_routes(
     }
     needed.sort_by(|a, b| a.folder.cmp(&b.folder));
     let mut notes = Vec::new();
+    if !listed.is_empty() {
+        let count: usize = listed.iter().map(|(group, _)| group.documents.len()).sum();
+        let places: Vec<String> = listed
+            .iter()
+            .map(|(group, page)| format!("{}/ in {page}", group.folder))
+            .collect();
+        let places: Vec<&str> = places.iter().map(String::as_str).collect();
+        notes.push(format!(
+            "{count} documents not listed, because another page names each of them: {}; whoever reads that page finds them",
+            sample(&places)
+        ));
+    }
     if !named.is_empty() {
         let count: usize = named.values().sum();
         let places: Vec<String> = named

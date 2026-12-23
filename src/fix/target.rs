@@ -194,11 +194,25 @@ pub(super) fn first_prose_summary(text: &str) -> Option<String> {
                 .take_while(|next| is_prose(next)),
         );
         let clean = first_sentence(&without_header(&paragraph));
+        if introduces_a_list(&clean) {
+            // Empty, so that the author writes it: the title would only say again what the link says.
+            return Some(String::new());
+        }
         if clean.chars().count() >= 4 {
             return Some(truncate_clean(&clean, 80));
         }
     }
     None
+}
+
+/// Whether `sentence` only leads to a list or a log, "The board includes the following merges: #1, #2" or "Covered here:".
+/// It says nothing about the page, and neither does the first entry behind it.
+fn introduces_a_list(sentence: &str) -> bool {
+    sentence.ends_with([':', '：'])
+        || sentence.split_once(": ").is_some_and(|(lead, _)| {
+            lead.split(|c: char| !c.is_alphanumeric())
+                .any(|word| matches!(word, "following" | "follows"))
+        })
 }
 
 /// A line of running text: not a list item, table row, heading, fence, HTML or rule.
