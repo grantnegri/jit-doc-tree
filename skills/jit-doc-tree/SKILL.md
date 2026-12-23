@@ -40,7 +40,7 @@ Choose the path by what has to change:
 
 - **Diagnose** when the complaint is that an agent ignores, forgets or drifts from its rules. Follow [the loading and enforcement steps](references/loading.md), which change nothing by themselves.
 
-Every path that edits checks facts. The reorganization and pruning guides say how. On a repair, check against the code each statement you reword, move or route to, and every claim where two client files differ. Settle or record conflicts with steps 2 and 3 of the reorganization guide, and run `preserve` whenever you delete or reword an instruction.
+Every path that edits checks facts. The reorganization and pruning guides say how. On a repair, check against the code each statement you reword, move or route to, and every claim where two client files differ. Then check the guides that startup already routes to, since those are the ones agents act on and most real errors are in them: run `names` over them with `--docs`, and read each against the code it describes, the most used first. Check commands, paths, defaults, limits, versions, and lists of files, options or steps. Say which guides you checked and which you did not. Settle or record conflicts with steps 2 and 3 of the reorganization guide, and run `preserve` whenever you delete or reword an instruction.
 
 ## Find names and files that are gone
 
