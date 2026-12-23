@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -6,18 +6,21 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use jit_doc_tree::agents::{AGENTS, Client, Start, clients, nested_files, tracked_files};
+use jit_doc_tree::audit::{Texts, audit, settle};
 use jit_doc_tree::checks::{Rules, read_checks, read_rules};
 use jit_doc_tree::config::CoveragePolicy;
 use jit_doc_tree::content::{Startup, check_preserved, render_inventory};
 use jit_doc_tree::entries::coverage;
 use jit_doc_tree::git_tree::validate_rev_arg;
 use jit_doc_tree::graph::{AGENTS_MD_MAX_BYTES, CODEX_CHAIN_MAX_BYTES};
+use jit_doc_tree::init;
 use jit_doc_tree::names::{self, Names};
 use jit_doc_tree::parser::{
     link_routed_docs, load_config, load_config_at_rev, parse_repo_at_rev_with_options,
     parse_repo_with_options, read_documents, read_documents_with_aliases,
     read_preserve_before_documents,
 };
+use jit_doc_tree::proof::{LINKS_FILE, Link, Tree, Verdicts, load_links, write_links};
 use jit_doc_tree::{
     AnalysisBundle, analyze_repo_at_rev_with_options, analyze_repo_with_options, render,
 };
@@ -51,6 +54,11 @@ SUBCOMMANDS:
     inventory  List every statement in the documents, and what several documents repeat or name
     names      List code names in the guides that are gone from the code, with what they were probably renamed to
     preserve   Check that every statement at --before is still present, or accounted for in --ledger
+    init       Track a one-time audit and reorganization in --work: what is judged, moved and tested. An agent or a person
+               does the judging and writing (the skill says how); this checks that nothing was left out, then links each
+               true statement to the code that proves it (--save)
+    audit      Check a change against those links: statements whose code changed, new ones beside others on the same
+               subject, then `validate`. It lists what to read again; an agent or a person judges
 
 OPTIONS:
     --repo <DIR>                        Repository root [default: auto-detected repository root or cwd]
@@ -63,8 +71,12 @@ OPTIONS:
     --fat-hub-tokens <N>                Override derived fat-hub threshold (default: 4 * median_doc_tokens)
     --max-startup-bytes <N>             Per-file byte ceiling for root, AGENTS.md, and .agents/rules/*.md [default: 24000]
     --max-instruction-chain-bytes <N>   Maximum root-to-leaf AGENTS.md chain byte ceiling [default: 32768]
-    --json                              (validate, names) Emit structured JSON
-    --before <REV>                      (preserve) Revision that holds the original documents [default: HEAD]
+    --json                              (validate, names, audit) Emit structured JSON
+    --before <REV>                      (preserve) Revision that holds the original documents [default: HEAD]; (audit) what the change started from [default: where the branch left the default branch, or HEAD]
+    --work <DIR>                        (init) Working folder outside the repository, made on the first run
+    --again                             (init) Start over in a repository that has links already
+    --verdicts <PATH>                   (audit) With --save: lines of `<id> true <file:lines>, ...`, `<id> rule|unclear|gone <reason>` or `<id> no-claim`, in a file or a folder of .txt files
+    --save                              (init, audit) Write .jit-doc-tree.links; refused while anything listed has no verdict
     --ledger <PATH>                     (preserve) Lines of `<id> moved <path>[#<anchor>]`, `<id> corrected <reason>`, or `<id> dropped <reason>`
     --apply                             (fix) Write the drafted routes; rolls back if checks get worse
     --all-names                         (inventory) List every name that several documents put in code spans; (names) also list names that were never in the code
@@ -102,6 +114,10 @@ struct CliOpts {
     fat_hub_bypasses: bool,
     before: Option<String>,
     ledger: Option<PathBuf>,
+    work: Option<PathBuf>,
+    again: bool,
+    verdicts: Option<PathBuf>,
+    save: bool,
     format: Option<String>,
     collapse_leaves: bool,
     include_skills: bool,
@@ -147,6 +163,10 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<Cli
         fat_hub_bypasses: false,
         before: None,
         ledger: None,
+        work: None,
+        again: false,
+        verdicts: None,
+        save: false,
         format: None,
         collapse_leaves: false,
         include_skills: false,
@@ -256,6 +276,18 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<Cli
                 i += 1;
                 opts.ledger = Some(PathBuf::from(rest.get(i).ok_or("missing --ledger value")?));
             }
+            "--work" => {
+                i += 1;
+                opts.work = Some(PathBuf::from(rest.get(i).ok_or("missing --work value")?));
+            }
+            "--again" => opts.again = true,
+            "--verdicts" => {
+                i += 1;
+                opts.verdicts = Some(PathBuf::from(
+                    rest.get(i).ok_or("missing --verdicts value")?,
+                ));
+            }
+            "--save" => opts.save = true,
             "--format" => {
                 i += 1;
                 opts.format = Some(rest.get(i).ok_or("missing --format value")?.clone());
@@ -409,29 +441,30 @@ fn open_conflicts(texts: &BTreeMap<String, String>) -> Vec<(String, usize)> {
         .collect()
 }
 
-/// `names` is there when the configuration asks for it.
-#[allow(clippy::too_many_arguments)]
-fn run_validate(
+/// What `validate` found: its summary line or JSON, and the findings that follow it.
+struct Validated {
+    ok: bool,
+    summary: String,
+    findings: String,
+}
+
+/// `names` is there when they are checked.
+fn check_tree(
     bundle: &AnalysisBundle,
     names: Option<&Names>,
     drafted: &[(String, usize)],
     conflicts: &[(String, usize)],
-    max_startup_bytes: usize,
-    max_chain_bytes: usize,
-    as_json: bool,
-    out_path: Option<&Path>,
+    opts: &CliOpts,
     scope_notes: &[String],
-) -> Result<ExitCode, String> {
+) -> Validated {
+    let (max_startup_bytes, max_chain_bytes) =
+        (opts.max_startup_bytes, opts.max_instruction_chain_bytes);
+    let as_json = opts.json || opts.format.as_deref() == Some("json");
     let notes: Vec<&String> = scope_notes.iter().chain(&bundle.repo.notes).collect();
-    // JSON output keeps stdout parseable.
-    let say = |line: String| {
-        if as_json {
-            eprintln!("{line}");
-        } else {
-            if let Err(error) = print(&line) {
-                eprintln!("error: {error}");
-            }
-        }
+    let mut findings = String::new();
+    let mut say = |line: String| {
+        findings.push_str(&line);
+        findings.push('\n');
     };
     let m = &bundle.reduced.metrics;
     let docs = &bundle.repo.docs;
@@ -482,7 +515,7 @@ fn run_validate(
         && oversized_files.is_empty()
         && oversized_chains.is_empty();
 
-    if as_json {
+    let summary = if as_json {
         let oversized_files_json: Vec<String> = oversized_files
             .iter()
             .map(|doc| {
@@ -521,7 +554,7 @@ fn run_validate(
                     .join(",")
             ),
         };
-        let payload = format!(
+        format!(
             "{{\n  \"ok\": {ok},\n  \"coverage_policy\": \"{}\",\n  \"coverage_gaps\": {coverage_gaps},\n  \"entry_coverage\": {{\"startup\": {}, \"other_entry\": {}, \"no_known_route\": {}, \"intentionally_local\": {}}},\n  \"missing_entries\": [{}],\n  \"reachable_docs\": {},\n  \"total_docs\": {},\n  \"strict_jit_reachable_docs\": {},\n  \"orphan_docs\": {},\n  \"unrouted_docs\": {},\n  \"active_dead_links\": {},\n  \"active_dead_anchors\": {},\n  \"sealed_dead_links\": {},\n  \"sealed_dead_anchors\": {},\n  \"strict_jit_sccs\": {},\n  \"unsatisfiable_paths\": {},\n  \"directive_errors\": {},\n  \"drafted_rows\": {},\n  \"open_conflicts\": {},\n  \"startup_bytes\": {},\n  \"max_startup_bytes\": {max_startup_bytes},\n  \"max_repo_instruction_chain_bytes\": {max_chain},\n  \"max_instruction_chain_bytes\": {max_chain_bytes},\n  \"oversized_files\": [{}],\n  \"oversized_chains\": [{}],\n  \"skill_count\": {total_skills},\n  \"script_backed_skills\": {script_backed},\n  \"skill_frontmatter_tokens\": {frontmatter_tokens},\n{gone_names_json}  \"notes\": [{}]\n}}\n",
             policy.as_str(),
             entries.startup.len(),
@@ -556,8 +589,7 @@ fn run_validate(
                 .map(|note| json_escape_str(note))
                 .collect::<Vec<_>>()
                 .join(","),
-        );
-        write_or_print(out_path, &payload)?;
+        )
     } else {
         let skills_suffix = if bundle.repo.skills.is_empty() {
             String::new()
@@ -576,7 +608,7 @@ fn run_validate(
             )
         };
 
-        let line = format!(
+        format!(
             "validate: {} (docs={}/{}, strict_jit={}, orphans={}{}, active_dead_links={}, active_dead_anchors={}, sealed_dead=({}/{}), strict_sccs={}, unsatisfiable={}, drafted_rows={}, open_conflicts={}, startup_bytes={}/{}, max_repo_instruction_chain={}/{}{}{})\n",
             if ok { "PASS" } else { "FAIL" },
             m.reachable_docs,
@@ -606,9 +638,8 @@ fn run_validate(
                 Some((gone, true)) => format!(", gone_names={}", gone.len()),
             },
             skills_suffix,
-        );
-        write_or_print(out_path, &line)?;
-    }
+        )
+    };
 
     say(format!(
         "Entry-point coverage ({} policy): {} from startup, {} from another entry, {} intentionally local, {} with no known route.",
@@ -730,12 +761,327 @@ fn run_validate(
     for note in notes {
         say(format!("Note: {note}"));
     }
-
-    if ok {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::from(1))
+    Validated {
+        ok,
+        summary,
+        findings,
     }
+}
+
+/// Everything `validate` checks. The names in the guides are part of it when the configuration says so, or when
+/// `with_names` asks for them and the history can tell.
+fn validated(
+    repo_root: &Path,
+    opts: &CliOpts,
+    bundle: &AnalysisBundle,
+    texts: &BTreeMap<String, String>,
+    with_names: bool,
+) -> Result<Validated, String> {
+    let (rev, config) = (opts.rev.as_deref(), &bundle.repo.config);
+    let drafted = jit_doc_tree::fix::drafted_rows(repo_root, rev, config)?;
+    let mut scope_notes = jit_doc_tree::parser::scope_notes(repo_root, rev, config);
+    let mut names = None;
+    if config.validate_names || with_names {
+        let found = names::find(&names::Scope {
+            repo_root,
+            rev,
+            root_doc: &opts.root_doc,
+            config,
+            docs: &[],
+            only: None,
+        })?;
+        if config.validate_names || found.unknown().is_empty() {
+            names = Some(found);
+        } else {
+            scope_notes.push(format!("names were not checked: {}", names::NO_HISTORY));
+        }
+    }
+    Ok(check_tree(
+        bundle,
+        names.as_ref(),
+        &drafted,
+        &open_conflicts(texts),
+        opts,
+        &scope_notes,
+    ))
+}
+
+/// The commit a change started from: where it left the default branch. On that branch, the commit before `rev`, or the
+/// last commit when the working tree is read.
+fn started_from(repo_root: &Path, rev: Option<&str>) -> Option<String> {
+    let ask = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args(args)
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        let text = String::from_utf8(out.stdout).ok()?;
+        (out.status.success() && !text.trim().is_empty()).then(|| text.trim().to_string())
+    };
+    let commit = |name: &str| ask(&["rev-parse", "--verify", "-q", &format!("{name}^{{commit}}")]);
+    let tip = commit(rev.unwrap_or("HEAD"))?;
+    let base = [
+        "origin/HEAD",
+        "origin/main",
+        "origin/master",
+        "main",
+        "master",
+    ]
+    .into_iter()
+    .find_map(commit)
+    .and_then(|main| ask(&["merge-base", &tip, &main]));
+    match base {
+        Some(base) if base != tip => Some(base),
+        _ if rev.is_some() => commit(&format!("{tip}^")),
+        _ => Some(tip),
+    }
+}
+
+/// The commit that last wrote the links.
+fn links_commit(repo_root: &Path, rev: Option<&str>) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args([
+            "log",
+            "-1",
+            "--format=%H",
+            rev.unwrap_or("HEAD"),
+            "--",
+            LINKS_FILE,
+        ])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let commit = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (out.status.success() && !commit.is_empty()).then_some(commit)
+}
+
+fn save_links(repo_root: &Path, links: &BTreeSet<Link>) -> Result<(), String> {
+    fs::write(repo_root.join(LINKS_FILE), write_links(links))
+        .map_err(|e| format!("cannot write {LINKS_FILE}: {e}"))?;
+    eprintln!(
+        "{} written to {LINKS_FILE}; commit it with the documents",
+        counted(links.len(), "link", "links")
+    );
+    Ok(())
+}
+
+fn run_audit(
+    repo_root: &Path,
+    opts: &CliOpts,
+    bundle: &AnalysisBundle,
+) -> Result<ExitCode, String> {
+    let rev = opts.rev.as_deref();
+    if opts.save && rev.is_some() {
+        return Err("--save writes the working tree and cannot be combined with --rev".to_string());
+    }
+    if opts.verdicts.is_some() && !opts.save {
+        return Err("--verdicts is read with --save".to_string());
+    }
+    let config = &bundle.repo.config;
+    let now = read_documents(repo_root, rev, config)?;
+    let before = match &opts.before {
+        Some(before) => Some(before.clone()),
+        None => started_from(repo_root, rev),
+    };
+    let at = |commit: &str| read_documents(repo_root, Some(commit), config);
+    let before_docs = before.as_deref().map(at).transpose()?;
+    let mut links = load_links(repo_root, rev)?;
+    // In a shallow clone the commit may be missing; the texts are only shown.
+    let linked_docs = links
+        .as_ref()
+        .and_then(|_| links_commit(repo_root, rev))
+        .and_then(|commit| at(&commit).ok());
+    let tree = Tree::new(repo_root, rev)?;
+    let texts = Texts {
+        now: &now,
+        before: before_docs.as_ref(),
+        linked: linked_docs.as_ref(),
+    };
+    let mut found = audit(&texts, links.as_deref(), &tree);
+    if opts.save {
+        let Some(old) = &links else {
+            return Err(format!("there is no {LINKS_FILE} yet; `init` makes it"));
+        };
+        let verdicts = match &opts.verdicts {
+            Some(path) => Verdicts::read(path)?,
+            None => Verdicts::default(),
+        };
+        match settle(&found, old, &verdicts, &now, &tree) {
+            Ok(kept) => {
+                save_links(repo_root, &kept)?;
+                links = Some(kept.into_iter().collect());
+                found = audit(&texts, links.as_deref(), &tree);
+            }
+            Err(problems) => {
+                print(&format!(
+                    "audit: not saved\n    {}\n",
+                    problems.join("\n    ")
+                ))?;
+                return Ok(ExitCode::from(1));
+            }
+        }
+    }
+    let structure = validated(repo_root, opts, bundle, &now, true)?;
+    let ok = found.is_settled() && structure.ok;
+    let before = before.as_deref();
+    let short = before.map(|rev| if rev.len() == 40 { &rev[..10] } else { rev });
+    let text = if opts.json || opts.format.as_deref() == Some("json") {
+        eprint!("{}", structure.findings);
+        format!(
+            "{{\"ok\":{ok},{},\"validate\":{}}}\n",
+            found.json(before),
+            structure.summary.trim_end()
+        )
+    } else {
+        format!(
+            "{}\n{}{}",
+            found.text(short),
+            structure.summary,
+            structure.findings
+        )
+    };
+    write_or_print(opts.out.as_deref(), &text)?;
+    Ok(ExitCode::from(u8::from(!ok)))
+}
+
+fn run_init(repo_root: &Path, opts: &CliOpts) -> Result<ExitCode, String> {
+    if opts.rev.is_some() {
+        return Err("`init` follows work in the working tree; it does not take --rev".to_string());
+    }
+    let saved = load_links(repo_root, None)?;
+    let known = saved.as_ref().map(|links| {
+        format!(
+            "init: this repository is set up already, with {} in {LINKS_FILE}. For a change, run `audit`. To audit everything anew, run `init --again --work <DIR>` with a new folder.\n",
+            counted(links.len(), "link", "links")
+        )
+    });
+    let Some(work) = &opts.work else {
+        print(&known.unwrap_or_else(|| {
+            "init: not begun. Run `init --work <DIR>` with a folder outside the repository, then follow the skill: this command prepares the work and checks it, and an agent or a person does it.\n".to_string()
+        }))?;
+        return Ok(ExitCode::SUCCESS);
+    };
+    let base_file = work.join("base");
+    let config = load_config(repo_root, opts.config.as_deref())?;
+    if !base_file.exists() {
+        if let Some(known) = known.filter(|_| !opts.again) {
+            print(&known)?;
+            return Ok(ExitCode::from(1));
+        }
+        return begin(repo_root, opts, work, &config);
+    }
+    let base = fs::read_to_string(&base_file)
+        .map_err(|e| format!("cannot read {}: {e}", base_file.display()))?;
+    let base = base.trim();
+    validate_rev_arg(base)?;
+    let old = read_documents(repo_root, Some(base), &config)?;
+    let now = read_documents(repo_root, None, &config)?;
+    let verdicts = Verdicts::read(&work.join("verdicts"))?;
+    let sealed = |doc: &str| config.is_sealed_evidence(doc);
+    let old_tree = Tree::new(repo_root, Some(base))?;
+    let tree = Tree::new(repo_root, None)?;
+    let (old_links, wrong) = init::links_before(&old, &verdicts, &old_tree);
+    let problems = [verdicts.problems.clone(), wrong].concat();
+    let before = init::verdict_stage("before", &old, &verdicts, &sealed, problems);
+    let (links, wrong) = init::links_after(&old, &now, &verdicts, &old_links, &tree);
+    let after = init::verdict_stage("after", &now, &verdicts, &sealed, wrong);
+    // A wrong statement that went needs no second line in the ledger.
+    let ledger_path = work.join("ledger.md");
+    let mut ledger = fs::read_to_string(&ledger_path).unwrap_or_default();
+    ledger = init::with_corrections(&ledger, &verdicts);
+    let (report, preserved) = preserve_report(repo_root, opts, base, &ledger, &config)?;
+    let still = init::still_wrong(&now, &verdicts);
+    let begun = old != now || before.done == Some(true);
+    let mut stages = vec![
+        before,
+        init::task_stage(work),
+        init::text_stage(begun, preserved, &report, &still),
+        after,
+        init::trial_stage(work),
+    ];
+    let mut saved = saved;
+    if opts.save {
+        let open: Vec<&str> = [&stages[0], &stages[2], &stages[3]]
+            .into_iter()
+            .filter(|stage| stage.done != Some(true))
+            .map(|stage| stage.name)
+            .collect();
+        if open.is_empty() {
+            save_links(repo_root, &links)?;
+            saved = Some(links.iter().cloned().collect());
+        } else {
+            print(&init::render(&stages))?;
+            print(&format!("\nNot saved: {} still open\n", open.join(", ")))?;
+            return Ok(ExitCode::from(1));
+        }
+    }
+    stages.push(init::links_stage(saved.as_deref(), &links));
+    write_or_print(opts.out.as_deref(), &init::render(&stages))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Record the commit and what the documents say there.
+fn begin(
+    repo_root: &Path,
+    opts: &CliOpts,
+    work: &Path,
+    config: &jit_doc_tree::config::RepoConfig,
+) -> Result<ExitCode, String> {
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args(args)
+            .output();
+        let out = out.map_err(|e| format!("cannot run git: {e}"))?;
+        if !out.status.success() {
+            return Err("`init` needs a Git repository with a commit".to_string());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let base = git(&["rev-parse", "--verify", "HEAD"])?;
+    let changed = git(&["status", "--porcelain", "--untracked-files=no"])?;
+    if !changed.is_empty() {
+        return Err(
+            "there are uncommitted changes; commit or stash them, so that the run starts from a commit"
+                .to_string(),
+        );
+    }
+    fs::create_dir_all(work.join("verdicts"))
+        .map_err(|e| format!("cannot make {}: {e}", work.display()))?;
+    let inside = work
+        .canonicalize()
+        .ok()
+        .zip(repo_root.canonicalize().ok())
+        .is_some_and(|(work, root)| work.starts_with(root));
+    if inside {
+        let _ = fs::remove_dir(work.join("verdicts"));
+        let _ = fs::remove_dir(work);
+        return Err("--work is inside the repository; choose a folder outside it".to_string());
+    }
+    let docs = read_documents(repo_root, Some(&base), config)?;
+    let inventory = render_inventory(
+        &docs,
+        |path| jit_doc_tree::parser::is_client_instruction_file(path, &opts.root_doc, config),
+        opts.all_names,
+    );
+    let write = |name: &str, text: &str| {
+        fs::write(work.join(name), text).map_err(|e| format!("cannot write {name}: {e}"))
+    };
+    write("statements.txt", &inventory)?;
+    write("base", &format!("{base}\n"))?;
+    print(&format!(
+        "init: begun at {}. {} lists every statement with its ID; put a verdict for each in .txt files under {}. Run the same command again to see what is left.\n{}\n",
+        &base[..10],
+        work.join("statements.txt").display(),
+        work.join("verdicts").display(),
+        inventory.lines().next().unwrap_or("")
+    ))?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn size(bytes: usize) -> String {
@@ -932,6 +1278,81 @@ fn run_agents(repo_root: &Path, opts: &CliOpts) -> Result<ExitCode, String> {
     Ok(ExitCode::from(u8::from(!problems.is_empty())))
 }
 
+/// The report of `preserve`, and whether every statement at `before_rev` is accounted for.
+fn preserve_report(
+    repo_root: &Path,
+    opts: &CliOpts,
+    before_rev: &str,
+    ledger: &str,
+    config: &jit_doc_tree::config::RepoConfig,
+) -> Result<(String, bool), String> {
+    let before_config = load_config_at_rev(repo_root, before_rev, opts.config.as_deref())?;
+    let before_state = read_preserve_before_documents(
+        repo_root,
+        before_rev,
+        opts.rev.as_deref(),
+        &before_config,
+        config,
+    )?;
+    let (mut after, aliases) = read_documents_with_aliases(repo_root, opts.rev.as_deref(), config)?;
+    let conflicts = open_conflicts(&after);
+    for (alias, owner) in &aliases {
+        if before_state.docs.contains_key(alias)
+            && let Some(text) = after.get(owner).cloned()
+        {
+            after.insert(alias.clone(), text);
+        }
+    }
+    let routed = match opts.rev.as_deref() {
+        Some(rev) => parse_repo_at_rev_with_options(
+            repo_root,
+            rev,
+            &opts.root_doc,
+            &[],
+            opts.config.as_deref(),
+        ),
+        None => parse_repo_with_options(repo_root, &opts.root_doc, &[], opts.config.as_deref()),
+    }
+    .map(|repo| link_routed_docs(&repo))
+    .unwrap_or_default();
+    let startup = Startup {
+        scope: Box::new(|path| {
+            jit_doc_tree::parser::is_client_instruction_file(path, &opts.root_doc, config)
+                .then(|| startup_folder(path, &opts.root_doc, config))
+        }),
+        routed: Box::new(|path| routed.contains(path)),
+    };
+    let (mut report, ok) = check_preserved(&startup, &before_state.docs, &after, ledger, |path| {
+        after.get(path).cloned().or_else(|| {
+            if opts.rev.is_none() {
+                fs::read_to_string(repo_root.join(path)).ok()
+            } else {
+                None
+            }
+        })
+    })?;
+    report.push_str(&format!(
+        "\nOpen conflicts: {} `jit-open-conflict` markers\n",
+        conflicts.len()
+    ));
+    for (path, line) in &conflicts {
+        report.push_str(&format!("    {path}:{line}\n"));
+    }
+    if before_state.excluded_still_present > 0 || !before_state.excluded_deleted.is_empty() {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            report,
+            "\nExcluded by current config compared to `{before_rev}`: {} files still present (their statements were not checked), {} deleted files (checked above)",
+            before_state.excluded_still_present,
+            before_state.excluded_deleted.len()
+        );
+        for path in &before_state.excluded_deleted {
+            let _ = writeln!(report, "    deleted under exclude_prefixes: {path}");
+        }
+    }
+    Ok((report, ok))
+}
+
 fn run() -> Result<ExitCode, String> {
     let Some(opts) = parse_args()? else {
         return Ok(ExitCode::SUCCESS);
@@ -939,6 +1360,9 @@ fn run() -> Result<ExitCode, String> {
     let repo_root = find_repo_root(opts.repo.clone(), opts.rev.is_some())?;
     if opts.sub == "agents" {
         return run_agents(&repo_root, &opts);
+    }
+    if opts.sub == "init" {
+        return run_init(&repo_root, &opts);
     }
     if opts.sub == "inventory" {
         let config = load_config(&repo_root, opts.config.as_deref())?;
@@ -981,26 +1405,7 @@ fn run() -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     if opts.sub == "preserve" {
-        let before_rev = opts.before.as_deref().unwrap_or("HEAD");
         let config = load_config(&repo_root, opts.config.as_deref())?;
-        let before_config = load_config_at_rev(&repo_root, before_rev, opts.config.as_deref())?;
-        let before_state = read_preserve_before_documents(
-            &repo_root,
-            before_rev,
-            opts.rev.as_deref(),
-            &before_config,
-            &config,
-        )?;
-        let (mut after, aliases) =
-            read_documents_with_aliases(&repo_root, opts.rev.as_deref(), &config)?;
-        let conflicts = open_conflicts(&after);
-        for (alias, owner) in &aliases {
-            if before_state.docs.contains_key(alias)
-                && let Some(text) = after.get(owner).cloned()
-            {
-                after.insert(alias.clone(), text);
-            }
-        }
         let ledger = match &opts.ledger {
             Some(path) if !path.exists() => {
                 eprintln!(
@@ -1013,56 +1418,8 @@ fn run() -> Result<ExitCode, String> {
                 .map_err(|e| format!("failed to read ledger `{}`: {e}", path.display()))?,
             None => String::new(),
         };
-        let routed = match opts.rev.as_deref() {
-            Some(rev) => parse_repo_at_rev_with_options(
-                &repo_root,
-                rev,
-                &opts.root_doc,
-                &[],
-                opts.config.as_deref(),
-            ),
-            None => {
-                parse_repo_with_options(&repo_root, &opts.root_doc, &[], opts.config.as_deref())
-            }
-        }
-        .map(|repo| link_routed_docs(&repo))
-        .unwrap_or_default();
-        let startup = Startup {
-            scope: Box::new(|path| {
-                jit_doc_tree::parser::is_client_instruction_file(path, &opts.root_doc, &config)
-                    .then(|| startup_folder(path, &opts.root_doc, &config))
-            }),
-            routed: Box::new(|path| routed.contains(path)),
-        };
-        let (mut report, ok) =
-            check_preserved(&startup, &before_state.docs, &after, &ledger, |path| {
-                after.get(path).cloned().or_else(|| {
-                    if opts.rev.is_none() {
-                        fs::read_to_string(repo_root.join(path)).ok()
-                    } else {
-                        None
-                    }
-                })
-            })?;
-        report.push_str(&format!(
-            "\nOpen conflicts: {} `jit-open-conflict` markers\n",
-            conflicts.len()
-        ));
-        for (path, line) in &conflicts {
-            report.push_str(&format!("    {path}:{line}\n"));
-        }
-        if before_state.excluded_still_present > 0 || !before_state.excluded_deleted.is_empty() {
-            use std::fmt::Write as _;
-            let _ = writeln!(
-                report,
-                "\nExcluded by current config compared to `{before_rev}`: {} files still present (their statements were not checked), {} deleted files (checked above)",
-                before_state.excluded_still_present,
-                before_state.excluded_deleted.len()
-            );
-            for path in &before_state.excluded_deleted {
-                let _ = writeln!(report, "    deleted under exclude_prefixes: {path}");
-            }
-        }
+        let before_rev = opts.before.as_deref().unwrap_or("HEAD");
+        let (report, ok) = preserve_report(&repo_root, &opts, before_rev, &ledger, &config)?;
         write_or_print(opts.out.as_deref(), &report)?;
         return Ok(if ok {
             ExitCode::SUCCESS
@@ -1070,7 +1427,7 @@ fn run() -> Result<ExitCode, String> {
             ExitCode::from(1)
         });
     }
-    let mut skill_dirs = opts.skills_dirs;
+    let mut skill_dirs = opts.skills_dirs.clone();
     if opts.include_skills {
         let workspace_skills = repo_root.join(".agents/skills");
         if opts.rev.is_some() || workspace_skills.is_dir() {
@@ -1137,45 +1494,18 @@ fn run() -> Result<ExitCode, String> {
 
     match opts.sub.as_str() {
         "validate" => {
-            let as_json = opts.json || opts.format.as_deref() == Some("json");
             let texts = read_documents(&repo_root, opts.rev.as_deref(), &bundle.repo.config)?;
-            let drafted = jit_doc_tree::fix::drafted_rows(
-                &repo_root,
-                opts.rev.as_deref(),
-                &bundle.repo.config,
-            )?;
-            let conflicts = open_conflicts(&texts);
-            let names = bundle
-                .repo
-                .config
-                .validate_names
-                .then(|| {
-                    names::find(&names::Scope {
-                        repo_root: &repo_root,
-                        rev: opts.rev.as_deref(),
-                        root_doc: &opts.root_doc,
-                        config: &bundle.repo.config,
-                        docs: &[],
-                        only: None,
-                    })
-                })
-                .transpose()?;
-            run_validate(
-                &bundle,
-                names.as_ref(),
-                &drafted,
-                &conflicts,
-                opts.max_startup_bytes,
-                opts.max_instruction_chain_bytes,
-                as_json,
-                opts.out.as_deref(),
-                &jit_doc_tree::parser::scope_notes(
-                    &repo_root,
-                    opts.rev.as_deref(),
-                    &bundle.repo.config,
-                ),
-            )
+            let found = validated(&repo_root, &opts, &bundle, &texts, false)?;
+            write_or_print(opts.out.as_deref(), &found.summary)?;
+            // JSON output keeps stdout parseable.
+            if opts.json || opts.format.as_deref() == Some("json") {
+                eprint!("{}", found.findings);
+            } else {
+                print(&found.findings)?;
+            }
+            Ok(ExitCode::from(u8::from(!found.ok)))
         }
+        "audit" => run_audit(&repo_root, &opts, &bundle),
         "compile" | "reduce" => {
             let fmt = opts.format.as_deref().unwrap_or("json");
             let text = match fmt {

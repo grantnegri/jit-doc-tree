@@ -350,6 +350,8 @@ fn is_code(path: &str) -> bool {
     !["md", "mdx", "mdc", "cursorrules"]
         .iter()
         .any(|document| extension.eq_ignore_ascii_case(document))
+        // It repeats paths that were true once.
+        && name != crate::proof::LINKS_FILE
 }
 
 fn folder_of(path: &str) -> &str {
@@ -422,7 +424,7 @@ fn words_of_code<T: Sync>(
 }
 
 /// The text of a file, or `None` when it is gone, binary, a link, or behind a link that leaves the repository.
-fn read_inside(top: &Path, path: &str) -> Option<String> {
+pub(crate) fn read_inside(top: &Path, path: &str) -> Option<String> {
     let path = top.join(path);
     let inside =
         path.symlink_metadata().ok()?.is_file() && path.canonicalize().ok()?.starts_with(top);
@@ -430,7 +432,7 @@ fn read_inside(top: &Path, path: &str) -> Option<String> {
 }
 
 /// Text in any encoding that keeps ASCII, or `None` for binary data.
-fn text_of(bytes: &[u8]) -> Option<String> {
+pub(crate) fn text_of(bytes: &[u8]) -> Option<String> {
     (!bytes.contains(&0)).then(|| String::from_utf8_lossy(bytes).into_owned())
 }
 
@@ -517,7 +519,7 @@ fn near(name: &str, hints: &[(String, String)]) -> Vec<String> {
 
 /// Git, without the programs a repository's own settings can have it start: a file watcher, or a transport that fetches
 /// what a partial clone left out.
-fn git(folder: &Path) -> Command {
+pub(crate) fn git(folder: &Path) -> Command {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -529,7 +531,7 @@ fn git(folder: &Path) -> Command {
 }
 
 /// What a Git command prints, or what it says went wrong.
-fn output(command: &mut Command) -> Result<String, String> {
+pub(crate) fn output(command: &mut Command) -> Result<String, String> {
     let out = command
         .output()
         .map_err(|error| format!("could not run git: {error}"))?;

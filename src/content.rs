@@ -25,14 +25,33 @@ pub struct Statement {
 impl Statement {
     /// Stable across moves and edits elsewhere: FNV-1a of the normalized text.
     pub fn id(&self) -> String {
-        let hash = self
-            .key
-            .bytes()
-            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-            });
-        format!("{:010x}", hash >> 24)
+        fingerprint(&self.key)
     }
+
+    /// The names it puts in code spans, in lower case.
+    pub(crate) fn names(&self) -> BTreeSet<String> {
+        let spans = code_span_pairs(&without_link_targets(&self.text));
+        let names = spans.into_iter().map(|(lower, _)| lower);
+        names
+            .filter(|name| name.chars().any(char::is_alphanumeric))
+            .collect()
+    }
+
+    /// Its words of three letters or more, in lower case.
+    pub(crate) fn words(&self) -> BTreeSet<&str> {
+        self.key
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| word.chars().count() > 2)
+            .collect()
+    }
+}
+
+/// FNV-1a, as ten hexadecimal digits.
+pub(crate) fn fingerprint(text: &str) -> String {
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{:010x}", hash >> 24)
 }
 
 fn rewrite_links<F>(text: &str, mut on_link: F) -> String
