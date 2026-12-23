@@ -146,6 +146,30 @@ fn a_reference_without_a_definition_is_a_dead_link() {
 }
 
 #[test]
+fn validate_and_preserve_count_the_open_conflicts() {
+    let marker = "<!-- jit-open-conflict: card 1 — two ports -->\n";
+    let repo = Repo::new(&[(
+        "AGENTS.md",
+        &format!(
+            "# A\n\n{marker}Use port 80.\n\nWrite `<!-- jit-open-conflict: x -->` so.\n\n```\n{marker}```\n"
+        ),
+    )]);
+    let out = repo.run(&["validate"]);
+    assert!(out.contains("validate: PASS"), "{out}");
+    assert!(out.contains("open_conflicts=1"), "{out}");
+    assert!(out.contains("Open conflict: AGENTS.md:3"), "{out}");
+    assert!(
+        repo.run(&["validate", "--json"])
+            .contains("\"open_conflicts\": 1")
+    );
+    let out = repo.run(&["preserve"]);
+    assert!(
+        out.contains("Open conflicts: 1") && out.contains("    AGENTS.md:3"),
+        "{out}"
+    );
+}
+
+#[test]
 fn a_link_without_the_extension_into_an_excluded_folder_is_not_dead() {
     let repo = Repo::new(&[
         (".jit-doc-tree.toml", "exclude_prefixes = [\"site/\"]\n"),

@@ -40,7 +40,7 @@ Put each remaining conflict to the owner as a question card, using the question 
 - what the code or history shows, or that it shows nothing;
 - the choices, with your recommendation first, and "both are right, in different cases" when that is possible.
 
-Group the cards and ask them together. Without a question tool, send the same content as a numbered list. Continue with work that no open question affects. Never choose silently: an unanswered conflict stays in the guide, marked with `<!-- jit-open-conflict: card N — short summary -->`. Put the marker on its own line before the block that holds the statement: after any frontmatter, before a table, and indented to match inside a list. When the statements are in two documents, mark both. When one side is code or configuration, mark the document.
+Group the cards and ask them together. Without a question tool, send the same content as a numbered list. Continue with work that no open question affects. Never choose silently: an unanswered conflict stays in the guide, marked with `<!-- jit-open-conflict: card N — short summary -->`. Put the marker on its own line before the block that holds the statement: after any frontmatter, before a table, and indented to match inside a list. When the statements are in two documents, mark both. When one side is code or configuration, mark the document. `validate` and `preserve` count the markers and list their lines.
 
 Report a generated file that is wrong to the owner and name its generator; editing the output does not last.
 

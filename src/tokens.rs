@@ -480,6 +480,30 @@ impl Fences {
     }
 }
 
+/// The lines, from 1, with a `<!-- jit-open-conflict: ... -->` marker, outside code.
+pub fn open_conflicts(content: &str) -> Vec<usize> {
+    let mut fences = Fences::default();
+    let mut out = Vec::new();
+    for (index, line) in content.lines().enumerate() {
+        if fences.hold(line) {
+            continue;
+        }
+        let spans = inline_code_spans(line);
+        out.extend(
+            line.match_indices("<!--")
+                .filter(|(at, open)| {
+                    let inner = line[at + open.len()..].trim_start();
+                    !in_spans(*at, &spans)
+                        && inner
+                            .strip_prefix("jit-open-conflict")
+                            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric()))
+                })
+                .map(|_| index + 1),
+        );
+    }
+    out
+}
+
 pub fn parse_atx_heading(line: &str) -> Option<(usize, &str)> {
     // CommonMark ATX headings admit at most 3 leading spaces and never a tab.
     let spaces = line.bytes().take_while(|&b| b == b' ').count();

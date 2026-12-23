@@ -397,12 +397,25 @@ fn json_escape_str(s: &str) -> String {
     out
 }
 
+/// Every `jit-open-conflict` marker, as `(path, line)`.
+fn open_conflicts(texts: &BTreeMap<String, String>) -> Vec<(String, usize)> {
+    texts
+        .iter()
+        .flat_map(|(path, text)| {
+            jit_doc_tree::tokens::open_conflicts(text)
+                .into_iter()
+                .map(move |line| (path.clone(), line))
+        })
+        .collect()
+}
+
 /// `names` is there when the configuration asks for it.
 #[allow(clippy::too_many_arguments)]
 fn run_validate(
     bundle: &AnalysisBundle,
     names: Option<&Names>,
     drafted: &[(String, usize)],
+    conflicts: &[(String, usize)],
     max_startup_bytes: usize,
     max_chain_bytes: usize,
     as_json: bool,
@@ -509,7 +522,7 @@ fn run_validate(
             ),
         };
         let payload = format!(
-            "{{\n  \"ok\": {ok},\n  \"coverage_policy\": \"{}\",\n  \"coverage_gaps\": {coverage_gaps},\n  \"entry_coverage\": {{\"startup\": {}, \"other_entry\": {}, \"no_known_route\": {}, \"intentionally_local\": {}}},\n  \"missing_entries\": [{}],\n  \"reachable_docs\": {},\n  \"total_docs\": {},\n  \"strict_jit_reachable_docs\": {},\n  \"orphan_docs\": {},\n  \"unrouted_docs\": {},\n  \"active_dead_links\": {},\n  \"active_dead_anchors\": {},\n  \"sealed_dead_links\": {},\n  \"sealed_dead_anchors\": {},\n  \"strict_jit_sccs\": {},\n  \"unsatisfiable_paths\": {},\n  \"directive_errors\": {},\n  \"drafted_rows\": {},\n  \"startup_bytes\": {},\n  \"max_startup_bytes\": {max_startup_bytes},\n  \"max_repo_instruction_chain_bytes\": {max_chain},\n  \"max_instruction_chain_bytes\": {max_chain_bytes},\n  \"oversized_files\": [{}],\n  \"oversized_chains\": [{}],\n  \"skill_count\": {total_skills},\n  \"script_backed_skills\": {script_backed},\n  \"skill_frontmatter_tokens\": {frontmatter_tokens},\n{gone_names_json}  \"notes\": [{}]\n}}\n",
+            "{{\n  \"ok\": {ok},\n  \"coverage_policy\": \"{}\",\n  \"coverage_gaps\": {coverage_gaps},\n  \"entry_coverage\": {{\"startup\": {}, \"other_entry\": {}, \"no_known_route\": {}, \"intentionally_local\": {}}},\n  \"missing_entries\": [{}],\n  \"reachable_docs\": {},\n  \"total_docs\": {},\n  \"strict_jit_reachable_docs\": {},\n  \"orphan_docs\": {},\n  \"unrouted_docs\": {},\n  \"active_dead_links\": {},\n  \"active_dead_anchors\": {},\n  \"sealed_dead_links\": {},\n  \"sealed_dead_anchors\": {},\n  \"strict_jit_sccs\": {},\n  \"unsatisfiable_paths\": {},\n  \"directive_errors\": {},\n  \"drafted_rows\": {},\n  \"open_conflicts\": {},\n  \"startup_bytes\": {},\n  \"max_startup_bytes\": {max_startup_bytes},\n  \"max_repo_instruction_chain_bytes\": {max_chain},\n  \"max_instruction_chain_bytes\": {max_chain_bytes},\n  \"oversized_files\": [{}],\n  \"oversized_chains\": [{}],\n  \"skill_count\": {total_skills},\n  \"script_backed_skills\": {script_backed},\n  \"skill_frontmatter_tokens\": {frontmatter_tokens},\n{gone_names_json}  \"notes\": [{}]\n}}\n",
             policy.as_str(),
             entries.startup.len(),
             entries.other_entry,
@@ -534,6 +547,7 @@ fn run_validate(
             m.unsatisfiable_paths,
             bundle.repo.directive_errors.len(),
             drafted.len(),
+            conflicts.len(),
             m.startup_bytes,
             oversized_files_json.join(","),
             oversized_chains_json.join(","),
@@ -563,7 +577,7 @@ fn run_validate(
         };
 
         let line = format!(
-            "validate: {} (docs={}/{}, strict_jit={}, orphans={}{}, active_dead_links={}, active_dead_anchors={}, sealed_dead=({}/{}), strict_sccs={}, unsatisfiable={}, drafted_rows={}, startup_bytes={}/{}, max_repo_instruction_chain={}/{}{}{})\n",
+            "validate: {} (docs={}/{}, strict_jit={}, orphans={}{}, active_dead_links={}, active_dead_anchors={}, sealed_dead=({}/{}), strict_sccs={}, unsatisfiable={}, drafted_rows={}, open_conflicts={}, startup_bytes={}/{}, max_repo_instruction_chain={}/{}{}{})\n",
             if ok { "PASS" } else { "FAIL" },
             m.reachable_docs,
             m.total_docs - m.unrouted_docs,
@@ -581,6 +595,7 @@ fn run_validate(
             m.strict_jit_sccs,
             m.unsatisfiable_paths,
             drafted.len(),
+            conflicts.len(),
             m.startup_bytes,
             max_startup_bytes,
             max_chain,
@@ -611,6 +626,9 @@ fn run_validate(
     }
     for path in &entries.missing_entries {
         say(format!("Declared entry is outside the inventory: {path}"));
+    }
+    for (path, line) in conflicts {
+        say(format!("Open conflict: {path}:{line}"));
     }
     for doc in oversized_files {
         say(format!(
@@ -975,6 +993,7 @@ fn run() -> Result<ExitCode, String> {
         )?;
         let (mut after, aliases) =
             read_documents_with_aliases(&repo_root, opts.rev.as_deref(), &config)?;
+        let conflicts = open_conflicts(&after);
         for (alias, owner) in &aliases {
             if before_state.docs.contains_key(alias)
                 && let Some(text) = after.get(owner).cloned()
@@ -1025,6 +1044,13 @@ fn run() -> Result<ExitCode, String> {
                     }
                 })
             })?;
+        report.push_str(&format!(
+            "\nOpen conflicts: {} `jit-open-conflict` markers\n",
+            conflicts.len()
+        ));
+        for (path, line) in &conflicts {
+            report.push_str(&format!("    {path}:{line}\n"));
+        }
         if before_state.excluded_still_present > 0 || !before_state.excluded_deleted.is_empty() {
             use std::fmt::Write as _;
             let _ = writeln!(
@@ -1112,11 +1138,13 @@ fn run() -> Result<ExitCode, String> {
     match opts.sub.as_str() {
         "validate" => {
             let as_json = opts.json || opts.format.as_deref() == Some("json");
+            let texts = read_documents(&repo_root, opts.rev.as_deref(), &bundle.repo.config)?;
             let drafted = jit_doc_tree::fix::drafted_rows(
                 &repo_root,
                 opts.rev.as_deref(),
                 &bundle.repo.config,
             )?;
+            let conflicts = open_conflicts(&texts);
             let names = bundle
                 .repo
                 .config
@@ -1136,6 +1164,7 @@ fn run() -> Result<ExitCode, String> {
                 &bundle,
                 names.as_ref(),
                 &drafted,
+                &conflicts,
                 opts.max_startup_bytes,
                 opts.max_instruction_chain_bytes,
                 as_json,
