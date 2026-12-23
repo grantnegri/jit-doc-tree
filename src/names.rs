@@ -33,6 +33,32 @@ const GUIDES: [&str; 4] = [
     "ARCHITECTURE.md",
 ];
 
+/// Claude Code's tools whose names could hardly be a project's own. Skills and instructions tell an agent to use them, and
+/// code that once held a prompt makes them look gone. `TaskList` or `SendMessage` may well be a project's, so they are not
+/// here.
+const CLAUDE_CODE_TOOLS: [&str; 20] = [
+    "AskUserQuestion",
+    "BashOutput",
+    "EnterPlanMode",
+    "EnterWorktree",
+    "ExitPlanMode",
+    "ExitWorktree",
+    "KillBash",
+    "KillShell",
+    "ListMcpResourcesTool",
+    "MultiEdit",
+    "NotebookEdit",
+    "NotebookRead",
+    "ReadMcpResourceTool",
+    "ScheduleWakeup",
+    "SlashCommand",
+    "TodoRead",
+    "TodoWrite",
+    "ToolSearch",
+    "WebFetch",
+    "WebSearch",
+];
+
 /// Where to look.
 pub struct Scope<'a> {
     pub repo_root: &'a Path,
@@ -66,7 +92,11 @@ pub struct Names {
 
 pub fn find(scope: &Scope) -> Result<Names, String> {
     let (top, prefix) = repository(scope)?;
-    let (docs, aliases) = read_documents_with_aliases(scope.repo_root, scope.rev, scope.config)?;
+    // The inventory leaves the root `.claude/` folder out, because it needs no routes. Its skills and instructions are
+    // read all the same. The owner's own patterns come after this one and can leave it out again.
+    let mut config = scope.config.clone();
+    config.exclude_prefixes.insert(0, "!.claude/".to_string());
+    let (docs, aliases) = read_documents_with_aliases(scope.repo_root, scope.rev, &config)?;
     // A link such as `CLAUDE.md` makes a guide of the document it names.
     let mut called: BTreeMap<&str, Vec<&str>> = docs
         .keys()
@@ -141,6 +171,11 @@ pub fn find(scope: &Scope) -> Result<Names, String> {
             }
         }
     }
+    for missing in &mut missing {
+        if CLAUDE_CODE_TOOLS.contains(&missing.name.as_str()) {
+            missing.gone = Some(false);
+        }
+    }
     missing.sort_by(|a, b| {
         (a.gone != Some(true), &a.path, a.line, &a.name).cmp(&(
             b.gone != Some(true),
@@ -180,7 +215,9 @@ fn is_guide(scope: &Scope, path: &str, text: &str) -> bool {
         || path.starts_with(".agents/rules/")
         || GUIDES.contains(&name)
         || path.contains(".cursor/rules/");
-    let sample = is_fixture_or_example_path(path) || is_vendored(path);
+    // A README right in a fixture folder says what the folder holds. Deeper ones, and instruction files, are samples.
+    let explains = name == "README.md" && !is_fixture_or_example_path(folder_of(folder_of(path)));
+    let sample = is_fixture_or_example_path(path) && !explains || is_vendored(path);
     let record = config.is_sealed_evidence(path)
         || extract_explicit_role(text).unwrap_or_else(|| config.default_role(path, scope.root_doc))
             == DocRole::Evidence;
@@ -199,6 +236,10 @@ fn is_code(path: &str) -> bool {
     !["md", "mdx", "mdc", "cursorrules"]
         .iter()
         .any(|document| extension.eq_ignore_ascii_case(document))
+}
+
+fn folder_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
 fn is_vendored(path: &str) -> bool {

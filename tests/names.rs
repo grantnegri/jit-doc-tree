@@ -231,6 +231,7 @@ fn records_samples_and_copies_from_elsewhere_are_not_checked() {
             "<!-- jit-role: evidence -->\nCall `old_name`.\n",
         ),
         ("tests/fixtures/AGENTS.md", text),
+        ("tests/fixtures/sample/README.md", text),
         ("vendor/lib/README.md", text),
         ("left/README.md", text),
         (
@@ -291,6 +292,51 @@ fn a_name_is_looked_for_in_everything_but_the_documents() {
     assert_eq!(repo.missing(&[]), names);
     repo.commit(&[]);
     assert_eq!(repo.missing(&["--rev", "HEAD"]), names);
+}
+
+#[test]
+fn guides_in_the_client_folder_and_of_a_fixture_folder_are_checked() {
+    let text = "Call `old_name`.\n";
+    let repo = Repo::new(&[
+        (".claude/skills/add/SKILL.md", text),
+        (".claude/plans/old.md", text),
+        ("tests/__mocks__/README.md", text),
+        ("a.py", "old_name = 1\n"),
+    ]);
+    repo.commit(&[("a.py", "")]);
+    for rev in [&[][..], &["--rev", "HEAD"]] {
+        assert_eq!(
+            repo.missing(rev),
+            [
+                ".claude/skills/add/SKILL.md:1 old_name gone",
+                "tests/__mocks__/README.md:1 old_name gone"
+            ]
+        );
+    }
+    repo.commit(&[(
+        ".jit-doc-tree.toml",
+        "exclude_prefixes = [\".claude/\", \"tests/\"]\n",
+    )]);
+    assert!(repo.missing(&[]).is_empty());
+}
+
+#[test]
+fn a_tool_of_the_agent_is_never_gone() {
+    let repo = Repo::new(&[
+        (
+            "AGENTS.md",
+            "Ask with `AskUserQuestion`, and never call `old_name`.\n",
+        ),
+        ("prompt.py", "p = 'AskUserQuestion'\nold_name = 1\n"),
+    ]);
+    repo.commit(&[("prompt.py", "")]);
+    assert_eq!(
+        repo.missing(&[]),
+        [
+            "AGENTS.md:1 old_name gone",
+            "AGENTS.md:1 AskUserQuestion never"
+        ]
+    );
 }
 
 #[cfg(unix)]
