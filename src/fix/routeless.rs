@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+use super::readers::loaded_by_code;
 use super::target::{body_after_frontmatter, first_sentence, frontmatter_lines};
 use crate::tokens::{markdown_lines, parse_atx_heading, strip_md_links_and_code};
 
@@ -96,10 +97,12 @@ fn is_record(path: &str) -> bool {
 }
 
 fn is_fixture(path: &str) -> bool {
-    path.split('/')
-        .rev()
-        .skip(1)
-        .any(|folder| matches!(folder, "fixtures" | "__fixtures__" | "testdata"))
+    path.split('/').rev().skip(1).any(|folder| {
+        matches!(
+            folder,
+            "fixtures" | "__fixtures__" | "test-fixtures" | "test_fixtures" | "testdata"
+        )
+    })
 }
 
 /// Whether `path` sits in a folder of evidence, such as `docs/qa-evidence/`. The folder's own index is no evidence.
@@ -399,6 +402,14 @@ pub(super) fn sample(paths: &[&str]) -> String {
     }
 }
 
+/// Whether `path` came with somebody else's code.
+fn is_vendored(path: &str) -> bool {
+    path.split('/')
+        .rev()
+        .skip(1)
+        .any(|folder| matches!(folder, "vendor" | "third_party" | "node_modules"))
+}
+
 fn is_legal(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     ["license", "licence", "copying", "notice"]
@@ -441,7 +452,7 @@ pub(super) fn routeless<'a>(
         })
         .collect();
     let archived = archived_folders(repo_root, documents);
-    let mut kinds: [(&str, Vec<&str>); 9] = [
+    let mut kinds: [(&str, Vec<&str>); 11] = [
         ("record named for its date or release", Vec::new()),
         ("translation", Vec::new()),
         ("copy of another document", Vec::new()),
@@ -457,9 +468,14 @@ pub(super) fn routeless<'a>(
             "page in a folder whose README says it holds archived pages",
             Vec::new(),
         ),
+        ("page of vendored code", Vec::new()),
+        ("prompt or other text that the code loads", Vec::new()),
     ];
+    let mut others = Vec::new();
     for &orphan in orphans {
-        let kind = if is_record(orphan) {
+        let kind = if is_vendored(orphan) {
+            9
+        } else if is_record(orphan) {
             0
         } else if is_translation(orphan, &exists) {
             1
@@ -481,10 +497,12 @@ pub(super) fn routeless<'a>(
         } else if fs::read_to_string(repo_root.join(orphan)).is_ok_and(|text| is_retired(&text)) {
             7
         } else {
+            others.push(orphan);
             continue;
         };
         kinds[kind].1.push(orphan);
     }
+    kinds[10].1.extend(loaded_by_code(repo_root, &others));
     let mut found = BTreeSet::new();
     let mut notes = Vec::new();
     for (kind, paths) in kinds {

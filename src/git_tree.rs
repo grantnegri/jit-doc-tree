@@ -30,7 +30,7 @@ pub struct GitTree {
     dirs: HashSet<String>,
     submodules: HashSet<String>,
     blob_cache: HashMap<String, Vec<u8>>,
-    ignore_files: Vec<IgnoreFile>,
+    ignore_files: IgnoreFiles,
 }
 
 pub fn validate_rev_arg(rev: &str) -> Result<(), String> {
@@ -197,7 +197,7 @@ impl GitTree {
             dirs,
             submodules,
             blob_cache: HashMap::new(),
-            ignore_files: Vec::new(),
+            ignore_files: IgnoreFiles::default(),
         };
 
         // Ensure any symlinked `.md` or manifest targets whose destination blob was not in the
@@ -224,39 +224,11 @@ impl GitTree {
             blob_cache.extend(extra_fetched);
         }
 
-        let mut ignore_files = Vec::with_capacity(gitignore_paths.len());
-        for gi_path in &gitignore_paths {
-            if let Some(oid) = tree.blobs.get(gi_path)
-                && let Some(bytes) = blob_cache.get(oid)
-                && let Ok(text) = std::str::from_utf8(bytes)
-            {
-                let base_dir = gi_path
-                    .strip_suffix("/.gitignore")
-                    .unwrap_or("")
-                    .to_string();
-                let rules: Vec<IgnoreRule> =
-                    text.lines().filter_map(parse_gitignore_line).collect();
-                if !rules.is_empty() {
-                    ignore_files.push(IgnoreFile { base_dir, rules });
-                }
-            }
-        }
-        // Sort outer-to-inner by depth and path so hierarchical `.gitignore` precedence is exact.
-        ignore_files.sort_by(|a, b| {
-            let depth_a = if a.base_dir.is_empty() {
-                0
-            } else {
-                a.base_dir.matches('/').count() + 1
-            };
-            let depth_b = if b.base_dir.is_empty() {
-                0
-            } else {
-                b.base_dir.matches('/').count() + 1
-            };
-            depth_a
-                .cmp(&depth_b)
-                .then_with(|| a.base_dir.cmp(&b.base_dir))
+        let texts = gitignore_paths.iter().filter_map(|path| {
+            let bytes = blob_cache.get(tree.blobs.get(path)?)?;
+            Some((path.as_str(), std::str::from_utf8(bytes).ok()?.to_string()))
         });
+        let ignore_files = IgnoreFiles::new(texts);
 
         tree.blob_cache = blob_cache;
         tree.ignore_files = ignore_files;
@@ -436,7 +408,56 @@ impl GitTree {
     }
 
     pub fn is_ignored(&self, canon_rel: &str) -> bool {
-        if canon_rel.is_empty() || self.ignore_files.is_empty() {
+        self.ignore_files.is_ignored(canon_rel)
+    }
+}
+
+/// Every tracked `.gitignore`, outermost first.
+#[derive(Debug, Clone, Default)]
+pub struct IgnoreFiles(Vec<IgnoreFile>);
+
+impl IgnoreFiles {
+    /// `files` holds the path and text of each.
+    pub fn new<'a>(files: impl Iterator<Item = (&'a str, String)>) -> Self {
+        let mut found: Vec<IgnoreFile> = files
+            .map(|(path, text)| IgnoreFile {
+                base_dir: path.strip_suffix("/.gitignore").unwrap_or("").to_string(),
+                rules: text.lines().filter_map(parse_gitignore_line).collect(),
+            })
+            .filter(|file| !file.rules.is_empty())
+            .collect();
+        let depth = |file: &IgnoreFile| {
+            file.base_dir
+                .split('/')
+                .filter(|part| !part.is_empty())
+                .count()
+        };
+        // Outer to inner, so that the rule nearest to a path decides.
+        found.sort_by(|a, b| (depth(a), &a.base_dir).cmp(&(depth(b), &b.base_dir)));
+        Self(found)
+    }
+
+    /// Those of a working tree, from Git's list, or only the one at the top without Git.
+    pub fn of_worktree(root: &Path) -> Self {
+        let listed = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["ls-files", "-z", "--", ".gitignore", "**/.gitignore"])
+            .output();
+        let listed = match &listed {
+            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+            _ => ".gitignore".to_string(),
+        };
+        let paths: BTreeSet<&str> = listed.split('\0').filter(|path| !path.is_empty()).collect();
+        Self::new(
+            paths
+                .into_iter()
+                .filter_map(|path| Some((path, std::fs::read_to_string(root.join(path)).ok()?))),
+        )
+    }
+
+    pub fn is_ignored(&self, canon_rel: &str) -> bool {
+        if canon_rel.is_empty() || self.0.is_empty() {
             return false;
         }
         for (idx, byte) in canon_rel.bytes().enumerate() {
@@ -449,7 +470,7 @@ impl GitTree {
 
     fn is_prefix_ignored(&self, prefix: &str, allow_dir_only: bool) -> bool {
         let mut matched: Option<bool> = None;
-        for ig in &self.ignore_files {
+        for ig in &self.0 {
             let subpath = if ig.base_dir.is_empty() {
                 prefix
             } else if let Some(rest) = prefix
@@ -836,7 +857,7 @@ mod tests {
             dirs: HashSet::new(),
             submodules: HashSet::new(),
             blob_cache: HashMap::new(),
-            ignore_files: vec![
+            ignore_files: IgnoreFiles(vec![
                 IgnoreFile {
                     base_dir: String::new(),
                     rules: root_rules,
@@ -845,7 +866,7 @@ mod tests {
                     base_dir: "SubProj".to_string(),
                     rules: sub_rules,
                 },
-            ],
+            ]),
         };
 
         assert!(tree.is_ignored(".local/work/receipt.json"));
@@ -870,7 +891,7 @@ mod tests {
             dirs: HashSet::new(),
             submodules: HashSet::from(["vendor/sub".to_string()]),
             blob_cache: HashMap::new(),
-            ignore_files: Vec::new(),
+            ignore_files: IgnoreFiles::default(),
         };
         assert!(tree.target_exists("vendor/sub"));
         assert!(tree.target_exists("vendor/sub/README.md"));

@@ -9,7 +9,7 @@ use std::process::Command;
 use crate::config::{
     DEFAULT_CONFIG_FILE, ManifestRule, RepoConfig, matches_scope_pattern, parse_repo_config,
 };
-use crate::git_tree::GitTree;
+use crate::git_tree::{GitTree, IgnoreFiles};
 use crate::guard::{DocRole, GuardExpr, ReadMode, guard_slug, parse_guard_dsl};
 use crate::json_min::parse_json;
 use crate::links::{link_destination, possible_definitions, undefined_references, wrapped};
@@ -343,6 +343,8 @@ enum RepoSource {
     Worktree {
         root: PathBuf,
         uninit_submodules: Vec<String>,
+        /// Read when the first target is missing.
+        ignored: std::cell::OnceCell<IgnoreFiles>,
     },
     GitRev(Box<GitTree>),
 }
@@ -412,15 +414,24 @@ impl RepoSource {
         Self::Worktree {
             root,
             uninit_submodules,
+            ignored: Default::default(),
         }
     }
 
+    /// Whether the target is there, or is a file that Git ignores and that each person may or may not have.
     fn repo_target_exists(&self, rel_path: &str) -> bool {
         match self {
             Self::Worktree {
                 root,
                 uninit_submodules,
-            } => root.join(rel_path).exists() || path_in_prefix_list(rel_path, uninit_submodules),
+                ignored,
+            } => {
+                root.join(rel_path).exists()
+                    || path_in_prefix_list(rel_path, uninit_submodules)
+                    || ignored
+                        .get_or_init(|| IgnoreFiles::of_worktree(root))
+                        .is_ignored(rel_path)
+            }
             Self::GitRev(tree) => tree.target_exists(rel_path),
         }
     }
@@ -730,6 +741,7 @@ pub fn load_config(repo_root: &Path, explicit: Option<&Path>) -> Result<RepoConf
         &RepoSource::Worktree {
             root: repo_root.to_path_buf(),
             uninit_submodules: Vec::new(),
+            ignored: Default::default(),
         },
     )
 }
@@ -1814,6 +1826,14 @@ pub(crate) fn code_span_targets(
     let mut candidates = BTreeSet::new();
     for (source, path) in names {
         if let Some(folder) = path.strip_suffix('/') {
+            // Its instructions are written for the reader this link serves, so they go before its other indexes.
+            if let Some(target) =
+                resolve_local_target(repo_root, source, &format!("{folder}/AGENTS.md"))
+                && docs.contains_key(&target.rel_path)
+            {
+                candidates.insert(target.rel_path);
+                continue;
+            }
             for index in ["README.md", "index.md"] {
                 if let Some(target) =
                     resolve_local_target(repo_root, source, &format!("{folder}/{index}"))

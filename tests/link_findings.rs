@@ -273,3 +273,96 @@ fn two_groups_that_list_each_other_do_not_both_disappear() {
         "{out}"
     );
 }
+
+#[test]
+fn an_import_of_a_file_that_git_ignores_is_not_dead() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n@CLAUDE.local.md\n\n@gone.md\n"),
+        (".gitignore", "*.local.md\n"),
+    ]);
+    let out = repo.run(&["validate"]);
+    assert!(
+        out.contains("active_dead_links=1") && out.contains("`@gone.md`"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_folder_with_instructions_is_linked_to_them_before_its_readme() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n- See `docs/` for the rest.\n"),
+        ("docs/AGENTS.md", "# How to work on the docs\n"),
+        ("docs/README.md", "# Docs\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(
+        out.contains("link `docs/` to docs/AGENTS.md in place"),
+        "{out}"
+    );
+    repo.run(&["fix", "--apply"]);
+    let page = fs::read_to_string(repo.0.join("AGENTS.md")).unwrap();
+    assert!(page.contains("[`docs/`](docs/AGENTS.md)"), "{page}");
+}
+
+#[test]
+fn fix_asks_for_no_route_to_vendored_pages_packages_and_prompts() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n"),
+        ("vendor/lib/README.md", "# Lib\n"),
+        ("vendor/lib/docs/use.md", "# Use\n"),
+        ("packages/client/package.json", "{}\n"),
+        ("packages/client/README.md", "# Client\n"),
+        ("packages/client/examples/README.md", "# Examples\n"),
+        ("bot/main.py", "text = (HERE / 'reply.md').read_text()\n"),
+        ("bot/reply.md", "Answer in one line.\n"),
+        ("bot/prompts/plan.md", "Plan first.\n"),
+        // A page beside code that nothing loads, and plans that lie beside one script.
+        ("bot/design.md", "# Design\n"),
+        ("plans/run.py", "\n"),
+        ("plans/one.md", "# One\n"),
+        ("plans/two.md", "# Two\n"),
+        ("plans/three.md", "# Three\n"),
+        ("plans/four.md", "# Four\n"),
+        ("plans/prompts/step.md", "# Step\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    for note in [
+        "2 documents not drafted, because each is a page of vendored code: vendor/lib/README.md, vendor/lib/docs/use.md",
+        "2 documents not listed, because each belongs to a package with a README of its own: packages/client/README.md",
+        "2 documents not drafted, because each is a prompt or other text that the code loads: bot/prompts/plan.md, bot/reply.md",
+    ] {
+        assert!(out.contains(note), "{note}\n{out}");
+    }
+    let asked: String = out
+        .lines()
+        .filter(|line| line.starts_with("needs"))
+        .collect();
+    for page in ["bot/design.md", "plans/one.md", "plans/prompts/step.md"] {
+        assert!(asked.contains(page), "{page}\n{out}");
+    }
+    assert!(
+        !asked.contains("vendor") && !asked.contains("client"),
+        "{out}"
+    );
+}
+
+#[test]
+fn fix_says_where_a_page_at_the_top_is_named_in_plain_text() {
+    let repo = Repo::new(&[
+        (
+            "AGENTS.md",
+            "# A\n\nRead PLAN.md first. Not SUBPLAN.md or old/NOTES.md.\n",
+        ),
+        ("PLAN.md", "# Plan\n"),
+        ("NOTES.md", "# Notes\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(
+        out.contains("1 document is named in plain text only: PLAN.md at AGENTS.md:3;"),
+        "{out}"
+    );
+    assert!(
+        out.contains("no page that readers reach names these, and nothing was added to `AGENTS.md` for NOTES.md;"),
+        "{out}"
+    );
+}

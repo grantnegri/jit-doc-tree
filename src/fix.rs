@@ -340,6 +340,13 @@ fn mention_on_line(
         })
 }
 
+/// Whether `file` has a link to `target` of its own, not only a client that loads the target by itself.
+fn links_to(repo: &ParsedRepo, file: &str, target: &str) -> bool {
+    repo.edges
+        .iter()
+        .any(|e| e.from == file && e.to == target && !implicit_client_load(e))
+}
+
 fn has_edge(repo: &ParsedRepo, router: &str, target: &str) -> bool {
     repo.edges
         .iter()
@@ -547,6 +554,28 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
     notes.extend(routeless_notes);
     let siblings = column_siblings(repo_root, repo, &rows, &mut gate);
     rows.extend(siblings);
+    // A folder that a line names by its path is read from its instructions on. They need no link to be reached, but the
+    // reader of that line does, where the folder's README would otherwise have been linked.
+    for orphan in &orphans {
+        let (folder, name) = orphan.rsplit_once('/').unwrap_or_default();
+        let guide = format!("{folder}/AGENTS.md");
+        if !(name.eq_ignore_ascii_case("README.md") || name.eq_ignore_ascii_case("index.md"))
+            || !repo.docs.contains_key(&guide)
+            || rows.iter().any(|row| row.target == guide)
+        {
+            continue;
+        }
+        if let Owner::Mention { doc, line } = search.choose(&guide, &owned, true, None)
+            && !links_to(repo, &doc, &guide)
+            && let Some(named) = mention_on_line(repo_root, repo, &doc, line, &guide)
+        {
+            let reason = format!("named in code at {doc}:{line}");
+            let row = RouteInsertion::in_place(&doc, &guide, line, named, reason);
+            if gate.allows(&doc, &guide, &row.placement) {
+                rows.push(row);
+            }
+        }
+    }
     // An index that readers meet only in passing gets a startup row when its author declared it a hub, or when the
     // startup file already routes to documents in its folder and passes the folder's index by. Any other index may
     // well be a component's own page, which its neighbors are right to own.
@@ -1046,8 +1075,15 @@ fn regression(
                 .iter()
                 .any(|e| e.from == row.router && e.to == row.target)
     };
+    // Instructions that a client loads by itself are covered already, and a link to them still helps the reader.
+    let links_a_guide = |row: &RouteInsertion| {
+        has_edge(&before.repo, &row.router, &row.target)
+            && !links_to(&before.repo, &row.router, &row.target)
+            && links_to(&after.repo, &row.router, &row.target)
+    };
     if gap_after >= gap_before
         && !plan.iter().all(waits)
+        && !plan.iter().any(links_a_guide)
         && weight(after) >= weight(before)
         && a.strict_jit_reachable_docs <= b.strict_jit_reachable_docs
     {

@@ -189,6 +189,112 @@ pub(super) fn read_by_code(
     found
 }
 
+/// The documents among `docs` that a program takes in as text, such as a prompt: one in a `prompts/` folder beside code,
+/// or one that code in its folder or above it reads, imports or embeds. A test that reads a guide does not count.
+pub(super) fn loaded_by_code<'a>(repo_root: &Path, docs: &[&'a str]) -> BTreeSet<&'a str> {
+    let mut found = BTreeSet::new();
+    let folder = |path: &'_ str| {
+        path.rsplit_once('/')
+            .map_or("", |(folder, _)| folder)
+            .to_string()
+    };
+    let docs: Vec<&str> = docs
+        .iter()
+        .copied()
+        .filter(|doc| {
+            let name = doc.rsplit('/').next().unwrap_or(doc);
+            // These are written for whoever works there, also where code looks at them.
+            ![
+                "readme.md",
+                "index.md",
+                "agents.md",
+                "claude.md",
+                "gemini.md",
+                "skill.md",
+            ]
+            .contains(&name.to_ascii_lowercase().as_str())
+        })
+        .collect();
+    let listed = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["ls-files", "-z"])
+        .output();
+    let (Ok(listed), false) = (listed, docs.is_empty()) else {
+        return found;
+    };
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    let is_test = |path: &str| {
+        path.split(['/', '.', '_', '-'])
+            .any(|part| matches!(part, "test" | "tests" | "spec" | "e2e" | "__tests__"))
+    };
+    let code: Vec<&str> = listed
+        .split('\0')
+        .filter(|file| CODE.iter().any(|extension| file.ends_with(extension)) && !is_test(file))
+        .collect();
+    // A folder of plans can hold a script too. An author's choice: one of code has at most this many pages to a file.
+    const PAGES: usize = 3;
+    let mut held: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for file in &code {
+        held.entry(folder(file)).or_default().0 += 1;
+    }
+    for page in listed.split('\0').filter(|file| file.ends_with(".md")) {
+        held.entry(folder(page)).or_default().1 += 1;
+    }
+    let holds_code = |folder: &str| {
+        held.get(folder)
+            .is_some_and(|(code, pages)| code * PAGES >= *pages && *code > 0)
+    };
+    for doc in &docs {
+        let prompts = doc
+            .match_indices('/')
+            .map(|(end, _)| &doc[..end])
+            .find(|above| matches!(above.rsplit('/').next(), Some("prompts" | "prompt")));
+        if prompts.is_some_and(|prompts| holds_code(prompts) || holds_code(&folder(prompts))) {
+            found.insert(*doc);
+        }
+    }
+    for file in code {
+        // Code at the top of the repository reads guides to check or publish them.
+        let home = format!("{}/", folder(file));
+        let below: Vec<(&str, &str)> = docs
+            .iter()
+            .filter(|doc| home != "/" && !found.contains(*doc))
+            .filter_map(|doc| Some((*doc, doc.strip_prefix(&home)?)))
+            .collect();
+        if below.is_empty() {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(repo_root.join(file)) else {
+            continue;
+        };
+        for line in text.lines() {
+            let embeds = line.trim_start().strip_prefix("//go:embed ");
+            let takes = read_call(line).is_some()
+                || line.trim_start().starts_with("import ")
+                || line.contains("require(");
+            for &(doc, rest) in &below {
+                let embedded = embeds.is_some_and(|patterns| {
+                    patterns.split_whitespace().any(|pattern| {
+                        let pattern = pattern.trim_matches('"').trim_start_matches("all:");
+                        crate::config::matches_scope_pattern(rest, pattern)
+                    })
+                });
+                let read = takes
+                    && line.match_indices(rest).any(|(at, _)| {
+                        let after = line[at + rest.len()..].chars().next();
+                        line[..at].ends_with(['"', '\'', '`', '/', ' '])
+                            && after.is_none_or(|c| matches!(c, '"' | '\'' | '`' | ')' | ' ' | ';'))
+                    });
+                if embedded || read {
+                    found.insert(doc);
+                }
+            }
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::reading_line;

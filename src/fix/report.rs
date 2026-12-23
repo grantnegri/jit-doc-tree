@@ -47,7 +47,7 @@ pub fn render_outcome(outcome: &FixOutcome) -> Rendered {
         if group.folder.is_empty() && group.existing_indexes.is_empty() {
             // Few enough to name: these are the files beside the startup file.
             out.push_str(&format!(
-                "needs a route: no document names these, and nothing was added to `{}` for {}; add a route there for each one a task needs, or mark it `jit-unrouted`\n",
+                "needs a route: no page that readers reach names these, and nothing was added to `{}` for {}; add a route there for each one a task needs, or mark it `jit-unrouted`\n",
                 outcome.root_doc,
                 group.documents.join(", ")
             ));

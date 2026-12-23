@@ -42,6 +42,68 @@ fn describes_its_folder(repo: &ParsedRepo, readme: &str) -> bool {
     })
 }
 
+/// Whether the folder of `readme` is a package, whose own documents are for those who work in it.
+fn heads_a_package(repo: &ParsedRepo, readme: &str) -> bool {
+    const MANIFESTS: [&str; 8] = [
+        "package.json",
+        "Cargo.toml",
+        "pyproject.toml",
+        "go.mod",
+        "Package.swift",
+        "composer.json",
+        "pom.xml",
+        "build.gradle",
+    ];
+    let folder = repo.repo_root.join(folder_of(readme));
+    MANIFESTS.iter().any(|name| folder.join(name).is_file())
+}
+
+/// Documents at the top that a page readers reach names in plain text, with the page and the line. They need a link there
+/// and no route of their own.
+fn named_in_plain_text(
+    repo: &ParsedRepo,
+    documents: &[String],
+    covered: &BTreeSet<String>,
+) -> BTreeMap<String, (String, usize)> {
+    let mut found = BTreeMap::new();
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.');
+    let names = |line: &str, doc: &str| {
+        line.match_indices(doc).any(|(at, _)| {
+            let before = line[..at].strip_suffix("./").unwrap_or(&line[..at]);
+            let after = line[at + doc.len()..].trim_start_matches('.');
+            !before.ends_with(part) && !after.starts_with(part)
+        })
+    };
+    let others = covered.iter().filter(|page| **page != repo.root_doc);
+    for page in std::iter::once(&repo.root_doc).chain(others) {
+        let wanted: Vec<&String> = documents
+            .iter()
+            .filter(|doc| *doc != page && !found.contains_key(*doc))
+            .collect();
+        if wanted.is_empty() {
+            break;
+        }
+        // The bare name on a page in some folder means the file beside it.
+        let beside = |doc: &str| {
+            let folder = folder_of(page);
+            !folder.is_empty() && repo.repo_root.join(folder).join(doc).exists()
+        };
+        let Ok(text) = fs::read_to_string(repo.repo_root.join(page)) else {
+            continue;
+        };
+        for (index, line) in markdown_lines(&text).iter().enumerate() {
+            for doc in &wanted {
+                if names(&line.text, doc) && !beside(doc) {
+                    found
+                        .entry((*doc).clone())
+                        .or_insert_with(|| (page.clone(), index + 1));
+                }
+            }
+        }
+    }
+    found
+}
+
 /// The topmost folder at or above `doc` whose own README or `index.md` is among `heads`.
 fn head_folder<'a>(doc: &'a str, heads: &BTreeMap<&str, &str>) -> Option<&'a str> {
     let mut folder = folder_of(doc);
@@ -296,8 +358,27 @@ pub(super) fn needs_routes(
     let mut needed: Vec<NeedsRoute> = Vec::new();
     let mut named: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     let mut described: Vec<&str> = Vec::new();
+    let mut packages: Vec<&str> = Vec::new();
+    let mut packaged = 0;
+    let mut in_text: Vec<String> = Vec::new();
     for mut group in groups {
+        if group.folder.is_empty() {
+            let named = named_in_plain_text(repo, &group.documents, covered);
+            group.documents.retain(|doc| !named.contains_key(doc));
+            in_text.extend(
+                named
+                    .iter()
+                    .map(|(doc, (page, line))| format!("{doc} at {page}:{line}")),
+            );
+        }
         if group.existing_indexes.is_empty() {
+            if let Some(readme) = &group.index
+                && heads_a_package(repo, readme)
+            {
+                packages.push(repo.docs[readme].path.as_str());
+                packaged += group.documents.len();
+                continue;
+            }
             let head = group
                 .index
                 .as_ref()
@@ -342,6 +423,23 @@ pub(super) fn needs_routes(
             "{count} document{} not listed, because a reached document already names the folder that holds them: {}",
             if count == 1 { "" } else { "s" },
             sample(&places)
+        ));
+    }
+    if !in_text.is_empty() {
+        notes.push(format!(
+            "{} named in plain text only: {}; make the name a link there if a task needs the document",
+            if in_text.len() == 1 {
+                "1 document is".to_string()
+            } else {
+                format!("{} documents are", in_text.len())
+            },
+            in_text.join(", ")
+        ));
+    }
+    if !packages.is_empty() {
+        notes.push(format!(
+            "{packaged} documents not listed, because each belongs to a package with a README of its own: {}; link the ones a task should open from elsewhere",
+            sample(&packages)
         ));
     }
     if !described.is_empty() {
