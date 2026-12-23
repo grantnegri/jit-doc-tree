@@ -67,6 +67,8 @@ pub struct Scope<'a> {
     pub config: &'a RepoConfig,
     /// Patterns of documents to check besides the usual guides.
     pub docs: &'a [String],
+    /// Check these documents instead of the guides, except change logs, plans and records.
+    pub only: Option<&'a BTreeSet<&'a str>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,10 +109,11 @@ pub fn find(scope: &Scope) -> Result<Names, String> {
     }
     let guides: Vec<(&str, &str)> = docs
         .iter()
-        .filter(|(path, text)| {
-            called[path.as_str()]
+        .filter(|(path, text)| match scope.only {
+            Some(only) => only.contains(path.as_str()) && !is_record(scope, path, text),
+            None => called[path.as_str()]
                 .iter()
-                .any(|path| is_guide(scope, path, text))
+                .any(|path| is_guide(scope, path, text)),
         })
         .map(|(path, text)| (path.as_str(), text.as_str()))
         .collect();
@@ -218,15 +221,50 @@ fn is_guide(scope: &Scope, path: &str, text: &str) -> bool {
     // A README right in a fixture folder says what the folder holds. Deeper ones, and instruction files, are samples.
     let explains = name == "README.md" && !is_fixture_or_example_path(folder_of(folder_of(path)));
     let sample = is_fixture_or_example_path(path) && !explains || is_vendored(path);
-    let record = config.is_sealed_evidence(path)
-        || extract_explicit_role(text).unwrap_or_else(|| config.default_role(path, scope.root_doc))
-            == DocRole::Evidence;
+    let record = is_evidence(scope, path, text);
     let usual = chosen || usual && !sample && !record;
     config.is_name_checked(path, usual)
         || scope
             .docs
             .iter()
             .any(|pattern| matches_scope_pattern(path, pattern))
+}
+
+fn is_evidence(scope: &Scope, path: &str, text: &str) -> bool {
+    scope.config.is_sealed_evidence(path)
+        || extract_explicit_role(text)
+            .unwrap_or_else(|| scope.config.default_role(path, scope.root_doc))
+            == DocRole::Evidence
+}
+
+/// Whether a document tells what was or will be, which may name what is gone.
+fn is_record(scope: &Scope, path: &str, text: &str) -> bool {
+    is_evidence(scope, path, text)
+        || path
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| {
+                matches!(
+                    word,
+                    "adr"
+                        | "adrs"
+                        | "archive"
+                        | "archived"
+                        | "changelog"
+                        | "changelogs"
+                        | "changes"
+                        | "decisions"
+                        | "history"
+                        | "migration"
+                        | "migrations"
+                        | "plan"
+                        | "plans"
+                        | "proposals"
+                        | "releases"
+                        | "rfc"
+                        | "rfcs"
+                )
+            })
 }
 
 /// Everything that is not a document. Vendored and generated files count: a name that lives there is not gone.

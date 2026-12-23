@@ -949,6 +949,7 @@ fn run() -> Result<ExitCode, String> {
             root_doc: &opts.root_doc,
             config: &config,
             docs: &opts.docs,
+            only: None,
         })?;
         for pattern in &found.unmatched {
             eprintln!("note: --docs `{pattern}` matches no document in the inventory");
@@ -1127,6 +1128,7 @@ fn run() -> Result<ExitCode, String> {
                         root_doc: &opts.root_doc,
                         config: &bundle.repo.config,
                         docs: &[],
+                        only: None,
                     })
                 })
                 .transpose()?;

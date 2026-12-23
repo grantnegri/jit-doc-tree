@@ -58,6 +58,7 @@ fn row(router: &str, target: &str, question: &str, label: &str) -> RouteInsertio
         summary: None,
         about: String::new(),
         placement: Placement::Entry,
+        written: None,
     }
 }
 

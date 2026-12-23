@@ -1102,3 +1102,228 @@ fn a_listed_page_is_described_by_its_prose_not_its_menu() {
     let out = repo.run(&["fix"]);
     assert!(out.contains("says: Runs the nightly build."), "{out}");
 }
+
+// ---- groups that need no route, and what a run says ----
+
+const TABLE: &str = "| Question | Read first |\n| --- | --- |\n";
+
+#[test]
+fn templates_and_evidence_are_counted_not_routed() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n"),
+        (".github/PULL_REQUEST_TEMPLATE.md", "# What\n"),
+        (".github/ISSUE_TEMPLATE/bug.md", "# Bug\n"),
+        ("docs/qa-evidence/login/README.md", "# Login\n"),
+        ("docs/runs/login-20260910/RESULT.md", "# Result\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(!out.contains("needs a"), "{out}");
+    assert!(
+        out.contains("2 documents not drafted, because each is a template for issues"),
+        "{out}"
+    );
+    assert!(
+        out.contains("1 document not drafted, because each is a piece of evidence"),
+        "{out}"
+    );
+    assert!(out.contains("each is a record named"), "{out}");
+}
+
+#[test]
+fn a_readme_that_describes_its_own_folder_needs_no_route() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n"),
+        ("docker/README.md", "# Image\n"),
+        ("docker/Dockerfile", "FROM scratch\n"),
+        ("topic/README.md", "# A topic\n"),
+        ("tool/README.md", "# Tool\n"),
+        ("tool/main.py", ""),
+        ("tool/notes/deep.md", "# Deep\n"),
+    ]);
+    // By position the startup file takes a top folder's index, so put these where it does not.
+    for folder in ["docker", "topic", "tool"] {
+        fs::create_dir_all(repo.0.join("parts")).unwrap();
+        fs::rename(repo.0.join(folder), repo.0.join("parts").join(folder)).unwrap();
+    }
+    repo.git(&["add", "-A"]);
+    let out = repo.run(&["fix"]);
+    assert!(
+        out.contains("1 document not listed, because each is the README of a folder with no other document: parts/docker/README.md;"),
+        "{out}"
+    );
+    // A folder that holds only documents is one to route, and one with documents below its README goes through it.
+    assert!(
+        out.contains("needs a domain route: parts/topic (1 document)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("needs a route to its own index: parts/tool (2 documents); link parts/tool/README.md from its owner"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_folder_that_a_reached_document_names_is_counted() {
+    let repo = Repo::new(&[
+        (
+            "AGENTS.md",
+            "# A\n\nSearch [past fixes](docs/solutions/) first. [Map](map.md)\n",
+        ),
+        (
+            "map.md",
+            "# Map\n\nPlans sit in `docs/plans/` and more in `other/`.\n",
+        ),
+        ("lost.md", "# Lost\n\nSee `docs/lost/`.\n"),
+        ("docs/solutions/ui/one.md", "# One\n"),
+        ("docs/solutions/ui/two.md", "# Two\n"),
+        ("docs/plans/three.md", "# Three\n"),
+        ("docs/lost/four.md", "# Four\n"),
+        ("other/five.md", "# Five\n"),
+    ]);
+    let out = repo.run(&["fix"]);
+    assert!(
+        out.contains("3 documents not listed, because a reached document already names the folder that holds them: docs/plans/ in map.md, docs/solutions/ in AGENTS.md"),
+        "{out}"
+    );
+    for asked in ["docs/lost/four.md", "other/five.md"] {
+        assert!(out.contains(asked), "{asked}: {out}");
+    }
+}
+
+#[test]
+fn header_lines_do_not_describe_a_page() {
+    for (opening, said) in [
+        ("Status: Draft.", ""),
+        ("Status: Draft.\n\nRuns the build.", "Runs the build."),
+        (
+            "Audit basis: 2026-08-27T19:39:39Z. Main includes the following\ntool log: one, two.",
+            "Main includes the following tool log: one, two.",
+        ),
+        (
+            "**Owner:** Platform\n**Last checked:** 2026-01-02\nRuns the build.",
+            "Runs the build.",
+        ),
+        (
+            "Scope: every file under the source folder.",
+            "Scope: every file under the source folder.",
+        ),
+        (
+            "Note: this page says how the build and its\ncaches work together.",
+            "Note: this page says how the build and its caches work together.",
+        ),
+    ] {
+        let repo = Repo::new(&[
+            ("AGENTS.md", "# A\n\n[Docs](docs/README.md)\n"),
+            (
+                "docs/README.md",
+                "# Docs\n\n## Contents\n\n- [One](one.md): the first.\n",
+            ),
+            ("docs/one.md", "# One\n"),
+            ("docs/page.md", &format!("# Page\n\n{opening}\n")),
+        ]);
+        let out = repo.run(&["fix"]);
+        let expected = if said.is_empty() { "Page" } else { said };
+        assert!(
+            out.contains(&format!(
+                "- [Page](page.md): DRAFT(jit): {expected}  (orphan)"
+            )),
+            "{opening}: {out}"
+        );
+    }
+}
+
+#[test]
+fn the_preview_is_the_line_that_apply_writes() {
+    let padded = "| Question | Read first     |\n| -------- | -------------- |\n| One?     | [One](one.md)  |\n";
+    for table in [
+        TABLE,
+        padded,
+        "## Contents\n\n- [One](one.md): the first.\n",
+        "## Contents\n\n* [One](one.md)\n",
+        "| File | About |\n| --- | --- |\n| `one.md` | The first |\n",
+    ] {
+        let repo = Repo::new(&[
+            (
+                "AGENTS.md",
+                "# A\n\n[Docs](docs/README.md)\n[One](docs/one.md)\n",
+            ),
+            ("docs/README.md", &format!("# Docs\n\n{table}")),
+            ("docs/one.md", "# One\n"),
+            ("docs/two.md", "# Two | half\n\nThe second guide.\n"),
+            ("docs/three.md", "# Three\n\nThe third and longer guide.\n"),
+        ]);
+        let out = repo.run(&["fix"]);
+        repo.run(&["fix", "--apply"]);
+        let written = repo.read("docs/README.md");
+        for target in ["two.md", "three.md"] {
+            let line = written
+                .lines()
+                .find(|line| line.contains(&format!("]({target})")))
+                .unwrap_or_else(|| panic!("{written}"));
+            assert!(
+                out.contains(&format!("docs/README.md: {line}  (orphan)\n")),
+                "{line}\n{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_folder_named_as_a_place_is_not_linked() {
+    let agents = |item: &str| {
+        let repo = Repo::new(&[
+            ("AGENTS.md", &format!("# A\n\n{item}\n")),
+            ("media/shots/README.md", "# Shots\n"),
+        ]);
+        repo.run(&["fix"]).contains("link `media/shots/`")
+    };
+    for place in [
+        "- Store screenshots in `media/shots/` and name them by page.",
+        "1. Copy the files to `media/shots/`.",
+        "| Task | Steps |\n| --- | --- |\n| Add | Save it under `media/shots/` |",
+    ] {
+        assert!(!agents(place), "{place}");
+    }
+    for pointer in [
+        "- `media/shots/`: the screenshots",
+        "- **`media/shots/`** holds the screenshots",
+        "- Screenshots: `media/shots/`",
+        "- For screenshots, see `media/shots/`",
+        "| Area | Folder |\n| --- | --- |\n| Shots | `media/shots/` |",
+    ] {
+        assert!(agents(pointer), "{pointer}");
+    }
+}
+
+#[test]
+fn a_route_to_a_document_with_gone_names_says_so() {
+    let repo = Repo::new(&[
+        ("AGENTS.md", "# A\n\n[Docs](docs/README.md)\n"),
+        ("docs/README.md", &format!("# Docs\n\n{TABLE}")),
+        ("docs/use.md", "# Use\n\nCall `old_name` and `kept_name`.\n"),
+        ("docs/changelog.md", "# Log\n\nRemoved `old_name`.\n"),
+        ("a.py", "old_name = kept_name = 1\n"),
+    ]);
+    let commit = |message| {
+        repo.git(&["add", "-A"]);
+        repo.git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            message,
+        ]);
+    };
+    commit("one");
+    assert!(!repo.run(&["fix"]).contains("gone from the code"));
+    fs::write(repo.0.join("a.py"), "kept_name = 1\n").unwrap();
+    commit("two");
+    let out = repo.run(&["fix"]);
+    assert!(
+        out.contains("`docs/use.md` gets a route above and uses names that are gone from the code: `old_name` at line 3;"),
+        "{out}"
+    );
+    assert!(!out.contains("`docs/changelog.md` gets"), "{out}");
+}

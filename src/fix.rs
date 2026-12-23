@@ -186,6 +186,8 @@ pub struct RouteInsertion {
     /// The target's opening and sections, shown with a row that has no question so the author can write it.
     pub about: String,
     pub placement: Placement,
+    /// The row or list entry as `--apply` writes it.
+    pub written: Option<String>,
 }
 
 impl RouteInsertion {
@@ -207,6 +209,7 @@ impl RouteInsertion {
             summary: d.summary,
             about: d.about,
             placement: Placement::Entry,
+            written: None,
         }
     }
 
@@ -222,6 +225,7 @@ impl RouteInsertion {
             summary: None,
             about: String::new(),
             placement: Placement::InPlace { line, named },
+            written: None,
         }
     }
 
@@ -236,14 +240,15 @@ impl RouteInsertion {
     pub fn describe(&self) -> String {
         match &self.placement {
             Placement::Entry => {
-                let mut out = format!(
-                    "{}: | {} | [{}]({}) |  ({})",
-                    self.router,
-                    format::question_text(self),
-                    self.label,
-                    self.link_target(),
-                    self.reason
-                );
+                let row = self.written.clone().unwrap_or_else(|| {
+                    format!(
+                        "| {} | [{}]({}) |",
+                        format::question_text(self),
+                        self.label,
+                        self.link_target()
+                    )
+                });
+                let mut out = format!("{}: {row}  ({})", self.router, self.reason);
                 if self.question.is_empty() {
                     for line in self.about.lines() {
                         out.push_str("\n    ");
@@ -268,6 +273,8 @@ pub struct NeedsRoute {
     pub folder: String,
     pub documents: Vec<String>,
     pub existing_indexes: Vec<String>,
+    /// The folder's own README or `index.md`, among `documents`: one route to it opens the way to the rest.
+    pub index: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -533,7 +540,9 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
     } else {
         let (covered, route_notes) = prioritize_branches(repo, compiled.clone(), &mut rows);
         notes.extend(route_notes);
-        needs_route = needs_routes(repo, &search, &unowned, &covered);
+        let (needed, counted) = needs_routes(repo, &search, &unowned, &covered);
+        needs_route = needed;
+        notes.extend(counted);
     }
     notes.extend(routeless_notes);
     let siblings = column_siblings(repo_root, repo, &rows, &mut gate);
@@ -589,7 +598,8 @@ pub fn plan_fixes_with(repo_root: &Path, bundle: &AnalysisBundle, opts: &FixOpti
         });
     }
     notes.extend(keep_read_text(repo_root, &mut rows));
-    let rows = gate.fit(rows);
+    let mut rows = gate.fit(rows);
+    show_written(repo_root, &mut rows);
     notes.extend(gate.notes(opts.max_startup_bytes));
     FixPlan {
         rows,
@@ -784,6 +794,34 @@ fn edited(original: &str, file: &str, rows: &[&RouteInsertion]) -> String {
         text = insert_rows(&text, file, &entries);
     }
     text
+}
+
+/// Give each new row the line that writing the plan would add for it.
+fn show_written(repo_root: &Path, rows: &mut [RouteInsertion]) {
+    let mut by_file: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (at, row) in rows.iter().enumerate() {
+        by_file.entry(row.router.clone()).or_default().push(at);
+    }
+    for (file, at) in by_file {
+        let original =
+            fs::read_to_string(repo_root.join(&file)).unwrap_or_else(|_| new_index(&file));
+        let text = {
+            let rows: Vec<&RouteInsertion> = at.iter().map(|&at| &rows[at]).collect();
+            edited(&original, &file, &rows)
+        };
+        let marker = DRAFT_MARKER.trim_end();
+        let mut added: Vec<&str> = text.lines().filter(|line| line.contains(marker)).collect();
+        for at in at {
+            if rows[at].placement != Placement::Entry {
+                continue;
+            }
+            let link = format!("]({})", rows[at].link_target());
+            // Rows are added below what the file holds, so the last line with the link is the new one.
+            if let Some(found) = added.iter().rposition(|line| line.contains(&link)) {
+                rows[at].written = Some(added.remove(found).to_string());
+            }
+        }
+    }
 }
 
 /// Drop the links that would change the text of a document some code reads, with a note for each such document.
@@ -1034,6 +1072,45 @@ fn regression(
     None
 }
 
+/// A note for each routed document that uses names the code no longer has: a reader sent there would act on them.
+fn gone_names<'a>(
+    repo_root: &Path,
+    repo: &ParsedRepo,
+    rows: impl Iterator<Item = &'a RouteInsertion>,
+) -> Vec<String> {
+    let targets: BTreeSet<&str> = rows.map(|row| row.target.as_str()).collect();
+    let scope = crate::names::Scope {
+        repo_root,
+        rev: None,
+        root_doc: &repo.root_doc,
+        config: &repo.config,
+        docs: &[],
+        only: Some(&targets),
+    };
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    // Without a Git history nothing is known to be gone, and `fix` works all the same.
+    let Ok(names) = crate::names::find(&scope) else {
+        return Vec::new();
+    };
+    let mut gone: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for name in names.missing.iter().filter(|name| name.gone == Some(true)) {
+        gone.entry(name.path.clone())
+            .or_default()
+            .push(format!("`{}` at line {}", name.name, name.line));
+    }
+    gone.into_iter()
+        .map(|(path, names)| {
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            format!(
+                "`{path}` gets a route above and uses names that are gone from the code: {}; correct it before sending readers there",
+                routeless::sample(&names)
+            )
+        })
+        .collect()
+}
+
 pub fn run_fix(
     repo_root: &Path,
     root_doc: &str,
@@ -1074,8 +1151,13 @@ pub fn run_fix_with(
         rows: plan,
         unplaced,
         needs_route,
-        notes,
+        mut notes,
     } = plan_fixes_with(repo_root, &before, opts);
+    notes.extend(gone_names(
+        repo_root,
+        &before.repo,
+        plan.iter().chain(&unplaced),
+    ));
     let outcome = |plan, applied, files_changed, rollback_reason| FixOutcome {
         root_doc: before.repo.root_doc.clone(),
         plan,

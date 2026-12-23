@@ -61,7 +61,14 @@ pub fn render_outcome(outcome: &FixOutcome) -> Rendered {
         let plural = if group.documents.len() == 1 { "" } else { "s" };
         let count = group.documents.len();
         let names = group.documents.join(", ");
-        if group.existing_indexes.is_empty() {
+        if let Some(index) = &group.index {
+            let check = if group.existing_indexes.is_empty() {
+                String::new()
+            } else {
+                format!("; check {}", group.existing_indexes.join(", "))
+            };
+            out.push_str(&format!("needs a route to its own index: {folder} ({count} document{plural}); link {index} from its owner{check}, then run fix again for the rest: {names}\n"));
+        } else if group.existing_indexes.is_empty() {
             out.push_str(&format!("needs a domain route: {folder} ({count} document{plural}); name an index for them and link it from its owner: {names}\n"));
         } else {
             out.push_str(&format!("needs a route through an existing index: {folder} ({count} document{plural}); check {}: {names}\n", group.existing_indexes.join(", ")));

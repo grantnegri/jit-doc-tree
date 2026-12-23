@@ -136,6 +136,8 @@ pub struct ParsedRepo {
     pub unresolved_code_mentions: Vec<UnresolvedCodeMention>,
     /// Folders with no README or `index.md` that a code span names, with every document that names each.
     pub folder_mentions: BTreeMap<String, BTreeSet<String>>,
+    /// Folders that hold documents and have no index of their own, with the documents that link the folder itself.
+    pub folder_links: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// How a code span names a document, from the strongest sign that its line points there to the weakest.
@@ -165,6 +167,37 @@ fn is_row_or_item(trimmed: &str) -> bool {
             .iter()
             .any(|bullet| trimmed.starts_with(bullet))
         || (number.len() < trimmed.len() && number.starts_with(". "))
+}
+
+/// Whether the folder span at `start` of a table row or list item is what the entry points to: it leads its cell or
+/// item, or follows a label ("Guides: `ops/`"), another span or a word that sends the reader there. After other words,
+/// as in "Store screenshots in `media/`", it is a place that the sentence is about.
+fn points_to_folder(line: &str, start: usize) -> bool {
+    let before = &line[..start];
+    let cell = if line.trim_start().starts_with('|') {
+        before.rsplit('|').next().unwrap_or(before)
+    } else {
+        before
+            .trim_start()
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .trim_start_matches(['-', '*', '+', '.', ' '])
+    };
+    let cell = cell.trim_end_matches(['*', '_', '(', '[', ' ']).trim_end();
+    let word = cell
+        .rsplit(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    cell.is_empty()
+        || cell.ends_with([':', '-', '–', '—', '→', '>', '=', '`'])
+        || (cell.ends_with([',', '/', '+', '&']) || matches!(word.as_str(), "or" | "and"))
+            && cell
+                .trim_end_matches(|c: char| c.is_alphanumeric() || " ,/+&".contains(c))
+                .ends_with('`')
+        || matches!(
+            word.as_str(),
+            "see" | "read" | "open" | "consult" | "check" | "follow" | "browse"
+        )
 }
 
 /// Whether `line` already links a file in the folder of `index`. A folder span on such a line says what the line
@@ -1144,6 +1177,7 @@ fn parse_repo_with_source(
     let mut code_mentions = BTreeMap::new();
     let mut unresolved_code_mentions = Vec::new();
     let mut folder_mentions = BTreeMap::new();
+    let mut folder_links: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut unverified_links = 0usize;
     // Links from startup and hub files into a folder the inventory leaves out by default, by file and folder.
     let mut excluded_links: BTreeMap<(String, &'static str), BTreeSet<String>> = BTreeMap::new();
@@ -1242,7 +1276,9 @@ fn parse_repo_with_source(
                     }
                     let form = if is_file {
                         MentionForm::File
-                    } else if is_row_or_item(trimmed) && !links_inside(repo_root, source, line, doc)
+                    } else if is_row_or_item(trimmed)
+                        && points_to_folder(line, start)
+                        && !links_inside(repo_root, source, line, doc)
                     {
                         MentionForm::ListedFolder
                     } else {
@@ -1547,6 +1583,17 @@ fn parse_repo_with_source(
                     if target_exists && repo_source.is_in_uninitialized_submodule(&res.rel_path) {
                         unverified_links += 1;
                     }
+                    let inside = format!("{}/", res.rel_path.trim_end_matches('/'));
+                    if docs
+                        .range(inside.clone()..)
+                        .next()
+                        .is_some_and(|(doc, _)| doc.starts_with(&inside))
+                    {
+                        folder_links
+                            .entry(inside.trim_end_matches('/').to_string())
+                            .or_default()
+                            .insert(source.clone());
+                    }
                     if target_exists
                         && res.rel_path.ends_with(".md")
                         && !config.is_active_doc_path(&res.rel_path)
@@ -1655,6 +1702,7 @@ fn parse_repo_with_source(
         code_mentions,
         unresolved_code_mentions,
         folder_mentions,
+        folder_links,
     })
 }
 

@@ -64,6 +64,104 @@ pub(super) fn body_after_frontmatter(text: &str) -> &str {
     }
 }
 
+/// Words that head a line about the document itself, not about its subject.
+const HEADER_KEYS: [&str; 20] = [
+    "as of",
+    "audience",
+    "author",
+    "authors",
+    "branch",
+    "commit",
+    "created",
+    "date",
+    "issue",
+    "last reviewed",
+    "last updated",
+    "last verified",
+    "owner",
+    "owners",
+    "pr",
+    "reviewed",
+    "status",
+    "tracking issue",
+    "updated",
+    "version",
+];
+
+/// The key and value of a line such as `Status: Ready`. A key is a few words, and never says when to read the page.
+fn key_value(text: &str) -> Option<(String, &str)> {
+    let (key, value) = text.split_once(':')?;
+    let key = key.trim_matches(['*', '_', ' ']).to_lowercase();
+    let value = value
+        .strip_prefix(['*', '_'])
+        .map_or(value, |rest| rest.trim_start_matches(['*', '_']));
+    let words = key.split_whitespace().count();
+    // A line that goes on in small letters is the rest of a sentence.
+    let opens = !text.trim_start().starts_with(|c: char| c.is_lowercase())
+        || HEADER_KEYS.contains(&key.as_str());
+    let says_when = ["when", "read when", "use when", "use this when"]
+        .iter()
+        .any(|start| key == *start || key.starts_with(&format!("{start} ")));
+    (opens
+        && (1..=4).contains(&words)
+        && value.starts_with(' ')
+        && !value.trim().is_empty()
+        && !says_when
+        && key
+            .chars()
+            .all(|c| c.is_alphanumeric() || " -_/&".contains(c)))
+    .then(|| (key, value.trim()))
+}
+
+/// Whether a value is a fact and no sentence: a date, a version, a name or two.
+fn is_bare_value(value: &str) -> bool {
+    let first = value.split_whitespace().next().unwrap_or("");
+    let dated = first.len() >= 10
+        && first.char_indices().take(10).all(|(i, c)| match i {
+            4 | 7 => c == '-',
+            _ => c.is_ascii_digit(),
+        });
+    value.split_whitespace().count() <= if dated { 6 } else { 3 }
+}
+
+/// A paragraph, given line by line, without the `Key: value` lines and sentences it opens with.
+fn without_header(paragraph: &[&str]) -> String {
+    let plain = |line: &str| strip_md_links_and_code(line.trim_end_matches(['\\', ' ']));
+    let mut start = 0;
+    while let Some(line) = paragraph.get(start) {
+        let line = plain(line);
+        let Some((key, value)) = key_value(&line) else {
+            break;
+        };
+        let next = paragraph.get(start + 1).map(|next| plain(next));
+        // A sentence that wraps goes on in small letters, or runs to the full width.
+        let ends = match &next {
+            None => !value.ends_with(['.', '?', '!', '。', ',']),
+            Some(next) => {
+                key_value(next).is_some()
+                    || !next.starts_with(|c: char| c.is_lowercase()) && line.chars().count() < 60
+            }
+        };
+        if !(ends
+            && (HEADER_KEYS.contains(&key.as_str()) || next.is_some() || is_bare_value(value)))
+        {
+            break;
+        }
+        start += 1;
+    }
+    let mut text = plain(&paragraph[start..].join(" "));
+    loop {
+        let sentence = first_sentence(&text);
+        let header = key_value(&sentence).is_some_and(|(key, value)| {
+            HEADER_KEYS.contains(&key.as_str()) || is_bare_value(value)
+        });
+        if !header {
+            return text;
+        }
+        text = text[sentence.len()..].trim_start().to_string();
+    }
+}
+
 /// The opening of the first paragraph of prose: its first line and the lines that wrap it. A line that continues a
 /// list item or table, or sits in a fence or comment, starts no paragraph.
 pub(super) fn first_prose_summary(text: &str) -> Option<String> {
@@ -98,7 +196,7 @@ pub(super) fn first_prose_summary(text: &str) -> Option<String> {
                 .map(str::trim)
                 .take_while(|next| is_prose(next)),
         );
-        let clean = first_sentence(&strip_md_links_and_code(&paragraph.join(" ")));
+        let clean = first_sentence(&without_header(&paragraph));
         if clean.chars().count() >= 4 {
             return Some(truncate_clean(&clean, 80));
         }
@@ -288,7 +386,7 @@ fn when_to_read(text: &str) -> Option<String> {
         if !(opening || heading_says_when) {
             continue;
         }
-        let all = sentences(&strip_md_links_and_code(&paragraph));
+        let all = sentences(&without_header(&paragraph.lines().collect::<Vec<_>>()));
         if let Some(stated) = all.iter().find_map(|sentence| trigger(sentence)) {
             return Some(stated);
         }
@@ -302,7 +400,7 @@ fn when_to_read(text: &str) -> Option<String> {
 /// A heading with its level, or nothing for a paragraph of prose.
 type Block = (Option<(usize, String)>, String);
 
-/// The headings and paragraphs of prose of a page, in order.
+/// The headings and paragraphs of prose of a page, in order. A paragraph keeps its line breaks.
 fn blocks(text: &str) -> Vec<Block> {
     let mut out = Vec::new();
     let mut paragraph: Vec<&str> = Vec::new();
@@ -314,7 +412,7 @@ fn blocks(text: &str) -> Vec<Block> {
         let heading = parse_atx_heading(trimmed);
         if trimmed.is_empty() || heading.is_some() {
             if !paragraph.is_empty() {
-                out.push((None, paragraph.join(" ")));
+                out.push((None, paragraph.join("\n")));
                 paragraph.clear();
             }
             starts_block = true;
@@ -335,14 +433,15 @@ fn blocks(text: &str) -> Vec<Block> {
         }
     }
     if !paragraph.is_empty() {
-        out.push((None, paragraph.join(" ")));
+        out.push((None, paragraph.join("\n")));
     }
     out
 }
 
 /// A header block such as "Status: Ready" or "Last reviewed: 2026-04-28", which is no sentence about the page.
 fn is_metadata(paragraph: &str) -> bool {
-    !paragraph.ends_with(['.', '?', '!', '。'])
+    !paragraph.contains('\n')
+        && !paragraph.ends_with(['.', '?', '!', '。'])
         && paragraph
             .split_once(": ")
             .is_some_and(|(key, _)| key.split_whitespace().count() <= 3)
@@ -373,9 +472,12 @@ fn about(text: &str) -> String {
                 heading.is_none()
                     && !paragraph.starts_with(['[', '!'])
                     && !is_metadata(paragraph)
+                    && !without_header(&paragraph.lines().collect::<Vec<_>>()).is_empty()
                     && !is_furniture(paragraph)
             })
-            .map(|(_, paragraph)| first_sentence(&strip_md_links_and_code(paragraph)))
+            .map(|(_, paragraph)| {
+                first_sentence(&without_header(&paragraph.lines().collect::<Vec<_>>()))
+            })
     });
     if let Some(opening) = opening {
         out.push(format!("says: {opening}"));

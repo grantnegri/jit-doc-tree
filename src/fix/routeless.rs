@@ -1,5 +1,6 @@
 //! Documents that no task opens by a route of its own: a record of one day or one release, a translation or an exact
-//! copy of another document, a test's input and a legal text. `fix` names them instead of drafting a row for each.
+//! copy of another document, a test's input, a legal text, evidence kept from a check, and a form that the code host fills
+//! in. `fix` counts them by kind instead of drafting a row for each.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -54,21 +55,37 @@ fn is_translation(path: &str, exists: &impl Fn(&str) -> bool) -> bool {
     })
 }
 
-/// Whether the file is named for a date, `2026-11-03.md` or `tier-audit-2026-09-15.md`, or for a release, `v2.4.1.md`:
+/// Whether a text ends or starts with a date, `2026-11-03` or `20261103`.
+fn is_dated(name: &str) -> bool {
+    let is_date = |text: &str| {
+        let digits: String = text.chars().filter(|c| *c != '-').collect();
+        (text.len() == 8 || text.len() == 10 && text.split('-').map(str::len).eq([4, 2, 2]))
+            && digits.len() == 8
+            && digits.chars().all(|c| c.is_ascii_digit())
+            && matches!(&digits[..2], "19" | "20")
+            && matches!(digits[4..6].parse(), Ok(1..=12))
+            && matches!(digits[6..].parse(), Ok(1..=31))
+    };
+    let edge = |c: Option<char>| c.is_none_or(|c| !c.is_ascii_digit());
+    [8, 10].iter().any(|&length| {
+        name.get(..length)
+            .is_some_and(|start| is_date(start) && edge(name[length..].chars().next()))
+            || name
+                .len()
+                .checked_sub(length)
+                .and_then(|at| Some((name.get(at..)?, at)))
+                .is_some_and(|(end, at)| is_date(end) && edge(name[..at].chars().next_back()))
+    })
+}
+
+/// Whether the file is named for a date, or sits in a folder that is, `2026-11-03.md` or `tier-audit-2026-09-15.md`, or for a release, `v2.4.1.md`:
 /// a record that a task opens by looking through the series rather than through a row of its own.
 fn is_record(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
-    let is_date = |text: &[u8]| {
-        text.len() == 10
-            && text.iter().enumerate().all(|(i, b)| match i {
-                4 | 7 => *b == b'-',
-                _ => b.is_ascii_digit(),
-            })
-    };
-    let bytes = stem.as_bytes();
     let version = stem.strip_prefix(['v', 'V']).unwrap_or(stem);
-    bytes.len() >= 10 && (is_date(&bytes[..10]) || is_date(&bytes[bytes.len() - 10..]))
+    is_dated(stem)
+        || path.split('/').rev().skip(1).any(is_dated)
         || version.contains('.')
             && version
                 .split('.')
@@ -82,6 +99,41 @@ fn is_fixture(path: &str) -> bool {
         .any(|folder| matches!(folder, "fixtures" | "__fixtures__" | "testdata"))
 }
 
+/// Whether `path` sits in a folder of evidence, such as `docs/qa-evidence/`. The folder's own index is no evidence.
+fn is_evidence(path: &str) -> bool {
+    let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let index = ["README.md", "index.md"]
+        .iter()
+        .any(|index| name.eq_ignore_ascii_case(index));
+    let folder = if index {
+        folder.rsplit_once('/').map_or("", |(above, _)| above)
+    } else {
+        folder
+    };
+    folder.split(['/', '-', '_']).any(|word| word == "evidence")
+}
+
+/// Whether the code host copies the file into a new issue or pull request.
+fn is_forge_template(path: &str) -> bool {
+    path.to_ascii_lowercase().split('/').any(|part| {
+        let stem = part.strip_suffix(".md").unwrap_or(part);
+        let stem = stem.strip_suffix('s').unwrap_or(stem);
+        matches!(
+            stem,
+            "issue_template" | "pull_request_template" | "merge_request_template"
+        )
+    })
+}
+
+/// The first few of `paths`, and how many more there are.
+pub(super) fn sample(paths: &[&str]) -> String {
+    let shown = paths[..paths.len().min(3)].join(", ");
+    match paths.len().saturating_sub(3) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
 fn is_legal(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     ["license", "licence", "copying", "notice"]
@@ -92,7 +144,7 @@ fn is_legal(path: &str) -> bool {
         })
 }
 
-/// The orphans among `orphans` that need no route of their own, and a note for each kind naming them.
+/// The orphans among `orphans` that need no route of their own, and a note for each kind that counts them.
 pub(super) fn routeless<'a>(
     repo_root: &Path,
     orphans: &[&'a str],
@@ -123,12 +175,14 @@ pub(super) fn routeless<'a>(
             same.iter().copied().filter(move |doc| Some(*doc) != keeper)
         })
         .collect();
-    let mut kinds: [(&str, Vec<&str>); 5] = [
+    let mut kinds: [(&str, Vec<&str>); 7] = [
         ("record named for its date or release", Vec::new()),
         ("translation", Vec::new()),
         ("copy of another document", Vec::new()),
         ("test fixture", Vec::new()),
         ("legal text", Vec::new()),
+        ("template for issues or pull requests", Vec::new()),
+        ("piece of evidence from a past check", Vec::new()),
     ];
     for &orphan in orphans {
         let kind = if is_record(orphan) {
@@ -141,6 +195,10 @@ pub(super) fn routeless<'a>(
             3
         } else if is_legal(orphan) {
             4
+        } else if is_forge_template(orphan) {
+            5
+        } else if is_evidence(orphan) {
+            6
         } else {
             continue;
         };
@@ -153,8 +211,10 @@ pub(super) fn routeless<'a>(
             continue;
         }
         notes.push(format!(
-            "not drafted, because each is a {kind}: {}; route the folder that holds them, or mark them `jit-unrouted`",
-            paths.join(", ")
+            "{} document{} not drafted, because each is a {kind}: {}; route the folder that holds them, or mark them `jit-unrouted`",
+            paths.len(),
+            if paths.len() == 1 { "" } else { "s" },
+            sample(&paths)
         ));
         found.extend(paths);
     }
@@ -163,7 +223,7 @@ pub(super) fn routeless<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_record, is_translation};
+    use super::{is_evidence, is_forge_template, is_record, is_translation};
 
     #[test]
     fn a_translation_is_a_language_page_of_one_that_exists() {
@@ -196,5 +256,22 @@ mod tests {
         }
         assert!(is_record("releases/2026.8.2.md") && is_record("v1.0.0.md"));
         assert!(!is_record("python-3.md") && !is_record("v2.md"));
+        assert!(is_record("runs/login-20260910/RESULT.md") && is_record("2026-11-03/notes.md"));
+        assert!(!is_record("ids/12345678.md") && !is_record("runs/120260910/a.md"));
+    }
+
+    #[test]
+    fn templates_and_evidence_are_told_by_their_place() {
+        for path in [
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            "docs/pull_request_template.md",
+            ".github/ISSUE_TEMPLATE/bug.md",
+            ".gitlab/merge_request_templates/Default.md",
+        ] {
+            assert!(is_forge_template(path), "{path}");
+        }
+        assert!(!is_forge_template("docs/templates/issue.md"));
+        assert!(is_evidence("docs/qa-evidence/login/README.md"));
+        assert!(!is_evidence("docs/evidence/README.md") && !is_evidence("docs/evidence.md"));
     }
 }

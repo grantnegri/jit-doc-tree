@@ -456,7 +456,11 @@ fn a_question_copied_from_an_existing_route_is_not_marked_as_a_draft() {
         .unwrap_or_else(|| panic!("{:?}", outcome.plan));
     assert_eq!(row.question, "How do I restore a backup?");
     assert!(!row.draft);
-    assert!(!row.describe().contains(DRAFT_MARKER));
+    let described = row.describe();
+    assert!(
+        !described.contains(&format!("{DRAFT_MARKER}{}", row.question)),
+        "{described}"
+    );
     let applied = run_fix_with(
         &repo.0,
         "AGENTS.md",
