@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::content::statements;
 use crate::json_min::{JsonValue, parse_json};
+use crate::tokens::Fences;
 
 /// Codex: `project_doc_max_bytes`, shared by the files from the repository root to the working folder.
 const CODEX_PROJECT_BYTES: usize = 32_768;
@@ -121,7 +122,7 @@ pub(crate) fn without_json_comments(text: &str) -> String {
 fn cut_at(text: &str, keep: usize) -> Cut {
     let mut seen = 0;
     let mut heading = None;
-    let mut fenced = false;
+    let mut fences = Fences::default();
     for (index, line) in text.split_inclusive('\n').enumerate() {
         if seen + line.len() > keep {
             return Cut {
@@ -130,9 +131,9 @@ fn cut_at(text: &str, keep: usize) -> Cut {
             };
         }
         seen += line.len();
-        if line.trim_start().starts_with("```") {
-            fenced = !fenced;
-        } else if !fenced && line.starts_with('#') && line.trim_start_matches('#').starts_with(' ')
+        if !fences.hold(line)
+            && line.starts_with('#')
+            && line.trim_start_matches('#').starts_with(' ')
         {
             heading = Some(line.trim_end().to_string());
         }
@@ -223,13 +224,9 @@ fn codex(start: &Start) -> Client {
 /// Words that start with `@` outside code, as the clients read imports.
 fn import_words(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut fenced = false;
+    let mut fences = Fences::default();
     for line in text.lines() {
-        if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
-            fenced = !fenced;
-            continue;
-        }
-        if fenced {
+        if fences.hold(line) {
             continue;
         }
         let outside_code: String = line.split('`').step_by(2).collect::<Vec<_>>().join(" ` ");

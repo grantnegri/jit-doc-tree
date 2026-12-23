@@ -1,6 +1,7 @@
 //! What a target document says about itself: its title, its opening and the text a row is drafted from.
 
 use super::*;
+use crate::tokens::Fences;
 
 pub(super) fn frontmatter_lines(text: &str) -> Option<&str> {
     let stripped = text.strip_prefix("\u{feff}").unwrap_or(text);
@@ -165,22 +166,18 @@ fn without_header(paragraph: &[&str]) -> String {
 /// The opening of the first paragraph of prose: its first line and the lines that wrap it. A line that continues a
 /// list item or table, or sits in a fence or comment, starts no paragraph.
 pub(super) fn first_prose_summary(text: &str) -> Option<String> {
-    let mut fenced = false;
+    let mut fences = Fences::default();
     let mut in_comment = false;
     let mut starts_block = true;
     let mut lines = body_after_frontmatter(text).lines();
     while let Some(line) = lines.next() {
         let trimmed = line.trim();
-        if in_comment || trimmed.starts_with("<!--") {
+        if !fences.is_open() && (in_comment || trimmed.starts_with("<!--")) {
             in_comment = !trimmed.contains("-->");
             continue;
         }
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fenced = !fenced;
+        if fences.hold(trimmed) {
             starts_block = true;
-            continue;
-        }
-        if fenced {
             continue;
         }
         let opens = starts_block;

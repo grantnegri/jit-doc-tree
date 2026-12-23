@@ -453,6 +453,33 @@ pub fn fence_marker(trimmed: &str) -> Option<(char, usize)> {
     }
 }
 
+/// Follows a document line by line and tells which lines a code fence holds.
+#[derive(Default)]
+pub(crate) struct Fences {
+    open: Option<(char, usize)>,
+}
+
+impl Fences {
+    /// Whether `line` opens, closes or sits in a fence. A fence closes on a mark of its own kind that is at least as
+    /// long and has nothing after it, so three backticks do not end a block that four opened.
+    pub(crate) fn hold(&mut self, line: &str) -> bool {
+        let trimmed = line.trim_start();
+        let mark = fence_marker(trimmed);
+        let Some((kind, width)) = self.open else {
+            self.open = mark;
+            return mark.is_some();
+        };
+        if mark.is_some_and(|(k, n)| k == kind && n >= width && trimmed[n..].trim().is_empty()) {
+            self.open = None;
+        }
+        true
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+}
+
 pub fn parse_atx_heading(line: &str) -> Option<(usize, &str)> {
     // CommonMark ATX headings admit at most 3 leading spaces and never a tab.
     let spaces = line.bytes().take_while(|&b| b == b' ').count();

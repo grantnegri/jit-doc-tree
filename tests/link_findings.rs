@@ -110,6 +110,19 @@ fn a_target_with_an_unquoted_space_is_no_link() {
 }
 
 #[test]
+fn a_shorter_fence_does_not_close_a_longer_one() {
+    let repo = Repo::new(&[(
+        "AGENTS.md",
+        "# A\n\n````md\n```sh\nmake old\n```\nNever read [this](none.md).\n````\n\nAlways run the tests.\n",
+    )]);
+    let out = repo.run(&["inventory"]);
+    // The inner fence is a line of the block, and the text after it is still code.
+    assert!(out.contains(" :4 ```sh"), "{out}");
+    assert!(out.contains(" :7 Never read [this](none.md)."), "{out}");
+    assert!(out.contains(" :10 Always run the tests."), "{out}");
+}
+
+#[test]
 fn a_reference_without_a_definition_is_a_dead_link() {
     let page = "# A\n\nRead [mac notes][mac], [B][b] and [the\nold notes][gone]. A row is m[a b][c d].\n\n[b]:\n  b.md\n";
     let repo = Repo::new(&[("AGENTS.md", page), ("b.md", "# B\n")]);

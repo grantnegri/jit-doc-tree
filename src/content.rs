@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
 use crate::links::link_destination;
+use crate::tokens::Fences;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Statement {
@@ -280,16 +281,15 @@ pub fn statements(doc: &str, markdown: &str) -> Vec<Statement> {
         out: Vec::new(),
     };
     let lines: Vec<&str> = markdown.lines().collect();
-    let mut fence: Option<&str> = None;
+    let mut fences = Fences::default();
     let mut in_comment = false;
     let mut comment: Option<(usize, String)> = None;
     for (index, raw) in lines.iter().enumerate() {
         let number = index + 1;
         let line = raw.trim_start().trim_start_matches("> ").trim_end();
-        if let Some(mark) = fence {
-            if line.trim_start().starts_with(mark) {
-                fence = None;
-            } else {
+        if fences.is_open() {
+            fences.hold(line);
+            if fences.is_open() {
                 reader.push(number, line.trim(), true);
             }
             continue;
@@ -313,13 +313,7 @@ pub fn statements(doc: &str, markdown: &str) -> Vec<Statement> {
             }
             continue;
         }
-        if let Some(mark) = ["```", "~~~"]
-            .into_iter()
-            .find(|mark| line.starts_with(mark) && crate::tokens::fence_marker(line).is_some())
-        {
-            reader.close();
-            fence = Some(mark);
-        } else if line.is_empty() || line == ">" {
+        if fences.hold(line) || line.is_empty() || line == ">" {
             reader.close();
         } else if line.starts_with('#') && line.trim_start_matches('#').starts_with(' ') {
             reader.close();
