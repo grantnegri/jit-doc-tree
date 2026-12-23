@@ -112,8 +112,9 @@ pub(crate) struct UndefinedReference {
     pub end: usize,
 }
 
-/// References in `text` that `defined` does not answer. `[a][b]` can also be an index or a pair of tags, so a label of
-/// one bare word counts only in a document that defines references at all.
+/// References in `text` that `defined` does not answer. `[a][b]` can also be an index or a pair of tags, such as
+/// `[Affects R1][Needs research]`. In a document that defines no reference at all, only text of several words or in code
+/// counts, and only before an id without capitals or spaces.
 pub(crate) fn undefined_references(
     text: &str,
     defined: &BTreeSet<String>,
@@ -159,7 +160,9 @@ pub(crate) fn undefined_references(
             && !is_code_path(&key)
             // "[`sqlite3`][]" asks an API plugin for the page of that name.
             && !(id.trim().is_empty() && label.starts_with('`') && label.ends_with('`'))
-            && (!defined.is_empty() || label.contains([' ', '`']));
+            && (!defined.is_empty()
+                || label.contains([' ', '`'])
+                    && !id.trim().contains(|c: char| c.is_uppercase() || c.is_whitespace()));
         if links && !defined.contains(&key) {
             out.push(UndefinedReference {
                 written: text[start..=last].to_string(),
@@ -222,6 +225,20 @@ mod tests {
         ] {
             assert!(found(text, &defined).is_empty(), "{text}");
         }
-        assert!(found("Title: [area][type]", &BTreeSet::new()).is_empty());
+        for tags in [
+            "Title: [area][type]",
+            "- [Affects R1][Technical] Which panels?",
+            "- [Affects R7][Needs research] How long?",
+        ] {
+            assert!(found(tags, &BTreeSet::new()).is_empty(), "{tags}");
+        }
+        assert_eq!(
+            found("Read [the flag][hydrate-true].", &BTreeSet::new()),
+            ["hydrate-true"]
+        );
+        assert_eq!(
+            found("Read [the notes][Technical].", &defined),
+            ["technical"]
+        );
     }
 }

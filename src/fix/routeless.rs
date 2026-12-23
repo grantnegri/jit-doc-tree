@@ -162,6 +162,20 @@ const PAGE_WORDS: [&str; 18] = [
 /// Whether `text`, in lowercase, starts by saying that its subject is out of use. "Archived plans live here" speaks of
 /// other things, and a page that is only deprecated still holds until something replaces it.
 fn says_retired(text: &str) -> bool {
+    // What is replaced only in part still holds for the rest: "superseded in part by B", "replaced by B, partly".
+    let sentence = first_sentence(text);
+    let all: Vec<&str> = sentence
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let retired = |word: &str| RETIRED.contains(&word) || matches!(word, "replaced" | "deprecated");
+    let after = all.iter().position(|word| retired(word));
+    let after = after.map_or(&all[..0], |at| &all[at + 1..]);
+    if matches!(after, ["partly" | "partially", ..] | ["in", "part", ..])
+        || matches!(after, [.., "partly" | "partially"] | [.., "in", "part"])
+    {
+        return false;
+    }
     let mut words = text
         .split(|c: char| c.is_whitespace() || "—–".contains(c))
         .filter(|word| !word.is_empty())
@@ -498,6 +512,7 @@ mod tests {
             "---\nstatus: superseded\n---\n# Old\n",
             "# Old\n\nStatus: Superseded by [B](b.md)\n",
             "# Old\n\n> [!WARNING]\n> This runbook has been replaced by [B](b.md).\n\nText.\n",
+            "# Old\n\n**Status:** Historical — partially implemented, then superseded on 2026-07-16\n",
             "# Old\n\nThis page is no longer maintained.\n",
             "# Old\n\nThis page is deprecated: use b.md.\n",
             "# Old\n\nThis is about X. This old guide is obsolete.\n",
@@ -505,6 +520,11 @@ mod tests {
             assert!(is_retired(text), "{text}");
         }
         for text in [
+            "# Why\n\n> Status: superseded in part by [B](b.md).\n",
+            "# Why\n\n> **Superseded in part.** The rest holds.\n",
+            "# Why\n\nThis page is superseded by [B](b.md) in part.\n",
+            "# Why\n\nThis page has been partly replaced by [B](b.md).\n",
+            "---\nstatus: superseded in part\n---\n# Why\n",
             "# Plans\n\nArchived plans live in this folder.\n",
             "# Errors\n\nDeprecated options and their replacements.\n",
             "> [!WARNING]\n> Deprecated.\n\nHow to build the old core.\n",
