@@ -19,7 +19,7 @@ Look for repository gates before editing anything. Search code, tests, CI, hooks
 - Markdown formatters, including ones configured in one package. A formatter pads every table row to its widest cell, so measure the formatted size and use a bullet list where padding would break a limit. If you may not run it, match its output by hand;
 - documentation sites and docs linters that publish or check a folder, translations that change together, `.gitignore` rules for `*.md`, and Markdown that a program reads or a product ships.
 
-A gate outranks the size advice here. When one pins an oversized instruction file, leave the pinned text, improve the rest, and report the remaining failure with its source. Raise a byte limit only if the owner chooses to.
+A gate outranks the size advice here. When one pins an oversized instruction file, leave the pinned text, improve the rest, and report the remaining failure with its source. That size failure is the only one a finished job may leave. Raise a byte limit only if the owner chooses to.
 
 Set `exclude_prefixes` in `.jit-doc-tree.toml` before capturing a baseline. It takes `*`, `?`, `**` and `!` negation. Leave out vendored copies, translations, fixtures, generated files, program input, shipped product skills and end-user documentation, unless the owner wants those reorganized. The root `.claude/` folder is out of scope by default; add `!.claude/...` for the parts that guide work on this repository. When one folder mixes guidance with product text, decide file by file. Links inside an excluded file do not make other documents reachable, and links into it are checked only for whether the file exists.
 
