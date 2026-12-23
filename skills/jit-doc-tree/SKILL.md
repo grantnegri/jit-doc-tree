@@ -21,7 +21,7 @@ Look for repository gates before editing anything. Search code, tests, CI, hooks
 
 A gate outranks the size advice here. When one pins an oversized instruction file, leave the pinned text, improve the rest, and report the remaining failure with its source. Raise a byte limit only if the owner chooses to.
 
-Set `exclude_prefixes` in `.jit-doc-tree.toml` before capturing a baseline. It takes `*`, `?`, `**` and `!` negation. Leave out vendored copies, translations, fixtures, generated files, program input, shipped product skills and end-user documentation, unless the owner wants those reorganized. The root `.claude/` folder is out of scope by default; add `!.claude/...` for the parts that guide work on this repository. When one folder mixes guidance with product text, decide file by file. Links inside an excluded file do not make other documents reachable, and links into it are not checked.
+Set `exclude_prefixes` in `.jit-doc-tree.toml` before capturing a baseline. It takes `*`, `?`, `**` and `!` negation. Leave out vendored copies, translations, fixtures, generated files, program input, shipped product skills and end-user documentation, unless the owner wants those reorganized. The root `.claude/` folder is out of scope by default; add `!.claude/...` for the parts that guide work on this repository. When one folder mixes guidance with product text, decide file by file. Links inside an excluded file do not make other documents reachable, and links into it are checked only for whether the file exists.
 
 Give every other document one of these places:
 

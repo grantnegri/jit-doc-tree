@@ -1,0 +1,150 @@
+//! Links, code fences, conflict markers and retired pages, each reduced to a small Git checkout and run through the
+//! binary.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Repo(PathBuf);
+
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Repo {
+    fn new(files: &[(&str, &str)]) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let repo = Repo(std::env::temp_dir().join(format!(
+            "jit-links-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::create_dir_all(&repo.0).unwrap();
+        repo.git(&["init", "-q"]);
+        for (path, text) in files {
+            repo.write(path, text);
+        }
+        repo.git(&["add", "-A", "--force"]);
+        repo.git(&["commit", "-q", "-m", "before"]);
+        repo
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        let path = self.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn git(&self, args: &[&str]) {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgsign=false", "-C"])
+            .arg(&self.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    }
+
+    fn run(&self, args: &[&str]) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_jit-doc-tree"))
+            .args(args)
+            .arg("--repo")
+            .arg(&self.0)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
+    }
+}
+
+#[test]
+fn a_link_whose_label_wraps_is_a_route_and_can_be_dead() {
+    let repo = Repo::new(&[
+        (
+            "AGENTS.md",
+            "# A\n\nSee the [setup\nguide](docs/a.md) and the [lost\npage](docs/none.md).\n\n> Also [the\n> other][b].\n\n- Not a link: [ ] open\n- [x](docs/a.md)\n\n[b]: docs/b.md\n",
+        ),
+        ("docs/a.md", "# A\n"),
+        ("docs/b.md", "# B\n"),
+    ]);
+    for rev in [&["validate"][..], &["validate", "--rev", "HEAD"]] {
+        let out = repo.run(rev);
+        assert!(out.contains("orphans=0"), "{out}");
+        assert!(out.contains("active_dead_links=1"), "{out}");
+        assert!(
+            out.contains("Active dead link: AGENTS.md:4 `docs/none.md`"),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn a_target_with_an_unquoted_space_is_no_link() {
+    let text = "# A\n\nThe lambda [=](const int x) doubles it. See [B](b.md \"The B page\").\n";
+    let repo = Repo::new(&[("AGENTS.md", text), ("b.md", "# B\n")]);
+    let out = repo.run(&["validate"]);
+    assert!(out.contains("validate: PASS"), "{out}");
+    // The sentence moves to another folder, where a real relative link would name another file.
+    repo.write(
+        "AGENTS.md",
+        "# A\n\n[B](b.md \"The B page\") [C](docs/c.md)\n",
+    );
+    let lambda = Repo::new(&[
+        (
+            "AGENTS.md",
+            "# A\n\n[C](docs/c.md)\n\nThe lambda [=](const int x) doubles it.\n",
+        ),
+        ("docs/c.md", "# C\n"),
+    ]);
+    lambda.write("AGENTS.md", "# A\n\n[C](docs/c.md)\n");
+    lambda.write(
+        "docs/c.md",
+        "# C\n\nThe lambda [=](const int x) doubles it.\n",
+    );
+    let out = lambda.run(&["preserve"]);
+    assert!(out.contains("preserve: PASS"), "{out}");
+    assert!(out.contains("relinked=0"), "{out}");
+}
+
+#[test]
+fn a_reference_without_a_definition_is_a_dead_link() {
+    let page = "# A\n\nRead [mac notes][mac], [B][b] and [the\nold notes][gone]. A row is m[a b][c d].\n\n[b]:\n  b.md\n";
+    let repo = Repo::new(&[("AGENTS.md", page), ("b.md", "# B\n")]);
+    let out = repo.run(&["validate"]);
+    assert!(out.contains("active_dead_links=2"), "{out}");
+    assert!(out.contains("AGENTS.md:3 `[mac notes][mac]`"), "{out}");
+    assert!(out.contains("AGENTS.md:3 `[the old notes][gone]`"), "{out}");
+    assert!(out.contains("orphans=0"), "{out}");
+    // MkDocs plugins answer such references from the code.
+    let site = Repo::new(&[
+        (
+            "AGENTS.md",
+            "# A\n\nUse [`Agent.run` now][running-agents].\n",
+        ),
+        ("mkdocs.yml", "plugins:\n  - mkdocstrings\n"),
+    ]);
+    for rev in [&["validate"][..], &["validate", "--rev", "HEAD"]] {
+        let out = site.run(rev);
+        assert!(out.contains("active_dead_links=0"), "{out}");
+    }
+}
+
+#[test]
+fn a_link_without_the_extension_into_an_excluded_folder_is_not_dead() {
+    let repo = Repo::new(&[
+        (".jit-doc-tree.toml", "exclude_prefixes = [\"site/\"]\n"),
+        (
+            "AGENTS.md",
+            "# A\n\n[Intro](site/intro), [same](site/intro.md#top) and [lost](site/lost).\n",
+        ),
+        ("site/intro.md", "# Intro\n"),
+    ]);
+    for rev in [&["validate"][..], &["validate", "--rev", "HEAD"]] {
+        let out = repo.run(rev);
+        assert!(out.contains("active_dead_links=1"), "{out}");
+        assert!(out.contains("`site/lost`"), "{out}");
+    }
+}

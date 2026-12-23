@@ -8,6 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
+use crate::links::link_destination;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Statement {
     pub doc: String,
@@ -44,6 +46,12 @@ where
         };
         let before = &rest[..mid];
         let target_raw = rest[mid + 2..mid + end].trim();
+        // `[=](const int x)` is code in prose, not a link.
+        if !target_raw.is_empty() && link_destination(target_raw).is_none() {
+            out.push_str(&rest[..mid + 2]);
+            rest = &rest[mid + 2..];
+            continue;
+        }
         match before.rfind('[') {
             Some(open) => {
                 let prefix = &before[..open];
@@ -61,8 +69,7 @@ where
 }
 
 fn clean_link_target(target_raw: &str) -> &str {
-    let first_tok = target_raw.split_whitespace().next().unwrap_or("");
-    first_tok.trim_start_matches('<').trim_end_matches('>')
+    link_destination(target_raw).unwrap_or("")
 }
 
 /// `[label](target)` becomes `label` for visible-word and code-span inspection.

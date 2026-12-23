@@ -12,9 +12,10 @@ use crate::config::{
 use crate::git_tree::GitTree;
 use crate::guard::{DocRole, GuardExpr, ReadMode, guard_slug, parse_guard_dsl};
 use crate::json_min::parse_json;
+use crate::links::{link_destination, possible_definitions, undefined_references, wrapped};
 use crate::tokens::{
     DocMetrics, MarkdownLine, in_spans, inline_code_spans, markdown_lines, parse_doc_metrics,
-    strip_md_links_and_code,
+    reference_label, strip_md_links_and_code,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -346,6 +347,14 @@ enum RepoSource {
     GitRev(Box<GitTree>),
 }
 
+/// Where the MkDocs configuration of `doc` can be: in its folder or in one above it.
+fn mkdocs_files(doc: &str) -> impl Iterator<Item = String> + '_ {
+    let ends = doc.match_indices('/').map(|(at, _)| at + 1);
+    std::iter::once(0)
+        .chain(ends)
+        .flat_map(|end| ["mkdocs.yml", "mkdocs.yaml"].map(|name| format!("{}{name}", &doc[..end])))
+}
+
 fn path_in_prefix_list(rel_path: &str, prefixes: &[String]) -> bool {
     prefixes.iter().any(|sm| {
         rel_path == sm
@@ -414,6 +423,15 @@ impl RepoSource {
             } => root.join(rel_path).exists() || path_in_prefix_list(rel_path, uninit_submodules),
             Self::GitRev(tree) => tree.target_exists(rel_path),
         }
+    }
+
+    /// Whether MkDocs builds the document with a plugin that answers `[text][name]` from the code or from headings
+    /// anywhere on the site, so that a reference without a definition is no mistake.
+    fn site_resolves_references(&self, doc: &str) -> bool {
+        mkdocs_files(doc).any(|path| {
+            self.read_optional_file(&path)
+                .is_some_and(|text| text.contains("mkdocstrings") || text.contains("autorefs"))
+        })
     }
 
     fn is_in_uninitialized_submodule(&self, rel_path: &str) -> bool {
@@ -1071,6 +1089,12 @@ fn parse_repo_with_source(
         let inventoried = tree.tracked_markdown(|p| config.is_active_doc_path(p));
         let mut wanted: Vec<&str> = inventoried.iter().map(String::as_str).collect();
         wanted.extend(config.manifest_paths());
+        let sites: BTreeSet<String> = inventoried
+            .iter()
+            .flat_map(|doc| mkdocs_files(doc))
+            .filter(|path| tree.target_exists(path))
+            .collect();
+        wanted.extend(sites.iter().map(String::as_str));
         tree.ensure_cached_paths(repo_root, &wanted)?;
     }
     let tracked = match &repo_source {
@@ -1217,6 +1241,7 @@ fn parse_repo_with_source(
         let sealed_source = docs[source].sealed_evidence;
         let visible = markdown_lines(content);
         let ref_defs = collect_reference_definitions(&visible);
+        let defined = possible_definitions(content);
         let headings: BTreeMap<_, _> = docs[source]
             .metrics
             .section_lines
@@ -1412,6 +1437,31 @@ fn parse_repo_with_source(
             let mut line_links = extract_inline_links(line);
             line_links.extend(extract_reference_links(line, &ref_defs));
             line_links.extend(extract_html_links(line));
+            let mut undefined = undefined_references(line, &defined);
+            if let Some((joined, length)) = wrapped(&visible, line_idx) {
+                let wraps = |(start, end): (usize, usize)| start < length && end > length;
+                line_links.extend(
+                    extract_inline_links(&joined)
+                        .into_iter()
+                        .chain(extract_reference_links(&joined, &ref_defs))
+                        .filter(|link| wraps(link.span) && !link.label.contains("](")),
+                );
+                undefined.extend(
+                    undefined_references(&joined, &defined)
+                        .into_iter()
+                        .filter(|reference| wraps((reference.start, reference.end))),
+                );
+            }
+            if !undefined.is_empty() && !repo_source.site_resolves_references(source) {
+                dead_links.extend(undefined.into_iter().map(|reference| DeadTarget {
+                    from: source.clone(),
+                    line: line_no,
+                    raw_target: reference.written,
+                    resolved: format!("[{}]: (not defined)", reference.id),
+                    reason: "The document defines no such reference".to_string(),
+                    sealed_source,
+                }));
+            }
             let multiple_destinations = route_table_task.is_some()
                 && line_links
                     .iter()
@@ -1572,12 +1622,18 @@ fn parse_repo_with_source(
                         source_file: None,
                     });
                 } else {
+                    // A site's link to `guide.md` as `guide`, when the inventory leaves that page out.
+                    let excluded_page = Some(format!("{}.md", res.rel_path)).filter(|page| {
+                        !config.is_active_doc_path(page) && repo_source.repo_target_exists(page)
+                    });
+                    let page = excluded_page.as_ref().unwrap_or(&res.rel_path);
                     // Validate non-markdown files (e.g. Cargo.toml, scripts, .json, .py, .ts).
                     let target_exists = match &res.disk_path {
                         Some(disk_path) if disk_path.exists() => true,
                         _ => {
                             repo_source.repo_target_exists(&res.rel_path)
                                 || repo_source.repo_target_exists(&format!("{}.mdx", res.rel_path))
+                                || excluded_page.is_some()
                         }
                     };
                     if target_exists && repo_source.is_in_uninitialized_submodule(&res.rel_path) {
@@ -1595,16 +1651,16 @@ fn parse_repo_with_source(
                             .insert(source.clone());
                     }
                     if target_exists
-                        && res.rel_path.ends_with(".md")
-                        && !config.is_active_doc_path(&res.rel_path)
-                        && let Some(folder) = RepoConfig::default_excluded_folder(&res.rel_path)
+                        && page.ends_with(".md")
+                        && !config.is_active_doc_path(page)
+                        && let Some(folder) = RepoConfig::default_excluded_folder(page)
                         && (matches!(docs[source].role, DocRole::Root | DocRole::Hub)
                             || is_client_loaded(source, root_doc, &config))
                     {
                         excluded_links
                             .entry((source.clone(), folder))
                             .or_default()
-                            .insert(res.rel_path.clone());
+                            .insert(page.clone());
                     }
                     if !target_exists {
                         dead_links.push(DeadTarget {
@@ -2176,27 +2232,31 @@ fn parse_kv_attrs(s: &str) -> Result<BTreeMap<String, String>, String> {
 struct RawLink {
     label: String,
     target: String,
+    /// The bytes of the line that the link takes.
+    span: (usize, usize),
 }
 
 fn collect_reference_definitions(lines: &[MarkdownLine]) -> BTreeMap<String, String> {
     let mut defs = BTreeMap::new();
-    for row in lines {
-        let trimmed = row.text.trim_start();
+    for (index, row) in lines.iter().enumerate() {
+        let trimmed = row.text.trim_start_matches(['>', ' ', '\t']);
         if let Some(after_open) = trimmed.strip_prefix('[')
             && let Some(close) = after_open.find("]:")
         {
-            let id = after_open[..close].trim().to_ascii_lowercase();
+            let id = reference_label(&after_open[..close]);
             // `[^id]: text` defines a footnote, whose text is not a link destination.
             if id.starts_with('^') {
                 continue;
             }
-            let target = after_open[close + 2..]
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim_matches(['<', '>']);
-            if !id.is_empty() && !target.is_empty() {
-                defs.insert(id, target.to_string());
+            // The destination can stand on the line below its label.
+            let written = match after_open[close + 2..].trim() {
+                "" => lines.get(index + 1).map_or("", |next| next.text.trim()),
+                written => written,
+            };
+            if !id.is_empty()
+                && let Some(target) = link_destination(written)
+            {
+                defs.entry(id).or_insert_with(|| target.to_string());
             }
         }
     }
@@ -2243,19 +2303,14 @@ fn extract_inline_links(line: &str) -> Vec<RawLink> {
                     }
                     k += 1;
                 }
-                if paren_depth == 0 {
-                    let raw_inner = line[j + 2..k].trim();
-                    let target = raw_inner
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("")
-                        .trim_matches(['<', '>']);
-                    if !target.is_empty() {
-                        out.push(RawLink {
-                            label: label.to_string(),
-                            target: target.to_string(),
-                        });
-                    }
+                if paren_depth == 0
+                    && let Some(target) = link_destination(&line[j + 2..k])
+                {
+                    out.push(RawLink {
+                        label: label.to_string(),
+                        target: target.to_string(),
+                        span: (i, k + 1),
+                    });
                     i = k + 1;
                     continue;
                 }
@@ -2288,15 +2343,16 @@ fn extract_reference_links(line: &str, defs: &BTreeMap<String, String>) -> Vec<R
             {
                 let close2 = close1 + 2 + close2_rel;
                 let id_raw = &line[close1 + 2..close2];
-                let key = if id_raw.is_empty() {
-                    label.to_ascii_lowercase()
+                let key = reference_label(if id_raw.trim().is_empty() {
+                    label
                 } else {
-                    id_raw.to_ascii_lowercase()
-                };
+                    id_raw
+                });
                 if let Some(target) = defs.get(&key) {
                     out.push(RawLink {
                         label: label.to_string(),
                         target: target.clone(),
+                        span: (i, close2 + 1),
                     });
                 }
                 i = close2 + 1;
@@ -2304,11 +2360,12 @@ fn extract_reference_links(line: &str, defs: &BTreeMap<String, String>) -> Vec<R
             }
             let next_byte = bytes.get(close1 + 1).copied();
             if !matches!(next_byte, Some(b'(' | b'[' | b':'))
-                && let Some(target) = defs.get(&label.trim().to_ascii_lowercase())
+                && let Some(target) = defs.get(&reference_label(label))
             {
                 out.push(RawLink {
                     label: label.to_string(),
                     target: target.clone(),
+                    span: (i, close1 + 1),
                 });
                 i = close1 + 1;
                 continue;
@@ -2359,6 +2416,7 @@ fn extract_html_links(line: &str) -> Vec<RawLink> {
                 out.push(RawLink {
                     label: text.to_string(),
                     target: href.to_string(),
+                    span: (start, gt + 1),
                 });
             }
         }

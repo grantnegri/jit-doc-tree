@@ -250,10 +250,8 @@ fn autolink(chars: &[char], at: usize) -> Option<(&[char], usize)> {
 }
 
 /// A link reference label as CommonMark compares it.
-fn reference_label(label: &[char]) -> String {
+pub(crate) fn reference_label(label: &str) -> String {
     label
-        .iter()
-        .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -325,7 +323,7 @@ fn render_inline(chars: &[char], refs: &BTreeSet<String>, out: &mut Vec<Shown>) 
                         Some('[') => balanced_end(chars, label_end, '[', ']').filter(|&end| {
                             let named = &chars[label_end + 1..end - 1];
                             let named = if named.is_empty() { label } else { named };
-                            refs.contains(&reference_label(named))
+                            refs.contains(&reference_label(&named.iter().collect::<String>()))
                         }),
                         _ => None,
                     };
@@ -433,7 +431,7 @@ fn reference_labels(lines: &[MarkdownLine]) -> BTreeSet<String> {
         .filter_map(|row| {
             let line = row.text.strip_prefix("   ").unwrap_or(&row.text);
             let (label, _) = line.trim_start().strip_prefix('[')?.split_once("]:")?;
-            (!label.starts_with('^')).then(|| reference_label(&label.chars().collect::<Vec<_>>()))
+            (!label.starts_with('^')).then(|| reference_label(label))
         })
         .collect()
 }

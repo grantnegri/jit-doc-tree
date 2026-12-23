@@ -228,11 +228,7 @@ fn link_targets(line: &str) -> Vec<String> {
                 _ => {}
             }
         }
-        let raw = rest[..end].trim();
-        let raw = raw.strip_prefix('<').map_or(raw, |inner| {
-            inner.split_once('>').map_or(inner, |(target, _)| target)
-        });
-        let target = raw.split_whitespace().next().unwrap_or("");
+        let target = crate::links::link_destination(&rest[..end]).unwrap_or("");
         let target = target.split('#').next().unwrap_or("");
         if !target.is_empty() && !target.contains("://") && !target.starts_with("mailto:") {
             out.push(percent_decode(target));

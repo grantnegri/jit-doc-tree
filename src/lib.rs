@@ -11,6 +11,7 @@ pub mod git_tree;
 pub mod graph;
 pub mod guard;
 pub mod json_min;
+mod links;
 pub mod names;
 pub mod parser;
 pub mod reduce;
