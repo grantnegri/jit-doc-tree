@@ -14,17 +14,33 @@ scripts/jit-doc-tree init --repo . --work "$work"
 
 | File in `$work` | What it holds |
 |---|---|
-| `verdicts/*.txt` | A verdict for each statement. One file per area lets several agents write at once |
+| `scope.txt` | The documents this step audits. Without it, all of them |
+| `verdicts/*.txt` | A verdict for each statement. One file for each part lets several agents write at once |
+| `parts/*.txt` | The lists that `--parts` made, one for each agent |
 | `tasks.txt`, `held.txt` | Tasks to design from, and tasks kept aside for the test |
 | `questions.md`, `plan.md` | Open questions with their answers, and the planned files |
 | `ledger.md` | Where reworded statements went and why others were dropped |
 | `results.txt` | What fresh agents did with the held tasks |
 
-Where your client has subagents, give each area of stage 2 to one of its own, and use fresh ones for stages 3 and 8. Tell each only what its stage needs.
+Where your client has subagents, give each part of stage 2 to one of its own, and use fresh ones for stages 3 and 8. Tell each only what its stage needs.
 
 ## 1. Find the gates and record the start
 
 Find the repository gates and set the scope as described under [Scope, repo gates and path choice](../SKILL.md#scope-repo-gates-and-path-choice) before the first run, because the scope decides which statements count. Start on a branch, from a clean commit.
+
+**When there is too much for one run, work in steps.** The first `init` prints the number of statements, and the end of `statements.txt` has the number for each document. One step should be what you can judge, move, test and hand over together. As a rough guide, take up to about 1,000 statements. Do not hide the rest with `exclude_prefixes`, because that also stops the link checks. Choose in this order:
+
+1. The startup files that clients load, and the guides they route to. Agents act on these in every task.
+2. The guides that the most tasks need. Look at recent commits and issues for the areas people work in.
+3. The remaining working guides, one area at a time.
+
+Write the documents of this step into `$work/scope.txt`, one path, folder or pattern a line, and tell the owner what waits. Then do every stage for this step only:
+
+- Correct, move and test the documents in scope. Leave the text of the others alone, except for links that a move breaks and copies of a sentence you found wrong.
+- The others stay in the tree with their routes, and `validate` checks them. `init` names them, `--save` records them as not audited, and `audit` keeps saying so. Say it in your summary too. Never call the docs audited while that list is not empty.
+- Merge the step before you begin the next. Each one leaves the docs better and can be the last.
+
+For the next step, run `init` with a new `$work` folder, on another day if you like. It starts from the current commit, keeps the earlier links and asks only about documents that nobody audited. Run `audit` first and settle what changed since.
 
 ## 2. Give every statement a verdict
 
@@ -48,7 +64,18 @@ docs/meetings/ record dated notes, nobody updates them
 | `no-claim` | It says nothing that could be false: an example, a pointer, a heading |
 | `record` | It tells what was. A whole document or folder can be a record; nothing current may be |
 
-"Not checked" is no verdict. When there are too many statements for one session, stop and resume.
+"Not checked" is no verdict. When this step has too many statements for one session, stop and resume. When it has too many for the whole run, put fewer documents in `scope.txt`.
+
+To share the work, split what still waits into one list for each agent:
+
+```bash
+scripts/jit-doc-tree init --repo . --work "$work" --parts 6
+scripts/jit-doc-tree init --repo . --work "$work" --part part-02
+```
+
+The agent with `parts/part-02.txt` writes `verdicts/part-02.txt` and runs the second command until it exits with 0. It shows what is missing and which evidence does not hold. That checks the form only, so the fresh agents below are still needed. Split again only when no agent is at work, because it replaces the lists.
+
+Where a line of the list says `also`, the same sentence stands in another place, perhaps with a link to somewhere else. One verdict counts for all of them, so look at each target.
 
 - **Prove everything the sentence says.** The links you give here are what the small check watches later. For "a full queue falls back to polling after 5 seconds", name the line with the 5 seconds and the lines that fall back. With only the first, a change to the fallback goes unnoticed. If no lines prove a part, split the sentence or say so in the verdict.
 - **Name the few lines that decide it**, not a function that changes for other reasons. The tool refuses more than 40 lines, a bare section header, and lines that stand twice in the file. When several CI jobs share a line, name the job above it: `.github/workflows/ci.yml:88 under 71`, where line 71 holds the job's name. A path without lines says only that the file or folder is there.
@@ -176,4 +203,4 @@ Where the new docs led an agent astray, fix the route, heading or sentence, and 
 
 Commit in stages that can be reviewed one by one: corrections in place first, then the move, then the rule, the links and CI. Add a summary of one page: what was wrong, what was dropped and why, the startup size and the test results before and after, what you did not do, and every question that is still open.
 
-The run is done when `init` shows every stage as done, `audit` passes or fails only on the size of a file whose text a gate pins, and the owner knows about every open conflict.
+A step is done when `init` shows every stage as done, `audit` passes or fails only on the size of a file whose text a gate pins, and the owner knows about every open conflict. The whole audit is done when no document is listed as not audited.

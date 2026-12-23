@@ -20,7 +20,7 @@ use jit_doc_tree::parser::{
     parse_repo_with_options, read_documents, read_documents_with_aliases,
     read_preserve_before_documents,
 };
-use jit_doc_tree::proof::{LINKS_FILE, Link, Tree, Verdicts, load_links, write_links};
+use jit_doc_tree::proof::{LINKS_FILE, Saved, Tree, Verdicts, follow, load_links, write_links};
 use jit_doc_tree::{
     AnalysisBundle, analyze_repo_at_rev_with_options, analyze_repo_with_options, render,
 };
@@ -75,6 +75,8 @@ OPTIONS:
     --before <REV>                      (preserve) Revision that holds the original documents [default: HEAD]; (audit) what the change started from [default: where the branch left the default branch, or HEAD]
     --work <DIR>                        (init) Working folder outside the repository, made on the first run
     --again                             (init) Start over in a repository that has links already
+    --parts <N>                         (init) Split the statements that wait for a verdict into N lists under <work>/parts, one for each agent
+    --part <NAME>                       (init) Check the verdicts for one of these lists; exits 1 until each statement has one that holds
     --review                            (init) Print each statement judged true or wrong beside the lines named for it
     --verdicts <PATH>                   (preserve) Count each `wrong` verdict as a correction; (audit) with --save: lines of `<id> true <file:lines>, ...`, `<id> rule|unclear|gone <reason>` or `<id> no-claim`, in a file or a folder of .txt files
     --save                              (init, audit) Write .jit-doc-tree.links; refused while anything listed has no verdict
@@ -118,6 +120,8 @@ struct CliOpts {
     work: Option<PathBuf>,
     again: bool,
     review: bool,
+    parts: Option<usize>,
+    part: Option<PathBuf>,
     verdicts: Option<PathBuf>,
     save: bool,
     format: Option<String>,
@@ -168,6 +172,8 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<Cli
         work: None,
         again: false,
         review: false,
+        parts: None,
+        part: None,
         verdicts: None,
         save: false,
         format: None,
@@ -285,6 +291,16 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<Cli
             }
             "--again" => opts.again = true,
             "--review" => opts.review = true,
+            "--parts" => {
+                i += 1;
+                let count = rest.get(i).ok_or("missing --parts value")?;
+                let count = count.parse::<usize>().ok().filter(|count| *count > 0);
+                opts.parts = Some(count.ok_or("--parts needs a number above 0")?);
+            }
+            "--part" => {
+                i += 1;
+                opts.part = Some(PathBuf::from(rest.get(i).ok_or("missing --part value")?));
+            }
             "--verdicts" => {
                 i += 1;
                 opts.verdicts = Some(PathBuf::from(
@@ -863,12 +879,12 @@ fn links_commit(repo_root: &Path, rev: Option<&str>) -> Option<String> {
     (out.status.success() && !commit.is_empty()).then_some(commit)
 }
 
-fn save_links(repo_root: &Path, links: &BTreeSet<Link>) -> Result<(), String> {
-    fs::write(repo_root.join(LINKS_FILE), write_links(links))
+fn save_links(repo_root: &Path, saved: &Saved) -> Result<(), String> {
+    fs::write(repo_root.join(LINKS_FILE), write_links(saved))
         .map_err(|e| format!("cannot write {LINKS_FILE}: {e}"))?;
     eprintln!(
         "{} written to {LINKS_FILE}; commit it with the documents",
-        counted(links.len(), "link", "links")
+        counted(saved.links.len(), "link", "links")
     );
     Ok(())
 }
@@ -893,32 +909,47 @@ fn run_audit(
     };
     let at = |commit: &str| read_documents(repo_root, Some(commit), config);
     let before_docs = before.as_deref().map(at).transpose()?;
-    let mut links = load_links(repo_root, rev)?;
+    let saved = load_links(repo_root, rev)?;
     // In a shallow clone the commit may be missing; the texts are only shown.
-    let linked_docs = links
+    let linked_docs = saved
         .as_ref()
         .and_then(|_| links_commit(repo_root, rev))
         .and_then(|commit| at(&commit).ok());
     let tree = Tree::new(repo_root, rev)?;
+    let listed = saved.as_ref().map(|saved| saved.unaudited.clone());
+    let (unaudited, lost) = follow(&listed.unwrap_or_default(), linked_docs.as_ref(), &now);
+    for doc in lost {
+        eprintln!(
+            "note: {doc} is listed as not audited and is gone; if it was moved, judge its statements under the new name"
+        );
+    }
     let texts = Texts {
+        unaudited: &unaudited,
         now: &now,
         before: before_docs.as_ref(),
         linked: linked_docs.as_ref(),
     };
-    let mut found = audit(&texts, links.as_deref(), &tree);
+    let mut found = audit(&texts, saved.as_ref().map(|saved| &saved.links), &tree);
     if opts.save {
-        let Some(old) = &links else {
+        let Some(old) = &saved else {
             return Err(format!("there is no {LINKS_FILE} yet; `init` makes it"));
         };
         let verdicts = match &opts.verdicts {
             Some(path) => Verdicts::read(path)?,
             None => Verdicts::default(),
         };
-        match settle(&found, old, &verdicts, &now, &tree) {
-            Ok(kept) => {
+        let old_docs = linked_docs.as_ref().unwrap_or(&now);
+        for note in init::unknown(old_docs, &now, &verdicts) {
+            eprintln!("note: {note}");
+        }
+        match settle(&found, &old.links, &verdicts, &now, &tree) {
+            Ok(links) => {
+                let kept = Saved {
+                    links,
+                    unaudited: unaudited.clone(),
+                };
                 save_links(repo_root, &kept)?;
-                links = Some(kept.into_iter().collect());
-                found = audit(&texts, links.as_deref(), &tree);
+                found = audit(&texts, Some(&kept.links), &tree);
             }
             Err(problems) => {
                 print(&format!(
@@ -957,12 +988,30 @@ fn run_init(repo_root: &Path, opts: &CliOpts) -> Result<ExitCode, String> {
         return Err("`init` follows work in the working tree; it does not take --rev".to_string());
     }
     let saved = load_links(repo_root, None)?;
-    let known = saved.as_ref().map(|links| {
-        format!(
-            "init: this repository is set up already, with {} in {LINKS_FILE}. For a change, run `audit`. To audit everything anew, run `init --again --work <DIR>` with a new folder.\n",
-            counted(links.len(), "link", "links")
-        )
+    let known = saved.as_ref().map(|saved| {
+        let links = counted(saved.links.len(), "link", "links");
+        let mut names: Vec<&str> = saved.unaudited.iter().map(String::as_str).collect();
+        let more = names.len().saturating_sub(12);
+        names.truncate(12);
+        let mut names = names.join(", ");
+        if more > 0 {
+            names.push_str(&format!(" and {more} more; that file lists them all"));
+        }
+        if saved.unaudited.is_empty() {
+            format!(
+                "init: this repository is set up already, with {links} in {LINKS_FILE}. For a change, run `audit`. To audit everything anew, run `init --again --work <DIR>` with a new folder.\n"
+            )
+        } else {
+            format!(
+                "init: this repository is set up in part, with {links} in {LINKS_FILE}. {} not audited yet: {}\nTo go on with them, run `init --work <DIR>` with a new folder. For a change, run `audit`.\n",
+                counted(saved.unaudited.len(), "document is", "documents are"),
+                names
+            )
+        }
     });
+    let goes_on = saved
+        .as_ref()
+        .is_some_and(|saved| !saved.unaudited.is_empty());
     let Some(work) = &opts.work else {
         print(&known.unwrap_or_else(|| {
             "init: not begun. Run `init --work <DIR>` with a folder outside the repository, then follow the skill: this command prepares the work and checks it, and an agent or a person does it.\n".to_string()
@@ -972,11 +1021,12 @@ fn run_init(repo_root: &Path, opts: &CliOpts) -> Result<ExitCode, String> {
     let base_file = work.join("base");
     let config = load_config(repo_root, opts.config.as_deref())?;
     if !base_file.exists() {
-        if let Some(known) = known.filter(|_| !opts.again) {
+        if let Some(known) = known.filter(|_| !opts.again && !goes_on) {
             print(&known)?;
             return Ok(ExitCode::from(1));
         }
-        return begin(repo_root, opts, work, &config);
+        let earlier = saved.filter(|_| goes_on && !opts.again);
+        return begin(repo_root, opts, work, &config, earlier.as_ref());
     }
     let base = fs::read_to_string(&base_file)
         .map_err(|e| format!("cannot read {}: {e}", base_file.display()))?;
@@ -1005,11 +1055,35 @@ fn run_init(repo_root: &Path, opts: &CliOpts) -> Result<ExitCode, String> {
         write_or_print(opts.out.as_deref(), &out)?;
         return Ok(ExitCode::SUCCESS);
     }
+    let scope = init::Scope::read(work, &old);
+    if let Some(count) = opts.parts {
+        return split(work, &init::parts(&old, &verdicts, &sealed, &scope, count));
+    }
+    if let Some(part) = &opts.part {
+        let mut path = part.clone();
+        if !path.exists() {
+            path = work.join("parts").join(part).with_extension("txt");
+        }
+        let list = fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let name = path.file_stem().unwrap_or_default().to_string_lossy();
+        let (report, done) = init::part_report(&name, &list, &old, &verdicts, &old_tree);
+        write_or_print(opts.out.as_deref(), &report)?;
+        return Ok(ExitCode::from(u8::from(!done)));
+    }
     let (old_links, wrong) = init::links_before(&old, &verdicts, &old_tree);
     let problems = [verdicts.problems.clone(), wrong].concat();
-    let before = init::verdict_stage("before", &old, &verdicts, &sealed, problems);
-    let (links, wrong) = init::links_after(&old, &now, &verdicts, &old_links, &tree);
-    let after = init::verdict_stage("after", &now, &verdicts, &sealed, wrong);
+    let (mut before, _) = init::verdict_stage("before", &old, &verdicts, &sealed, &scope, problems);
+    before.details.extend(init::unknown(&old, &now, &verdicts));
+    let (mut links, wrong) = init::links_after(&old, &now, &verdicts, &old_links, &tree);
+    let (after, later) = init::verdict_stage("after", &now, &verdicts, &sealed, &scope, wrong);
+    if let Some(saved) = saved.as_ref().filter(|_| work.join("earlier.txt").exists()) {
+        links.extend(init::links_earlier(saved, &now, &verdicts, &tree));
+    }
+    let wanted = Saved {
+        links,
+        unaudited: later.keys().cloned().collect(),
+    };
     // A wrong statement that went needs no second line in the ledger.
     let ledger_path = work.join("ledger.md");
     let mut ledger = fs::read_to_string(&ledger_path).unwrap_or_default();
@@ -1032,16 +1106,39 @@ fn run_init(repo_root: &Path, opts: &CliOpts) -> Result<ExitCode, String> {
             .map(|stage| stage.name)
             .collect();
         if open.is_empty() {
-            save_links(repo_root, &links)?;
-            saved = Some(links.iter().cloned().collect());
+            save_links(repo_root, &wanted)?;
+            saved = Some(wanted.clone());
         } else {
-            print(&init::render(&stages))?;
+            print(&init::render(&stages, &scope, &later))?;
             print(&format!("\nNot saved: {} still open\n", open.join(", ")))?;
             return Ok(ExitCode::from(1));
         }
     }
-    stages.push(init::links_stage(saved.as_deref(), &links));
-    write_or_print(opts.out.as_deref(), &init::render(&stages))?;
+    stages.push(init::links_stage(saved.as_ref(), &wanted));
+    let text = init::render(&stages, &scope, &later);
+    write_or_print(opts.out.as_deref(), &text)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Write the lists of `init --parts` in place of those of an earlier call.
+fn split(work: &Path, parts: &[String]) -> Result<ExitCode, String> {
+    let folder = work.join("parts");
+    let failed = |e: std::io::Error| format!("cannot write {}: {e}", folder.display());
+    fs::create_dir_all(&folder).map_err(failed)?;
+    for entry in fs::read_dir(&folder).map_err(failed)?.flatten() {
+        if entry.file_name().to_string_lossy().starts_with("part-") {
+            fs::remove_file(entry.path()).map_err(failed)?;
+        }
+    }
+    if parts.is_empty() {
+        print("init: no statement of this step waits for a verdict\n")?;
+    }
+    for (at, text) in parts.iter().enumerate() {
+        let path = folder.join(format!("{}.txt", init::part_name(at)));
+        fs::write(&path, text).map_err(failed)?;
+        let head = text.lines().next().unwrap_or("");
+        print(&format!("{}\n    {head}\n", path.display()))?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1051,6 +1148,7 @@ fn begin(
     opts: &CliOpts,
     work: &Path,
     config: &jit_doc_tree::config::RepoConfig,
+    earlier: Option<&Saved>,
 ) -> Result<ExitCode, String> {
     let git = |args: &[&str]| {
         let out = Command::new("git")
@@ -1094,9 +1192,26 @@ fn begin(
         fs::write(work.join(name), text).map_err(|e| format!("cannot write {name}: {e}"))
     };
     write("statements.txt", &inventory)?;
+    let mut steps = "To audit a part of the documents in this step, name them in scope.txt there, one path, folder or pattern a line.".to_string();
+    if let Some(saved) = earlier {
+        let linked = links_commit(repo_root, None)
+            .and_then(|commit| read_documents(repo_root, Some(&commit), config).ok());
+        let (left, _) = follow(&saved.unaudited, linked.as_ref(), &docs);
+        let done: Vec<&str> = docs
+            .keys()
+            .filter(|doc| !left.contains(*doc))
+            .map(String::as_str)
+            .collect();
+        write("earlier.txt", &format!("{}\n", done.join("\n")))?;
+        steps = format!(
+            "{} audited in an earlier step (earlier.txt), {} to go. {steps}",
+            counted(done.len(), "document was", "documents were"),
+            left.len()
+        );
+    }
     write("base", &format!("{base}\n"))?;
     print(&format!(
-        "init: begun at {}. {} lists every statement with its ID; put a verdict for each in .txt files under {}. Run the same command again to see what is left.\n{}\n",
+        "init: begun at {}. {} lists every statement with its ID; put a verdict for each in .txt files under {}. Run the same command again to see what is left. {steps}\n{}\n",
         &base[..10],
         work.join("statements.txt").display(),
         work.join("verdicts").display(),

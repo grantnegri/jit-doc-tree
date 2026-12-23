@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use crate::content::{Statement, fingerprint};
+use crate::content::{Statement, fingerprint, statements};
 use crate::names::{git, output, read_inside, text_of};
 
 pub const LINKS_FILE: &str = ".jit-doc-tree.links";
@@ -415,9 +415,52 @@ fn mark(
     }
 }
 
-/// The links of `text`, which `write_links` wrote.
-pub fn read_links(text: &str) -> Result<Vec<Link>, String> {
-    let mut links = Vec::new();
+/// What the links file holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Saved {
+    pub links: BTreeSet<Link>,
+    /// Documents whose statements nobody has judged yet.
+    pub unaudited: BTreeSet<String>,
+}
+
+const UNAUDITED: &str = "not-audited ";
+
+/// `listed`, by the names its documents have in `now`. One that was moved since `then`, when the list was written, is
+/// the new document with half of its statements. The second list holds those that cannot be followed.
+pub fn follow(
+    listed: &BTreeSet<String>,
+    then: Option<&BTreeMap<String, String>>,
+    now: &BTreeMap<String, String>,
+) -> (BTreeSet<String>, Vec<String>) {
+    let ids = |doc: &str, text: &str| -> BTreeSet<String> {
+        statements(doc, text).iter().map(Statement::id).collect()
+    };
+    let (mut found, mut lost) = (BTreeSet::new(), Vec::new());
+    for doc in listed {
+        if now.contains_key(doc) {
+            found.insert(doc.clone());
+            continue;
+        }
+        let Some((then, text)) = then.and_then(|then| Some((then, then.get(doc)?))) else {
+            lost.push(doc.clone());
+            continue;
+        };
+        let said = ids(doc, text);
+        found.extend(
+            now.iter()
+                .filter(|(other, _)| !then.contains_key(*other))
+                .filter(|(other, text)| {
+                    2 * ids(other, text).intersection(&said).count() >= said.len().max(1)
+                })
+                .map(|(other, _)| other.clone()),
+        );
+    }
+    (found, lost)
+}
+
+/// What `write_links` wrote.
+pub fn read_links(text: &str) -> Result<Saved, String> {
+    let mut saved = Saved::default();
     for (index, line) in text.lines().enumerate() {
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -428,6 +471,10 @@ pub fn read_links(text: &str) -> Result<Vec<Link>, String> {
                 index + 1
             )
         };
+        if let Some(doc) = line.strip_prefix(UNAUDITED) {
+            saved.unaudited.insert(doc.to_string());
+            continue;
+        }
         let parts: Vec<&str> = line.splitn(5, ' ').collect();
         let [id, hash, count, lines, path] = parts[..] else {
             return Err(bad());
@@ -452,18 +499,24 @@ pub fn read_links(text: &str) -> Result<Vec<Link>, String> {
                 },
             })
         };
-        links.push(Link {
+        saved.links.insert(Link {
             path: path.to_string(),
             id: id.to_string(),
             mark,
         });
     }
-    Ok(links)
+    Ok(saved)
 }
 
-pub fn write_links(links: &BTreeSet<Link>) -> String {
+pub fn write_links(saved: &Saved) -> String {
     let mut out = HEADER.to_string();
-    for link in links {
+    if !saved.unaudited.is_empty() {
+        out.push_str("# not-audited: a document whose statements nobody has judged yet\n");
+    }
+    for doc in &saved.unaudited {
+        let _ = writeln!(out, "{UNAUDITED}{doc}");
+    }
+    for link in &saved.links {
         let _ = match &link.mark {
             Some(mark) => {
                 let under = mark.under.as_ref();
@@ -481,7 +534,7 @@ pub fn write_links(links: &BTreeSet<Link>) -> String {
 }
 
 /// The links file of the working tree or a revision, `None` when there is none.
-pub fn load_links(root: &Path, rev: Option<&str>) -> Result<Option<Vec<Link>>, String> {
+pub fn load_links(root: &Path, rev: Option<&str>) -> Result<Option<Saved>, String> {
     let text = match rev {
         None => match fs::read_to_string(root.join(LINKS_FILE)) {
             Ok(text) => Some(text),
@@ -703,14 +756,11 @@ mod tests {
             link("ci.yml", Some(below)),
             link("src/", None),
         ]);
-        let text = write_links(&links);
-        assert_eq!(
-            read_links(&text)
-                .unwrap()
-                .into_iter()
-                .collect::<BTreeSet<_>>(),
-            links
-        );
+        let saved = Saved {
+            links,
+            unaudited: BTreeSet::from(["docs/a b.md".to_string()]),
+        };
+        assert_eq!(read_links(&write_links(&saved)).unwrap(), saved);
         assert!(
             read_links("<<<<<<< HEAD\n")
                 .unwrap_err()

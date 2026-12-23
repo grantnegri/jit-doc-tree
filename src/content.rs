@@ -462,6 +462,10 @@ pub fn render_inventory(
     for (folder, count) in folders {
         let _ = writeln!(out, "    {count:>5} {folder}");
     }
+    out.push_str("statements by document:\n");
+    for (doc, text) in docs {
+        let _ = writeln!(out, "    {:>5} {doc}", statements(doc, text).len());
+    }
     let mut repeated: BTreeMap<&str, Vec<&Statement>> = BTreeMap::new();
     type Mentions<'a> = (String, BTreeSet<&'a str>, BTreeSet<&'a str>);
     let mut named: BTreeMap<String, Mentions> = BTreeMap::new();

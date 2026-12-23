@@ -109,6 +109,10 @@ impl Repo {
     /// The verdicts of an agent that read the code, and the correction they call for.
     fn judged(&self) {
         assert_eq!(self.init(&[]).0, 0);
+        self.judged_again("");
+    }
+
+    fn judged_again(&self, more: &str) {
         let verdicts = format!(
             "{} true src/net.rs:1\n{} wrong Makefile:1 -- the target is test\n{} rule the owner's\n{} no-claim\n{} true src/net.rs:3-5\n",
             self.id("time out"),
@@ -117,7 +121,7 @@ impl Repo {
             self.id("](docs/net.md)"),
             self.id("dials once"),
         );
-        self.note("verdicts/a.txt", &verdicts);
+        self.note("verdicts/a.txt", &(verdicts + more));
         self.change("AGENTS.md", "make check", "make test");
         let fixed = format!("{} true Makefile:1-2\n", self.id("make test"));
         self.note("verdicts/b.txt", &fixed);
@@ -509,4 +513,156 @@ fn a_gone_name_stays_gone_when_only_the_links_file_holds_it() {
     repo.git(&["rm", "-q", "src/old_place.rs"]);
     repo.commit();
     has(&repo.run(&["names"]).1, &["AGENTS.md:5 `old_place`"]);
+}
+
+#[test]
+fn a_large_repository_is_audited_in_steps_that_each_save() {
+    let repo = Repo::new();
+    repo.write(
+        "docs/late.md",
+        "# Late\n\nThe pool holds four sockets.\n\nClose it by hand.\n",
+    );
+    repo.change(
+        "AGENTS.md",
+        "- [Net]",
+        "- [Late](docs/late.md): the pool\n- [Net]",
+    );
+    repo.commit();
+    let (_, all) = repo.run(&["inventory"]);
+    has(&all, &["statements by document:", "    2 docs/late.md"]);
+
+    assert_eq!(repo.init(&[]).0, 0);
+    repo.note(
+        "scope.txt",
+        "# the start\nAGENTS.md\ndocs/net.md\ndocs/typo.md\n",
+    );
+    let late = repo.id("](docs/late.md)");
+    repo.judged_again(&format!("{late} no-claim\n"));
+    let (code, out) = repo.init(&["--save"]);
+    assert_eq!(code, 0, "{out}");
+    has(
+        &out,
+        &[
+            "`docs/typo.md` matches no document",
+            "Not audited yet: 2 statements in 1 documents",
+            "docs/late.md: 2",
+        ],
+    );
+    has(
+        &repo.read(".jit-doc-tree.links"),
+        &["not-audited docs/late.md"],
+    );
+    repo.commit();
+    has(&repo.run(&["init"]).1, &["set up in part", "docs/late.md"]);
+    has(
+        &repo.run(&["audit"]).1,
+        &["2 statements in 1 documents that nobody has audited yet: docs/late.md (2)"],
+    );
+
+    // A move and another save keep it on the list.
+    repo.git(&["mv", "docs/late.md", "docs/pool.md"]);
+    repo.change("AGENTS.md", "docs/late.md", "docs/pool.md");
+    let (code, out) = repo.run(&["audit", "--save"]);
+    assert_eq!(code, 0, "{out}");
+    has(
+        &repo.read(".jit-doc-tree.links"),
+        &["not-audited docs/pool.md"],
+    );
+    repo.commit();
+    let earlier = repo
+        .read(".jit-doc-tree.links")
+        .lines()
+        .filter(|l| l.contains("src/net.rs"))
+        .count();
+    assert_eq!(earlier, 2);
+
+    // The next step starts in a new folder and asks only about what is left.
+    fs::remove_dir_all(&repo.work).unwrap();
+    let (code, out) = repo.init(&[]);
+    assert_eq!(code, 0, "{out}");
+    has(&out, &["audited in an earlier step", "1 to go"]);
+    let (_, out) = repo.init(&[]);
+    has(
+        &out,
+        &["0 of 2 statements have a verdict", "docs/pool.md: 2"],
+    );
+    repo.note(
+        "verdicts/a.txt",
+        &format!(
+            "{} true src/net.rs:1\n{} rule x\n",
+            repo.id("four sockets"),
+            repo.id("by hand")
+        ),
+    );
+    let (code, out) = repo.init(&["--save"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("Not audited yet"), "{out}");
+    let links = repo.read(".jit-doc-tree.links");
+    assert!(!links.contains("not-audited"), "{links}");
+    assert_eq!(
+        links.lines().filter(|l| l.contains("src/net.rs")).count(),
+        3
+    );
+    repo.commit();
+    has(&repo.run(&["init"]).1, &["set up already"]);
+    assert_eq!(repo.run(&["audit"]).0, 0);
+}
+
+#[test]
+fn the_work_is_split_into_parts_and_each_part_checked() {
+    let repo = Repo::new();
+    assert_eq!(repo.init(&[]).0, 0);
+    let (code, out) = repo.init(&["--parts", "2"]);
+    assert_eq!(code, 0, "{out}");
+    let part =
+        |n: usize| fs::read_to_string(repo.work.join(format!("parts/part-0{n}.txt"))).unwrap();
+    let ids = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|line| line.starts_with("    ") && !line.trim().starts_with("also"))
+            .map(|line| line.split_whitespace().next().unwrap().to_string())
+            .collect()
+    };
+    let (one, two) = (ids(&part(1)), ids(&part(2)));
+    assert_eq!(one.len() + two.len(), 5);
+    assert!(one.iter().all(|id| !two.contains(id)));
+
+    let (code, out) = repo.init(&["--part", "part-01"]);
+    assert_eq!(code, 1, "{out}");
+    has(&out, &["part-01: 0 of", "Without a verdict"]);
+    let mut verdicts: String = one.iter().map(|id| format!("{id} rule x\n")).collect();
+    repo.note(
+        "verdicts/part-01.txt",
+        &format!("{verdicts}{} rule x\n", two[0]),
+    );
+    let (code, out) = repo.init(&["--part", "part-01"]);
+    assert_eq!(code, 1, "{out}");
+    has(&out, &["is not in this part"]);
+    repo.note("verdicts/part-01.txt", &verdicts);
+    assert_eq!(repo.init(&["--part", "part-01"]).0, 0);
+
+    // An ID that no document has is said, not passed over.
+    verdicts.push_str("0123456789 rule x\n");
+    repo.note("verdicts/part-01.txt", &verdicts);
+    has(&repo.init(&[]).1, &["no statement has the ID 0123456789"]);
+    // Splitting again hands out only what is left.
+    repo.init(&["--parts", "1"]);
+    assert_eq!(ids(&part(1)), two);
+    assert!(!repo.work.join("parts/part-02.txt").exists());
+}
+
+#[test]
+fn sentences_that_differ_only_in_a_link_target_are_shown_together() {
+    let repo = Repo::new();
+    repo.write(
+        "docs/a.md",
+        "# A\n\nSee [the guide](net.md#net).\n\nSee [the guide](a.md#a).\n",
+    );
+    repo.commit();
+    repo.init(&[]);
+    repo.init(&["--parts", "1"]);
+    let list = fs::read_to_string(repo.work.join("parts/part-01.txt")).unwrap();
+    has(
+        &list,
+        &["(net.md#net)", "also docs/a.md:5 See [the guide](a.md#a)."],
+    );
 }

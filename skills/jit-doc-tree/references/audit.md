@@ -33,6 +33,6 @@ Ask the owner when two statements conflict and neither the code nor the history 
 
 ## What it cannot see
 
-Statements with no link, code that nobody linked to a statement, and facts from outside the repository. It prints how many statements have no link. A new file can also make an old sentence incomplete without touching its proof. So when a change adds a command, a setting or a step, search the guides for the list it belongs in.
+Statements with no link, documents that nobody has audited yet (it names them; `init` goes on with them when the owner wants), code that nobody linked to a statement, and facts from outside the repository. It prints how many statements have no link. A new file can also make an old sentence incomplete without touching its proof. So when a change adds a command, a setting or a step, search the guides for the list it belongs in.
 
 Without a links file, it runs only the scripted checks and says so. Offer `init` then; do not start it unasked.

@@ -49,6 +49,9 @@ pub struct Audit {
     /// Statements outside code blocks, each counted once, and those with no link.
     pub statements: usize,
     pub unlinked: usize,
+    /// Documents that nobody has audited yet, with their statements outside code blocks. `unlinked` leaves out what
+    /// only they say.
+    pub unaudited: BTreeMap<String, usize>,
     /// Lines in code blocks, which `init` counts as statements too.
     pub code_lines: usize,
 }
@@ -58,6 +61,8 @@ pub struct Texts<'a> {
     pub now: &'a BTreeMap<String, String>,
     pub before: Option<&'a BTreeMap<String, String>>,
     pub linked: Option<&'a BTreeMap<String, String>>,
+    /// Documents that nobody has audited yet.
+    pub unaudited: &'a BTreeSet<String>,
 }
 
 fn likeness(a: &BTreeSet<&str>, b: &BTreeSet<&str>) -> f64 {
@@ -65,14 +70,14 @@ fn likeness(a: &BTreeSet<&str>, b: &BTreeSet<&str>) -> f64 {
     common as f64 / (a.len() + b.len() - common).max(1) as f64
 }
 
-pub fn audit(texts: &Texts, links: Option<&[Link]>, tree: &Tree) -> Audit {
+pub fn audit(texts: &Texts, links: Option<&BTreeSet<Link>>, tree: &Tree) -> Audit {
     let now = all_statements(texts.now);
     let mut by_id: BTreeMap<String, Vec<&Statement>> = BTreeMap::new();
     for statement in &now {
         by_id.entry(statement.id()).or_default().push(statement);
     }
     let mut linked: BTreeMap<&str, Vec<&Link>> = BTreeMap::new();
-    for link in links.unwrap_or_default() {
+    for link in links.into_iter().flatten() {
         linked.entry(&link.id).or_default().push(link);
     }
     let earlier: Vec<Statement> = [texts.before, texts.linked]
@@ -153,10 +158,21 @@ pub fn audit(texts: &Texts, links: Option<&[Link]>, tree: &Tree) -> Audit {
     recheck.sort_by_key(|recheck| place(&recheck.statements[0]));
 
     let prose = by_id.iter().filter(|(_, found)| !found[0].code);
-    let without = |id: &&String| !linked.contains_key(id.as_str());
+    let without = |id: &&String| {
+        !linked.contains_key(id.as_str())
+            && by_id[*id].iter().any(|s| !texts.unaudited.contains(&s.doc))
+    };
+    let mut unaudited: BTreeMap<String, usize> = BTreeMap::new();
+    for statement in now
+        .iter()
+        .filter(|s| !s.code && texts.unaudited.contains(&s.doc))
+    {
+        *unaudited.entry(statement.doc.clone()).or_default() += 1;
+    }
     let prose: Vec<&String> = prose.map(|(id, _)| id).collect();
     Audit {
-        links: links.map(<[Link]>::len),
+        links: links.map(BTreeSet::len),
+        unaudited,
         recheck,
         unmatched,
         fresh,
@@ -249,7 +265,7 @@ impl<'a> Subjects<'a> {
 /// The links after a reader has judged. Fails while a listed statement has no verdict, so that no link is lost unseen.
 pub fn settle(
     found: &Audit,
-    links: &[Link],
+    links: &BTreeSet<Link>,
     verdicts: &Verdicts,
     now: &BTreeMap<String, String>,
     tree: &Tree,
@@ -401,6 +417,27 @@ impl Audit {
                 self.unlinked
             );
         }
+        if !self.unaudited.is_empty() {
+            let docs: Vec<String> = self
+                .unaudited
+                .iter()
+                .take(COMMON)
+                .map(|(doc, count)| format!("{doc} ({count})"))
+                .collect();
+            let more = self.unaudited.len() - docs.len();
+            let _ = write!(
+                out,
+                " Nor {} statements in {} documents that nobody has audited yet: {}{}. `init` goes on with them.",
+                self.unaudited.values().sum::<usize>(),
+                self.unaudited.len(),
+                docs.join(", "),
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
+            );
+        }
         match before {
             Some(before) => {
                 let _ = writeln!(out, " New statements are those not in {before}.");
@@ -477,14 +514,20 @@ impl Audit {
                 )
             })
             .collect();
+        let unaudited: Vec<String> = self
+            .unaudited
+            .iter()
+            .map(|(doc, count)| format!("{}:{count}", json_escape(doc)))
+            .collect();
         format!(
-            "\"before\":{},\"links\":{},\"statements\":{},\"code_lines\":{},\"unlinked\":{},\"moved\":{},\"recheck\":[{}],\"unmatched\":[{}],\"new\":[{}]",
+            "\"before\":{},\"links\":{},\"statements\":{},\"code_lines\":{},\"unlinked\":{},\"not_audited\":{{{}}},\"moved\":{},\"recheck\":[{}],\"unmatched\":[{}],\"new\":[{}]",
             before.map_or("null".to_string(), json_escape),
             self.links
                 .map_or("null".to_string(), |links| links.to_string()),
             self.statements,
             self.code_lines,
             self.unlinked,
+            unaudited.join(","),
             self.moved.len(),
             recheck.join(","),
             unmatched.join(","),
