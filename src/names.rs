@@ -352,6 +352,35 @@ fn is_code(path: &str) -> bool {
         .any(|document| extension.eq_ignore_ascii_case(document))
         // It repeats paths that were true once.
         && name != crate::proof::LINKS_FILE
+        && !is_release_note(path)
+}
+
+/// A fragment of a change log, which goes on naming what was removed: reno, changesets and towncrier keep a file for
+/// each change.
+fn is_release_note(path: &str) -> bool {
+    const FOLDERS: &[&str] = &[
+        "releasenotes",
+        ".changeset",
+        ".changesets",
+        "newsfragments",
+        "changelog.d",
+    ];
+    // Towncrier lets a project choose the folder; its files are called `123.bugfix.rst`.
+    const KINDS: &[&str] = &[
+        "feature",
+        "bugfix",
+        "doc",
+        "removal",
+        "misc",
+        "deprecation",
+        "breaking",
+    ];
+    let (folders, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let mut parts = name.split('.');
+    let kind = parts.nth(1).unwrap_or("");
+    let ending = parts.next_back().unwrap_or("");
+    folders.split('/').any(|folder| FOLDERS.contains(&folder))
+        || KINDS.contains(&kind) && matches!(ending, "rst" | "txt")
 }
 
 fn folder_of(path: &str) -> &str {

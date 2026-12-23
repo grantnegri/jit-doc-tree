@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::content::{Statement, all_statements};
-use crate::proof::{Kind, Link, Proof, Tree, Verdicts};
+use crate::proof::{Kind, Link, Proof, Tree, Verdicts, links_for};
 
 /// How many documents or problems to list. An author's choice.
 const SHOWN: usize = 12;
@@ -78,10 +78,12 @@ pub fn verdict_stage(
         .iter()
         .map(|(kind, count)| format!("{}={count}", kind.name()))
         .collect();
+    let code: BTreeSet<String> = all.iter().filter(|s| s.code).map(Statement::id).collect();
     let says = format!(
-        "{} of {} statements have a verdict{}",
+        "{} of {} statements have a verdict, {} of them lines in code blocks{}",
         ids.len() - left,
         ids.len(),
+        code.len(),
         if counts.is_empty() {
             String::new()
         } else {
@@ -140,6 +142,60 @@ pub fn links_after(
         }
     }
     (links, problems)
+}
+
+/// The statements judged true or wrong, each beside the lines that were named for it, so that someone else can see
+/// whether they settle it. `skip` holds the IDs shown before.
+pub fn review(
+    docs: &BTreeMap<String, String>,
+    verdicts: &Verdicts,
+    tree: &Tree,
+    skip: &BTreeSet<String>,
+) -> String {
+    let mut out = String::new();
+    let mut seen = skip.clone();
+    let mut doc = String::new();
+    for statement in all_statements(docs) {
+        let id = statement.id();
+        let Some(verdict) = verdicts.by_id.get(&id) else {
+            continue;
+        };
+        if !matches!(verdict.kind, Kind::True | Kind::Wrong) || !seen.insert(id.clone()) {
+            continue;
+        }
+        if doc != statement.doc {
+            let _ = writeln!(out, "\n{}", statement.doc);
+            doc.clone_from(&statement.doc);
+        }
+        let kind = verdict.kind.name();
+        let _ = writeln!(
+            out,
+            "    {id} {kind} :{} {}",
+            statement.line, statement.text
+        );
+        let (evidence, note) = match verdict.why.split_once(" -- ") {
+            Some((evidence, note)) => (evidence, Some(note)),
+            None => (verdict.why.as_str(), None),
+        };
+        match links_for(&id, evidence, tree, &|path| docs.contains_key(path)) {
+            Ok(links) if !links.is_empty() => {
+                for link in links {
+                    let _ = writeln!(out, "        {}", link.place());
+                    for line in link.excerpt(tree) {
+                        let _ = writeln!(out, "            {line}");
+                    }
+                }
+            }
+            // An address, or a reason in words.
+            _ => {
+                let _ = writeln!(out, "        {evidence}");
+            }
+        }
+        if let Some(note) = note {
+            let _ = writeln!(out, "        note: {note}");
+        }
+    }
+    out
 }
 
 /// The ledger, with a line for each wrong statement that has none: the verdict says why it went.
@@ -201,7 +257,9 @@ pub fn text_stage(begun: bool, preserved: bool, report: &str, still_wrong: &[Str
     let summary = report.lines().next().unwrap_or("").to_string();
     let mut details = Vec::new();
     if !preserved {
-        details.push("run `preserve` with the same --before and --ledger for the list".to_string());
+        details.push(
+            "for the list, run `preserve` with --before, --ledger and --verdicts".to_string(),
+        );
     }
     if !still_wrong.is_empty() {
         details.push(format!(

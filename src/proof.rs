@@ -34,10 +34,30 @@ pub struct Tree<'a> {
     read: RefCell<HashMap<String, Option<Rc<Lines>>>>,
 }
 
-/// The lines of a file that are not blank, with their numbers, and how many lines it has in all.
 struct Lines {
+    /// Those that are not blank, with their numbers and single spaces.
     lines: Vec<(usize, String)>,
-    all: usize,
+    /// Every line as it was written.
+    raw: Vec<String>,
+}
+
+impl Lines {
+    /// The lines that belong to the one at `head`: those indented deeper, or up to the next `[section]`.
+    fn below(&self, head: usize) -> &[(usize, String)] {
+        let indent = |at: usize| {
+            let raw = &self.raw[self.lines[at].0 - 1];
+            raw.len() - raw.trim_start().len()
+        };
+        let is_section = |at: usize| self.lines[at].1.starts_with('[');
+        let end = (head + 1..self.lines.len()).find(|at| {
+            if is_section(head) {
+                is_section(*at)
+            } else {
+                indent(*at) <= indent(head) && !self.lines[*at].1.starts_with('#')
+            }
+        });
+        &self.lines[head + 1..end.unwrap_or(self.lines.len())]
+    }
 }
 
 impl<'a> Tree<'a> {
@@ -99,7 +119,7 @@ impl<'a> Tree<'a> {
                 .map(|(at, line)| (at + 1, words(line)));
             Rc::new(Lines {
                 lines: numbered.filter(|(_, line)| !line.is_empty()).collect(),
-                all: text.lines().count(),
+                raw: text.lines().map(str::to_string).collect(),
             })
         });
         self.read
@@ -108,16 +128,41 @@ impl<'a> Tree<'a> {
         lines
     }
 
+    /// The lines from `from` to `to` as they are written, cut short when very long.
+    pub fn excerpt(&self, path: &str, from: usize, to: usize) -> Vec<String> {
+        let Some(file) = self.lines(path) else {
+            return Vec::new();
+        };
+        let lines = file.raw.iter().enumerate();
+        lines
+            .filter(|(at, line)| (from..=to).contains(&(at + 1)) && !line.trim().is_empty())
+            .map(|(at, line)| {
+                let short: String = line.chars().take(200).collect();
+                format!("{} | {short}", at + 1)
+            })
+            .collect()
+    }
+
     /// Where in `path` the lines that `mark` holds stand now.
     fn places(&self, path: &str, mark: &Mark) -> Vec<(usize, usize)> {
         let Some(file) = self.lines(path) else {
             return Vec::new();
         };
-        file.lines
-            .windows(mark.count.max(1))
-            .filter(|window| hash(window) == mark.hash)
-            .map(|window| (window[0].0, window[window.len() - 1].0))
-            .collect()
+        let found = |lines: &[(usize, String)]| -> Vec<(usize, usize)> {
+            lines
+                .windows(mark.count.max(1))
+                .filter(|window| hash(window) == mark.hash)
+                .map(|window| (window[0].0, window[window.len() - 1].0))
+                .collect()
+        };
+        let Some((_, head)) = &mark.under else {
+            return found(&file.lines);
+        };
+        let places: BTreeSet<(usize, usize)> = (0..file.lines.len())
+            .filter(|at| hash(&file.lines[*at..=*at]) == *head)
+            .flat_map(|at| found(file.below(at)))
+            .collect();
+        places.into_iter().collect()
     }
 
     /// The one other file with the same lines: the proof was moved there.
@@ -148,6 +193,8 @@ struct Mark {
     count: usize,
     from: usize,
     to: usize,
+    /// The line it stands under, such as the name of a CI job, with its fingerprint.
+    under: Option<(usize, String)>,
 }
 
 /// A statement and one place that proves it.
@@ -173,11 +220,30 @@ pub enum Proof {
 impl Link {
     /// `src/a.rs:12-14`, or `src/server/`.
     pub fn place(&self) -> String {
-        match &self.mark {
-            Some(mark) if mark.from == mark.to => format!("{}:{}", self.path, mark.from),
-            Some(mark) => format!("{}:{}-{}", self.path, mark.from, mark.to),
-            None => self.path.clone(),
+        let Some(mark) = &self.mark else {
+            return self.path.clone();
+        };
+        let mut place = format!("{}:{}", self.path, mark.from);
+        if mark.from != mark.to {
+            let _ = write!(place, "-{}", mark.to);
         }
+        if let Some((line, _)) = &mark.under {
+            let _ = write!(place, " under {line}");
+        }
+        place
+    }
+
+    /// The lines that prove it, for a reader.
+    pub fn excerpt(&self, tree: &Tree) -> Vec<String> {
+        let Some(mark) = &self.mark else {
+            return Vec::new();
+        };
+        let mut lines = Vec::new();
+        if let Some((line, _)) = mark.under {
+            lines = tree.excerpt(&self.path, line, line);
+        }
+        lines.extend(tree.excerpt(&self.path, mark.from, mark.to));
+        lines
     }
 
     pub fn proof(&self, tree: &Tree) -> Proof {
@@ -210,7 +276,7 @@ impl Link {
     }
 }
 
-/// A link for each place in `evidence`: `src/a.rs:12-14, package.json:8, src/server/`. An address outside the repository
+/// A link for each place in `evidence`: `src/a.rs:12-14, package.json:8, ci.yml:40 under 31, src/server/`. An address outside the repository
 /// is evidence and gives no link. `is_document` tells what the documents are, which prove nothing about themselves.
 pub fn links_for(
     id: &str,
@@ -226,6 +292,14 @@ pub fn links_for(
             outside = true;
             continue;
         }
+        let (part, under) = match part.rsplit_once(" under ") {
+            Some((part, line)) => {
+                let line = line.trim().parse::<usize>();
+                let line = line.map_err(|_| format!("`{part} under` needs a line number"))?;
+                (part.trim(), Some(line))
+            }
+            None => (part, None),
+        };
         let (path, lines) = match part.rsplit_once(':') {
             Some((path, lines)) if lines.starts_with(|c: char| c.is_ascii_digit()) => {
                 let (from, to) = lines.split_once('-').unwrap_or((lines, lines));
@@ -247,7 +321,7 @@ pub fn links_for(
         }
         let mark = match lines {
             None => None,
-            Some((from, to)) => Some(mark(tree, path, from, to)?),
+            Some((from, to)) => Some(mark(tree, path, from, to, under)?),
         };
         links.push(Link {
             path: path.to_string(),
@@ -263,7 +337,13 @@ pub fn links_for(
     Ok(links)
 }
 
-fn mark(tree: &Tree, path: &str, from: usize, to: usize) -> Result<Mark, String> {
+fn mark(
+    tree: &Tree,
+    path: &str,
+    from: usize,
+    to: usize,
+    under: Option<usize>,
+) -> Result<Mark, String> {
     let place = if from == to {
         format!("`{path}:{from}`")
     } else {
@@ -272,10 +352,10 @@ fn mark(tree: &Tree, path: &str, from: usize, to: usize) -> Result<Mark, String>
     let file = tree
         .lines(path)
         .ok_or_else(|| format!("`{path}` is not a text file; name it without lines"))?;
-    if from == 0 || from > to || to > file.all {
+    if from == 0 || from > to || to > file.raw.len() {
         return Err(format!(
             "{place} is outside the file, which has {} lines",
-            file.all
+            file.raw.len()
         ));
     }
     let lines: Vec<(usize, String)> = file
@@ -290,6 +370,16 @@ fn mark(tree: &Tree, path: &str, from: usize, to: usize) -> Result<Mark, String>
     {
         return Err(format!("{place} holds no text"));
     }
+    let ending = path.rsplit('.').next().unwrap_or("");
+    let is_header =
+        |line: &str| line.starts_with('[') && line.ends_with(']') && !line.contains([',', '=']);
+    if matches!(ending, "toml" | "ini" | "cfg" | "conf")
+        && lines.iter().all(|(_, line)| is_header(line))
+    {
+        return Err(format!(
+            "{place} is only a section header; name the lines in it that prove the statement"
+        ));
+    }
     if lines.len() > LONGEST {
         return Err(format!(
             "{place} is {} lines; name the few that prove the statement (at most {LONGEST})",
@@ -301,12 +391,26 @@ fn mark(tree: &Tree, path: &str, from: usize, to: usize) -> Result<Mark, String>
         count: lines.len(),
         from,
         to,
+        under: match under {
+            None => None,
+            Some(line) => {
+                let head = file.lines.iter().find(|(at, _)| *at == line);
+                let head = head.ok_or_else(|| format!("line {line} of `{path}` holds no text"))?;
+                Some((line, hash(std::slice::from_ref(head))))
+            }
+        },
     };
     // If one of two equal places changed, the other would hide it.
-    match tree.places(path, &mark).len() {
+    let places = tree.places(path, &mark);
+    let named = (lines[0].0, lines[lines.len() - 1].0);
+    match places.len() {
+        _ if !places.contains(&named) => Err(format!(
+            "{place} does not belong to line {}; name the line above it that is indented less",
+            under.unwrap_or(0)
+        )),
         1 => Ok(mark),
         times => Err(format!(
-            "{place} stands {times} times in the file; add a line that tells it apart",
+            "{place} stands {times} times in the file; add a line that tells it apart, or name one above it that does, such as the CI job: `{path}:{from} under 12`",
         )),
     }
 }
@@ -331,6 +435,10 @@ pub fn read_links(text: &str) -> Result<Vec<Link>, String> {
         let mark = if hash == "-" {
             None
         } else {
+            let (lines, under) = match lines.split_once('<') {
+                Some((lines, under)) => (lines, Some(under.split_once('=').ok_or_else(bad)?)),
+                None => (lines, None),
+            };
             let (from, to) = lines.split_once('-').ok_or_else(bad)?;
             let number = |text: &str| text.parse::<usize>().map_err(|_| bad());
             Some(Mark {
@@ -338,6 +446,10 @@ pub fn read_links(text: &str) -> Result<Vec<Link>, String> {
                 count: number(count)?,
                 from: number(from)?,
                 to: number(to)?,
+                under: match under {
+                    Some((line, hash)) => Some((number(line)?, hash.to_string())),
+                    None => None,
+                },
             })
         };
         links.push(Link {
@@ -353,11 +465,15 @@ pub fn write_links(links: &BTreeSet<Link>) -> String {
     let mut out = HEADER.to_string();
     for link in links {
         let _ = match &link.mark {
-            Some(mark) => writeln!(
-                out,
-                "{} {} {} {}-{} {}",
-                link.id, mark.hash, mark.count, mark.from, mark.to, link.path
-            ),
+            Some(mark) => {
+                let under = mark.under.as_ref();
+                let under = under.map_or(String::new(), |(line, hash)| format!("<{line}={hash}"));
+                writeln!(
+                    out,
+                    "{} {} {} {}-{}{under} {}",
+                    link.id, mark.hash, mark.count, mark.from, mark.to, link.path
+                )
+            }
             None => writeln!(out, "{} - - - {}", link.id, link.path),
         };
     }
@@ -576,8 +692,17 @@ mod tests {
             count: 2,
             from: 3,
             to: 5,
+            under: None,
         };
-        let links = BTreeSet::from([link("a file.rs", Some(mark)), link("src/", None)]);
+        let below = Mark {
+            under: Some((1, "cccccccccc".into())),
+            ..mark.clone()
+        };
+        let links = BTreeSet::from([
+            link("a file.rs", Some(mark)),
+            link("ci.yml", Some(below)),
+            link("src/", None),
+        ]);
         let text = write_links(&links);
         assert_eq!(
             read_links(&text)

@@ -378,6 +378,128 @@ fn audit_reads_a_revision_and_works_without_links() {
 }
 
 #[test]
+fn a_name_in_the_wrong_case_can_be_corrected_and_is_seen() {
+    let repo = Repo::new();
+    let tube = "# Net\n\n`connect` dials once. Embed with `YoutubeEmbed`.\n";
+    repo.write("docs/net.md", tube);
+    repo.write("src/tube.rs", "pub struct YouTubeEmbed;\n");
+    repo.commit();
+    repo.judged();
+    let old = repo.id("Embed with");
+    let wrong = format!("{old} wrong src/tube.rs:1 -- it is YouTubeEmbed\n");
+    repo.note("verdicts/c.txt", &wrong);
+    has(&repo.init(&[]).1, &["1 wrong statements still stand"]);
+    repo.change("docs/net.md", "YoutubeEmbed", "YouTubeEmbed");
+    let new = repo.id("Embed with");
+    assert_ne!(old, new);
+    let right = format!("{wrong}{new} true src/tube.rs:1\n");
+    repo.note("verdicts/c.txt", &right);
+    let (code, out) = repo.init(&["--save"]);
+    assert_eq!(code, 0, "{out}");
+    repo.commit();
+    repo.change("docs/net.md", "YouTubeEmbed", "YoutubeEmbed");
+    let (code, out) = repo.run(&["audit"]);
+    assert_eq!(code, 1, "{out}");
+    has(&out, &["1 with a link that matches nothing", "To finish:"]);
+}
+
+#[test]
+fn a_wrong_verdict_is_a_correction_for_preserve_and_review_shows_the_proof() {
+    let repo = Repo::new();
+    repo.judged();
+    let verdicts = repo.work.join("verdicts");
+    let base = fs::read_to_string(repo.work.join("base")).unwrap();
+    let preserve = ["preserve", "--before", base.trim()];
+    assert_eq!(repo.run(&preserve).0, 1);
+    let with = [&preserve[..], &["--verdicts", verdicts.to_str().unwrap()]].concat();
+    let (code, out) = repo.run(&with);
+    assert_eq!(code, 0, "{out}");
+    has(&out, &["corrected=1"]);
+
+    let (code, out) = repo.init(&["--review"]);
+    assert_eq!(code, 0, "{out}");
+    has(
+        &out,
+        &[
+            "`connect` dials once.\n        src/net.rs:3-5\n            3 | pub fn connect() {\n            4 |     dial(TIMEOUT);",
+            " wrong :3 Run `make check` before you push.\n        Makefile:1\n            1 | test:\n        note: the target is test",
+            "New or edited since the start\n\nAGENTS.md\n",
+            "Run `make test` before you push.\n        Makefile:1-2",
+        ],
+    );
+    assert!(!out.contains("Never push"), "{out}");
+    has(&repo.init(&[]).1, &["0 of them lines in code blocks"]);
+}
+
+#[test]
+fn a_line_that_several_ci_jobs_share_is_proof_under_one_of_them() {
+    let job = |name: &str, python: &str| {
+        format!("  {name}:\n    steps:\n      - uses: setup\n        with: {python}\n")
+    };
+    let ci = |lint: &str, test: &str| format!("jobs:\n{}{}", job("lint", lint), job("test", test));
+    let repo = Repo::new();
+    repo.write("ci.yml", &ci("3.10", "3.10"));
+    repo.write("a.toml", "[tool.x]\nlimit = 1\n\n[tool.y]\nlimit = 1\n");
+    repo.commit();
+    repo.judged();
+    let id = repo.id("dials once");
+    let net = repo.id("time out");
+    let first = fs::read_to_string(repo.work.join("verdicts/a.txt")).unwrap();
+    let judge = |evidence: &str| {
+        let text = first.replace(
+            &format!("{id} true src/net.rs:3-5"),
+            &format!("{id} true {evidence}"),
+        );
+        repo.note("verdicts/a.txt", &text);
+        repo.init(&["--save"])
+    };
+    assert!(first.contains(&net));
+    for (evidence, says) in [
+        ("ci.yml:9", "stands 2 times in the file"),
+        ("ci.yml:9 under 2", "does not belong to line 2"),
+        ("ci.yml:9 under 3", "stands 2 times in the file"),
+        ("ci.yml:9 under job", "needs a line number"),
+        ("a.toml:1", "only a section header"),
+    ] {
+        let (code, out) = judge(evidence);
+        assert_eq!(code, 1, "{out}");
+        has(&out, &[says]);
+    }
+    let (code, out) = judge("ci.yml:9 under 6, a.toml:5 under 4");
+    assert_eq!(code, 0, "{out}");
+    repo.commit();
+    // The other job may change, and this one may move.
+    repo.write("ci.yml", &format!("# ci\n{}", ci("3.12", "3.10")));
+    assert_eq!(repo.run(&["audit"]).0, 0);
+    repo.write("ci.yml", &ci("3.10", "3.12"));
+    let (code, out) = repo.run(&["audit"]);
+    assert_eq!(code, 1, "{out}");
+    has(&out, &["ci.yml:9 under 6 changed"]);
+}
+
+#[test]
+fn a_release_note_does_not_keep_a_name_alive() {
+    let repo = Repo::new();
+    repo.write("src/old.rs", "pub struct PipelineMaxLoops;\n");
+    repo.change(
+        "AGENTS.md",
+        "Never push",
+        "It raises `PipelineMaxLoops`. Never push",
+    );
+    repo.commit();
+    repo.write("src/old.rs", "pub struct Other;\n");
+    let note = "fixes: PipelineMaxLoops is gone\n";
+    repo.write("releasenotes/notes/a-1.yaml", note);
+    repo.write("docs/changes/12.removal.rst", note);
+    repo.commit();
+    has(&repo.run(&["names"]).1, &["`PipelineMaxLoops`"]);
+    has(&repo.run(&["names"]).1, &["1 gone from the code"]);
+    // Anything else that says it counts.
+    repo.write("src/notes.yaml", note);
+    has(&repo.run(&["names"]).1, &["0 gone from the code"]);
+}
+
+#[test]
 fn a_gone_name_stays_gone_when_only_the_links_file_holds_it() {
     let repo = Repo::new();
     repo.write("src/old_place.rs", "pub const OLD_LIMIT: u8 = 1;\n");

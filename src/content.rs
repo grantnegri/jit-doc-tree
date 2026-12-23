@@ -1,8 +1,8 @@
 //! What the documents say, statement by statement: an inventory before a reorganization, and a check after it that each
 //! earlier statement is still present, or that a ledger says where it went or why it was dropped.
 //!
-//! A statement is one sentence, table row or code line. Two statements are the same when they differ only in case,
-//! spacing, Markdown emphasis or local relative link targets. Deleting a link, changing an external URL or rewording a
+//! A statement is one sentence, table row or code line. Two statements are the same when they differ only in the
+//! case of their prose, spacing, Markdown emphasis or local relative link targets. In code, case counts. Deleting a link, changing an external URL or rewording a
 //! statement requires a ledger line.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -20,6 +20,8 @@ pub struct Statement {
     /// Inside a code fence: accounted for, but not compared between documents.
     pub code: bool,
     key: String,
+    /// The key in lower case throughout, for comparing words.
+    folded: String,
 }
 
 impl Statement {
@@ -39,7 +41,7 @@ impl Statement {
 
     /// Its words of three letters or more, in lower case.
     pub(crate) fn words(&self) -> BTreeSet<&str> {
-        self.key
+        self.folded
             .split(|c: char| !c.is_alphanumeric())
             .filter(|word| word.chars().count() > 2)
             .collect()
@@ -119,16 +121,27 @@ fn normalize_links(text: &str) -> String {
     })
 }
 
+/// Lower case, except in code spans: `YouTubeEmbed` and `YoutubeEmbed` are two names.
 fn normalize(text: &str) -> String {
-    let plain: String = normalize_links(text)
-        .chars()
-        .filter(|c| !matches!(c, '`' | '*'))
-        .collect();
+    let text = normalize_links(text);
+    let mut folded = String::with_capacity(text.len());
+    let mut at = 0;
+    for (start, end) in crate::tokens::inline_code_spans(&text) {
+        folded.push_str(&text[at..start].to_lowercase());
+        folded.push_str(&text[start..end]);
+        at = end;
+    }
+    folded.push_str(&text[at..].to_lowercase());
+    plain(&folded)
+}
+
+/// Without emphasis, code marks and closing punctuation, in the case it was written in.
+fn plain(text: &str) -> String {
+    let plain: String = text.chars().filter(|c| !matches!(c, '`' | '*')).collect();
     plain
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .to_lowercase()
         .trim_end_matches(['.', ';', ':', ','])
         .to_string()
 }
@@ -273,7 +286,11 @@ pub fn statements(doc: &str, markdown: &str) -> Vec<Statement> {
     }
     impl Reader<'_> {
         fn push(&mut self, line: usize, text: &str, code: bool) {
-            let key = normalize(text);
+            let key = if code {
+                plain(&normalize_links(text))
+            } else {
+                normalize(text)
+            };
             if key.chars().any(char::is_alphanumeric) {
                 self.out.push(Statement {
                     doc: self.doc.to_string(),
@@ -281,6 +298,7 @@ pub fn statements(doc: &str, markdown: &str) -> Vec<Statement> {
                     heading: self.heading.clone(),
                     text: text.to_string(),
                     code,
+                    folded: key.to_lowercase(),
                     key,
                 });
             }
@@ -758,6 +776,22 @@ pub fn check_preserved(
             matched[idx] = take_unused_index(&mut after_any, &statement.key, &mut after_used);
         }
     }
+    // A name that only gained or lost its code marks still says the same.
+    let mut after_exact: BTreeMap<String, VecDeque<usize>> = BTreeMap::new();
+    for (idx, statement) in after_all.iter().enumerate() {
+        if !after_used[idx] {
+            after_exact
+                .entry(plain(&normalize_links(&statement.text)))
+                .or_default()
+                .push_back(idx);
+        }
+    }
+    for (idx, statement) in before_all.iter().enumerate() {
+        if matched[idx].is_none() {
+            let key = plain(&normalize_links(&statement.text));
+            matched[idx] = take_unused_index(&mut after_exact, &key, &mut after_used);
+        }
+    }
     let mut after_unwrapped: BTreeMap<String, VecDeque<usize>> = BTreeMap::new();
     let mut after_path_links: BTreeMap<String, VecDeque<usize>> = BTreeMap::new();
     for (idx, statement) in after_all.iter().enumerate() {
@@ -1088,6 +1122,22 @@ mod tests {
             ok && report.contains("reason: replaced in March"),
             "{report}"
         );
+    }
+
+    #[test]
+    fn case_counts_in_code_and_not_in_prose() {
+        let id = |text: &str| all_statements(&docs(&[("a.md", text)]))[0].id();
+        assert_eq!(id("Use `fooBar` HERE.\n"), id("use `fooBar` here\n"));
+        assert_ne!(id("Use `fooBar`.\n"), id("Use `foobar`.\n"));
+        assert_ne!(id("```\nexport A=1\n```\n"), id("```\nexport a=1\n```\n"));
+        // Marking a name as code loses nothing.
+        let before = docs(&[("a.md", "Use fooBar here.\n")]);
+        let after = docs(&[("a.md", "Use `fooBar` here.\n")]);
+        let kept = check_preserved(&Startup::none(), &before, &after, "", |_| None).unwrap();
+        assert!(kept.1, "{}", kept.0);
+        let other = docs(&[("a.md", "Use `foobar` here.\n")]);
+        let kept = check_preserved(&Startup::none(), &after, &other, "", |_| None).unwrap();
+        assert!(!kept.1, "{}", kept.0);
     }
 
     #[test]

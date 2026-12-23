@@ -75,7 +75,8 @@ OPTIONS:
     --before <REV>                      (preserve) Revision that holds the original documents [default: HEAD]; (audit) what the change started from [default: where the branch left the default branch, or HEAD]
     --work <DIR>                        (init) Working folder outside the repository, made on the first run
     --again                             (init) Start over in a repository that has links already
-    --verdicts <PATH>                   (audit) With --save: lines of `<id> true <file:lines>, ...`, `<id> rule|unclear|gone <reason>` or `<id> no-claim`, in a file or a folder of .txt files
+    --review                            (init) Print each statement judged true or wrong beside the lines named for it
+    --verdicts <PATH>                   (preserve) Count each `wrong` verdict as a correction; (audit) with --save: lines of `<id> true <file:lines>, ...`, `<id> rule|unclear|gone <reason>` or `<id> no-claim`, in a file or a folder of .txt files
     --save                              (init, audit) Write .jit-doc-tree.links; refused while anything listed has no verdict
     --ledger <PATH>                     (preserve) Lines of `<id> moved <path>[#<anchor>]`, `<id> corrected <reason>`, or `<id> dropped <reason>`
     --apply                             (fix) Write the drafted routes; rolls back if checks get worse
@@ -116,6 +117,7 @@ struct CliOpts {
     ledger: Option<PathBuf>,
     work: Option<PathBuf>,
     again: bool,
+    review: bool,
     verdicts: Option<PathBuf>,
     save: bool,
     format: Option<String>,
@@ -165,6 +167,7 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<Cli
         ledger: None,
         work: None,
         again: false,
+        review: false,
         verdicts: None,
         save: false,
         format: None,
@@ -281,6 +284,7 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Result<Option<Cli
                 opts.work = Some(PathBuf::from(rest.get(i).ok_or("missing --work value")?));
             }
             "--again" => opts.again = true,
+            "--review" => opts.review = true,
             "--verdicts" => {
                 i += 1;
                 opts.verdicts = Some(PathBuf::from(
@@ -984,6 +988,23 @@ fn run_init(repo_root: &Path, opts: &CliOpts) -> Result<ExitCode, String> {
     let sealed = |doc: &str| config.is_sealed_evidence(doc);
     let old_tree = Tree::new(repo_root, Some(base))?;
     let tree = Tree::new(repo_root, None)?;
+    if opts.review {
+        if opts.save {
+            return Err("--review only prints; run --save by itself".to_string());
+        }
+        let at_start = init::review(&old, &verdicts, &old_tree, &BTreeSet::new());
+        let known = jit_doc_tree::content::all_statements(&old);
+        let known = known.iter().map(|statement| statement.id()).collect();
+        let since = init::review(&now, &verdicts, &tree, &known);
+        let mut out = "review: for each true statement, do these lines prove every part of it? For each wrong one, does the code really say otherwise?\n".to_string();
+        out.push_str(&at_start);
+        if !since.is_empty() {
+            out.push_str("\nNew or edited since the start\n");
+            out.push_str(&since);
+        }
+        write_or_print(opts.out.as_deref(), &out)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let (old_links, wrong) = init::links_before(&old, &verdicts, &old_tree);
     let problems = [verdicts.problems.clone(), wrong].concat();
     let before = init::verdict_stage("before", &old, &verdicts, &sealed, problems);
@@ -1419,6 +1440,10 @@ fn run() -> Result<ExitCode, String> {
             None => String::new(),
         };
         let before_rev = opts.before.as_deref().unwrap_or("HEAD");
+        let ledger = match &opts.verdicts {
+            Some(path) => init::with_corrections(&ledger, &Verdicts::read(path)?),
+            None => ledger,
+        };
         let (report, ok) = preserve_report(&repo_root, &opts, before_rev, &ledger, &config)?;
         write_or_print(opts.out.as_deref(), &report)?;
         return Ok(if ok {

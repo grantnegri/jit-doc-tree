@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 use crate::content::{Statement, all_statements};
 use crate::json_min::json_escape;
-use crate::proof::{Kind, Link, Proof, Tree, Verdicts};
+use crate::proof::{Kind, LINKS_FILE, Link, Proof, Tree, Verdicts};
 
 /// How many other statements to show beside a new one. An author's choice.
 const SHOWN: usize = 3;
@@ -49,6 +49,8 @@ pub struct Audit {
     /// Statements outside code blocks, each counted once, and those with no link.
     pub statements: usize,
     pub unlinked: usize,
+    /// Lines in code blocks, which `init` counts as statements too.
+    pub code_lines: usize,
 }
 
 /// The documents now, before the change (when there is a before), and when the links were last written.
@@ -159,6 +161,7 @@ pub fn audit(texts: &Texts, links: Option<&[Link]>, tree: &Tree) -> Audit {
         unmatched,
         fresh,
         moved,
+        code_lines: by_id.len() - prose.len(),
         statements: prose.len(),
         unlinked: prose.iter().filter(|id| without(id)).count(),
     }
@@ -314,11 +317,12 @@ impl Audit {
         let links = self.links.unwrap_or(0);
         let _ = writeln!(
             out,
-            "audit: {} to recheck, {} with a link that matches nothing, {} new or edited (statements={}, links={links}, unlinked={})",
+            "audit: {} to recheck, {} with a link that matches nothing, {} new or edited (statements={}, code_lines={}, links={links}, unlinked={})",
             self.recheck.len(),
             self.unmatched.len(),
             self.fresh.len(),
             self.statements,
+            self.code_lines,
             self.unlinked
         );
         if !self.recheck.is_empty() {
@@ -372,8 +376,19 @@ impl Audit {
         if !self.moved.is_empty() {
             let _ = writeln!(
                 out,
-                "\nProofs that moved with their file, unchanged: {}. `--save` records the new places",
+                "\nProofs that moved with their file, unchanged: {}",
                 self.moved.len()
+            );
+        }
+        if !self.is_settled() {
+            let _ = writeln!(
+                out,
+                "\nTo finish: write a verdict for each recheck and lost link, run `audit --save --verdicts <FILE>`, and commit {LINKS_FILE} with the change"
+            );
+        } else if !self.moved.is_empty() {
+            let _ = writeln!(
+                out,
+                "\nTo finish: run `audit --save` to record the new places, and commit {LINKS_FILE} with the change"
             );
         }
         out.push_str("\nNot checked:");
@@ -463,11 +478,12 @@ impl Audit {
             })
             .collect();
         format!(
-            "\"before\":{},\"links\":{},\"statements\":{},\"unlinked\":{},\"moved\":{},\"recheck\":[{}],\"unmatched\":[{}],\"new\":[{}]",
+            "\"before\":{},\"links\":{},\"statements\":{},\"code_lines\":{},\"unlinked\":{},\"moved\":{},\"recheck\":[{}],\"unmatched\":[{}],\"new\":[{}]",
             before.map_or("null".to_string(), json_escape),
             self.links
                 .map_or("null".to_string(), |links| links.to_string()),
             self.statements,
+            self.code_lines,
             self.unlinked,
             self.moved.len(),
             recheck.join(","),
